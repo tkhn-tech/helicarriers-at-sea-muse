@@ -365,6 +365,120 @@ function clipPolyX(pts, xMin, xMax) {
   if (xMax !== undefined && xMax !== null) r = clip(r, x => x <= xMax, xMax);
   return r;
 }
+// v1.6.5: triangle-slice helper — cut a genuine fragment out of the
+// carrier's own geometry, so every fragment ORIGINATES from the
+// original helicarrier and LOOKS as such (Nicholas, 29 Nov: a deck
+// fragment must look exactly like a piece of that deck, a pod exactly
+// like a piece of that pod, and so on — anything that cannot meet that
+// standard is cut from the fragment set). sliceGeometryByBox(srcMesh,
+// refGroup, box) returns a new non-indexed BufferGeometry in
+// refGroup-local coords containing only the source's triangles inside
+// `box`, clipped exactly at the box faces (Sutherland–Hodgman) and
+// keeping the source's UVs/normals — so a deck fragment shows the
+// real deck texture and markings, a hull fragment the real hull.
+// Returns null when nothing falls in the box.
+function _clipTriToBox(tri, box) {
+  let poly = tri.slice();
+  const planes = [
+    { axis: 'x', val: box.min.x, keep: 1 }, { axis: 'x', val: box.max.x, keep: -1 },
+    { axis: 'y', val: box.min.y, keep: 1 }, { axis: 'y', val: box.max.y, keep: -1 },
+    { axis: 'z', val: box.min.z, keep: 1 }, { axis: 'z', val: box.max.z, keep: -1 },
+  ];
+  for (const pl of planes) {
+    if (poly.length === 0) break;
+    const inside = (v) => pl.keep === 1 ? v.p[pl.axis] >= pl.val : v.p[pl.axis] <= pl.val;
+    const inter = (a, b) => {
+      const da = a.p[pl.axis] - pl.val, db = b.p[pl.axis] - pl.val;
+      const t = da / (da - db || 1e-9);
+      const lerp = (x, y) => x + (y - x) * t;
+      const p = new THREE.Vector3(lerp(a.p.x, b.p.x), lerp(a.p.y, b.p.y), lerp(a.p.z, b.p.z));
+      const n = (a.n && b.n) ? new THREE.Vector3(lerp(a.n.x, b.n.x), lerp(a.n.y, b.n.y), lerp(a.n.z, b.n.z)).normalize() : null;
+      const uv = (a.uv && b.uv) ? [lerp(a.uv[0], b.uv[0]), lerp(a.uv[1], b.uv[1])] : null;
+      const c = (a.c && b.c) ? [lerp(a.c[0], b.c[0]), lerp(a.c[1], b.c[1]), lerp(a.c[2], b.c[2])] : null;
+      return { p, n, uv, c };
+    };
+    const out = [];
+    for (let i = 0; i < poly.length; i++) {
+      const cur = poly[i], prev = poly[(i + poly.length - 1) % poly.length];
+      const curIn = inside(cur), prevIn = inside(prev);
+      if (curIn) {
+        if (!prevIn) out.push(inter(prev, cur));
+        out.push(cur);
+      } else if (prevIn) {
+        out.push(inter(prev, cur));
+      }
+    }
+    poly = out;
+  }
+  if (poly.length < 3) return [];
+  const tris = [];
+  for (let i = 1; i < poly.length - 1; i++) tris.push([poly[0], poly[i], poly[i + 1]]);
+  return tris;
+}
+export function sliceGeometryByBox(srcMesh, refGroup, box) {
+  const geo = srcMesh.geometry;
+  if (!geo || !geo.attributes.position) return null;
+  refGroup.updateMatrixWorld(true);
+  const invM = new THREE.Matrix4().copy(refGroup.matrixWorld).invert();
+  const rel = new THREE.Matrix4().copy(srcMesh.matrixWorld).premultiply(invM);
+  const nm = new THREE.Matrix3().getNormalMatrix(rel);
+  const pos = geo.attributes.position, nor = geo.attributes.normal, uv = geo.attributes.uv, col = geo.attributes.color;
+  const idx = geo.index;
+  const outP = [], outN = [], outU = [], outC = [];
+  const v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  const nTri = idx ? idx.count / 3 : pos.count / 3;
+  for (let t = 0; t < nTri; t++) {
+    let ia, ib, ic;
+    if (idx) { ia = idx.getX(t * 3); ib = idx.getX(t * 3 + 1); ic = idx.getX(t * 3 + 2); }
+    else { ia = t * 3; ib = t * 3 + 1; ic = t * 3 + 2; }
+    const tri = [];
+    for (let k = 0; k < 3; k++) {
+      const vi = k === 0 ? ia : k === 1 ? ib : ic;
+      v[k].fromBufferAttribute(pos, vi).applyMatrix4(rel);
+      const n = nor ? new THREE.Vector3().fromBufferAttribute(nor, vi).applyMatrix3(nm).normalize() : null;
+      const u = uv ? [uv.getX(vi), uv.getY(vi)] : null;
+      const c = col ? [col.getX(vi), col.getY(vi), col.getZ(vi)] : null;
+      tri.push({ p: v[k].clone(), n, uv: u, c });
+    }
+    for (const ct of _clipTriToBox(tri, box)) {
+      for (const vert of ct) {
+        outP.push(vert.p.x, vert.p.y, vert.p.z);
+        if (vert.n) outN.push(vert.n.x, vert.n.y, vert.n.z);
+        if (vert.uv) outU.push(vert.uv[0], vert.uv[1]);
+        if (vert.c) outC.push(vert.c[0], vert.c[1], vert.c[2]);
+      }
+    }
+  }
+  if (!outP.length) return null;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outP), 3));
+  if (outN.length) g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(outN), 3));
+  else g.computeVertexNormals();
+  if (outU.length) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(outU), 2));
+  if (outC.length) g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(outC), 3));
+  g.computeBoundingBox(); g.computeBoundingSphere();
+  return g;
+}
+// Slice every mesh of `group` that passes `filter(mesh, boxLocal)`
+// (boxLocal = the mesh's bounding box in group-local coords) by the
+// region box; returns [{ geo, mat }] in group-local coords. `mat` is
+// the source's material, shared — the caller clones it if it will
+// mutate it.
+export function sliceGroupRegion(group, box, filter) {
+  group.updateMatrixWorld(true);
+  const invM = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  const parts = [];
+  const meshes = [];
+  group.traverse(o => { if (o.isMesh) meshes.push(o); });
+  for (const m of meshes) {
+    const bb = new THREE.Box3().setFromObject(m).applyMatrix4(invM);
+    if (filter && !filter(m, bb)) continue;
+    const geo = sliceGeometryByBox(m, group, box);
+    if (geo) parts.push({ geo, mat: m.material, name: m.name });
+  }
+  return parts;
+}
+
 function addSectionCap(group, zc, islBox, opts = {}) {
   let pts = jaggedFracturePath(opts.seed || 1, zc, opts.hitLx || 0);
   if (opts.xRange) pts = clipPolyX(pts, opts.xRange[0], opts.xRange[1]);
@@ -1560,6 +1674,7 @@ export class BreakupPiece {
         // emissive edge, flames for the first minute) instead of oil.
         if (ctx.wreckage) ctx.wreckage.spawn(this.group.position.x, this.group.position.z, {
           name: (this.carrierName || 'piece') + '-piece', heading: this.heading,
+          side: (this.parentCarrier && this.parentCarrier.side) || 'player',
           along: Math.max(20, (this.segLen || 60) * 0.4), across: 20,
           chunks: 4, slickR0: 22, vx: this.vx, vz: this.vz, born: ctx.time,
           burning: !!this.burning,
@@ -2642,6 +2757,42 @@ export class Helicarrier {
   // transverse crease ribbons across the deck near the hit, and 1-2
   // peel strips hinged along one long edge. Driven (curl) in
   // updateBreakup; strips become light debris pieces at first release.
+  // v1.6.5: the real deck strip — a triangle-slice of the carrier's
+  // own deck in the 12×50 m peel region (textured deck surface + the
+  // real markings, infill and patches that fall in the region), plus
+  // the dark steel body beneath. Returned in the flap's local space
+  // (hinge at x=0, strip spans x 0..12, z −25..+25, deck surface at
+  // y≈0) as [{ geo, mat }] plus the backing-box spec. Used both by
+  // the curling flap on the intact ship (_buildBuckleMeshes) and by
+  // the flying strip piece (_spawnAssemblyPiece 'strip'), so the two
+  // are the same strip: a peeled deck plate, not an invented plank.
+  _deckStripParts(stripZ) {
+    const deckY = deckLocalYAt(stripZ);
+    const yLo = Math.min(deckLocalYAt(stripZ - 25), deckLocalYAt(stripZ + 25)) - 2;
+    const yHi = Math.max(deckLocalYAt(stripZ - 25), deckLocalYAt(stripZ + 25)) + 2;
+    const box = new THREE.Box3(
+      new THREE.Vector3(-12, yLo, stripZ - 25),
+      new THREE.Vector3(0, yHi, stripZ + 25));
+    const isOverlay = (n) => n === 'crackRibbon' || n === 'deckRipple' || n === 'peelStripGroup' || n === 'peelStrip' || n === 'peelStripDeck' || n === 'peelStripBody';
+    const filter = (m, bb) => {
+      if (isOverlay(m.name)) return false;
+      if (m.name.startsWith('deck_top')) return true; // the textured deck surface
+      // Thin surface detail (runway markings, trench infill, patches,
+      // the deck ring): bbox height < 1.5 m and centre inside the region.
+      const h = bb.max.y - bb.min.y;
+      if (h > 1.5) return false;
+      const cx = (bb.min.x + bb.max.x) / 2, cy = (bb.min.y + bb.max.y) / 2, cz = (bb.min.z + bb.max.z) / 2;
+      return cx >= box.min.x && cx <= box.max.x && cy >= box.min.y && cy <= box.max.y && cz >= box.min.z && cz <= box.max.z;
+    };
+    const parts = sliceGroupRegion(this.group, box, filter);
+    // Into flap-local coords: the flap group sits at
+    // (-12, deckY+0.3, stripZ), so the region's hinge edge is x=0.
+    for (const p of parts) p.geo.translate(12, -(deckY + 0.3), -stripZ);
+    // The steel body under the deck plate, tilted to follow the deck's
+    // own slope over the strip (the deck rises ~0.8 m over 50 m).
+    const slope = (deckLocalYAt(stripZ + 25) - deckLocalYAt(stripZ - 25)) / 50;
+    return { parts, backing: { slope, mat: DM.deckInfill } };
+  }
   _buildBuckleMeshes(ctx, hit, mode) {
     this._buckleMeshes = [];
     const rng = this._brkRng;
@@ -2661,11 +2812,21 @@ export class Helicarrier {
     for (let i = 0; i < nStrips; i++) {
       const g = new THREE.Group();
       const stripZ = zc + (i === 0 ? -10 : 30);
-      const geo = new THREE.BoxGeometry(12, 0.5, 50);
-      geo.translate(6, 0, 0); // hinge edge at the group origin
-      const mesh = new THREE.Mesh(geo, DM.capSteel);
-      mesh.name = 'peelStrip';
-      g.add(mesh);
+      // v1.6.5: the flap IS a piece of the deck — the real sliced deck
+      // surface + markings on top of the dark steel body, not a grey
+      // box. (The old BoxGeometry(12, 0.5, 50) in capSteel read as a
+      // dark plank floating beside the hull.)
+      const { parts, backing } = this._deckStripParts(stripZ);
+      for (const p of parts) {
+        const mesh = new THREE.Mesh(p.geo, p.mat);
+        mesh.name = 'peelStripDeck';
+        g.add(mesh);
+      }
+      const body = new THREE.Mesh(new THREE.BoxGeometry(12, 2, 50), backing.mat);
+      body.position.set(6, -1, 0);
+      body.rotation.x = -Math.atan(backing.slope);
+      body.name = 'peelStripBody';
+      g.add(body);
       g.position.set(-12, deckLocalYAt(stripZ) + 0.3, stripZ);
       g.name = 'peelStripGroup';
       this.group.add(g);
@@ -2740,6 +2901,7 @@ export class Helicarrier {
     const g = new THREE.Group();
     let segLen = 30, massFrac = 0.01, areaFrac = 0.4, dragK = 1;
     let halfBeam = 12, halfH = 12, spinMesh = null, spinRate = 0;
+    let sliceClipMats = null; // v1.6.5: the deck slice's clip materials (assigned to the piece below)
     // v1.6.0 V11/D4: clone a mesh into the piece group from its
     // carrier-local transform (robust to nesting — the mesh's matrix
     // relative to the carrier group, decomposed). Materials are cloned
@@ -2781,9 +2943,12 @@ export class Helicarrier {
       segLen = 51; massFrac = 0.008; areaFrac = 0.34; dragK = 1; halfBeam = 12; halfH = 18;
     } else if (kind === 'pod') {
       const pod = this.pods[podIdx];
-      // Shallow dark duct cylinder for body (the flat disc alone is
-      // invisible edge-on), plus the real fan / duct-cap / blur meshes.
-      const duct = new THREE.Mesh(new THREE.CylinderGeometry(19, 19, 8, 20), DM.ductDark);
+      // v1.6.5: the duct is an OPEN ring, not a solid drum — the old
+      // closed CylinderGeometry hid the real fan entirely and read as
+      // a black barrel from the side and a featureless black disc from
+      // above. Through the ring you see the real fan, blur and duct
+      // cap below, exactly as on the intact ship.
+      const duct = new THREE.Mesh(new THREE.CylinderGeometry(19, 19, 8, 20, 1, true), DM.ductDark);
       duct.name = 'asmPodDuct';
       g.add(duct);
       if (pod) {
@@ -2801,30 +2966,119 @@ export class Helicarrier {
       }
       segLen = 38; massFrac = 0.012; areaFrac = 0.44; dragK = 1.5; halfBeam = 19; halfH = 8;
     } else if (kind === 'strip') {
-      // v1.6.2: 2 m thick, so the visual matches the physics proxy
-      // (halfH was already 2 — the old 0.5 m plate read as a black
-      // card edge-on). A peeled deck section is still a plate, but a slab.
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(12, 2, 50), DM.capSteel);
-      plate.name = 'asmStrip';
-      g.add(plate);
+      // v1.6.5: the flying strip is the same real deck slice as the
+      // flap — the textured deck + markings on top of the dark steel
+      // body. The piece group sits at the flap's world position with
+      // the flap's world rotation, so the flap-local parts drop in
+      // unchanged. The strip's region is recovered from the spawn
+      // point's carrier-local position (the flap group sits at the
+      // hinge edge, x=-12, z=stripZ).
+      this.group.updateMatrixWorld(true);
+      const local = this.group.worldToLocal(new THREE.Vector3(worldPos.x, worldPos.y, worldPos.z));
+      const { parts, backing } = this._deckStripParts(local.z);
+      for (const p of parts) {
+        const mesh = new THREE.Mesh(p.geo, p.mat);
+        mesh.name = 'asmStripDeck';
+        g.add(mesh);
+      }
+      const body = new THREE.Mesh(new THREE.BoxGeometry(12, 2, 50), backing.mat);
+      body.position.set(6, -1, 0);
+      body.rotation.x = -Math.atan(backing.slope);
+      body.name = 'asmStripBody';
+      g.add(body);
       segLen = 50; massFrac = 0.002; areaFrac = 0.18; dragK = 3; halfBeam = 6; halfH = 2;
-    } else { // 'deck' — v1.6.3: a recognisable slab of flight deck
-      // (replaces the tetrahedron remnant, and any legacy 'remnant'
-      // spawn). Full beam width (68 m), hull-grey sides, a dark deck
-      // top with a pale runway centreline and deck-edge bars — it reads
-      // as a chunk of the carrier from every angle. Closed boxes
-      // throughout: solid, no hollow shells, no one-sided geometry,
-      // no triangles.
+    } else { // 'deck' — v1.6.5: a real 44 m slice of the ship
+      // (replaces the four invented boxes of v1.6.3, which read as
+      // floating black cards with a white line). A clipped clone of
+      // the carrier group — real deck with its runway markings, real
+      // hull sides, real pod decks — capped with torn steel at both
+      // cuts, exactly like a hull section. The island and the pod fans
+      // leave as their own pieces, so they are hidden in the slice
+      // (no part renders twice). A full 44 m section is ~13% of the
+      // ship's mass, so massFrac is 0.13 (the old 0.03 was tuned for
+      // the invented light slab; keeping it would make a 15,600 t
+      // section drift down like a leaf) and halfH is the section's
+      // real half-height.
       const deckLen = 44;
-      const slab = new THREE.Mesh(new THREE.BoxGeometry(68, 6, deckLen), DM.remnantSteel);
-      slab.name = 'asmDeckSlab'; g.add(slab);
-      const top = new THREE.Mesh(new THREE.BoxGeometry(68, 0.8, deckLen), DM.capSteel);
-      top.position.y = 3.2; top.name = 'asmDeckTop'; g.add(top);
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.0, deckLen * 0.92), DM.whiteMark);
-      stripe.position.y = 3.3; stripe.name = 'asmDeckStripe'; g.add(stripe);
-      const edge = new THREE.Mesh(new THREE.BoxGeometry(68, 1.0, 1.5), DM.lightGrey);
-      edge.position.y = 3.3; edge.position.z = deckLen / 2 - 1; edge.name = 'asmDeckEdge'; g.add(edge);
-      segLen = deckLen; massFrac = 0.03; areaFrac = 0.7; dragK = 1.5; halfBeam = 34; halfH = 3.5;
+      const half = deckLen / 2;
+      this.group.updateMatrixWorld(true);
+      const local = this.group.worldToLocal(new THREE.Vector3(worldPos.x, worldPos.y, worldPos.z));
+      const C = -local.z; // slice centre in d-units
+      const lo = C - half, hi = C + half;
+      const zLo = -hi, zHi = -lo; // carrier-local z range of the slice
+      // v1.6.5: group.userData.carrier points back at this Helicarrier —
+      // a cycle that makes Object3D.clone() throw ("Converting circular
+      // structure to JSON"). beginBreakup strips it before a real
+      // breakup's clones, but the deck slice can also be built on a
+      // live carrier (probes / future callers) — strip it for the
+      // clone and restore it right after, so click-picking keeps working.
+      const savedCarrierRef = this.group.userData.carrier;
+      this.group.userData.carrier = undefined;
+      const clone = this.group.clone(true);
+      this.group.userData.carrier = savedCarrierRef;
+      const overlays = [];
+      clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup') overlays.push(o); });
+      for (const o of overlays) o.parent.remove(o);
+      clone.updateMatrixWorld(true);
+      const invM = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
+      // Drop meshes entirely outside the slice (they are clipped away
+      // anyway — this only saves the clone cost).
+      const outside = [];
+      clone.traverse(o => {
+        if (!o.isMesh) return;
+        const bb = new THREE.Box3().setFromObject(o).applyMatrix4(invM);
+        if (bb.max.z < zLo - 1 || bb.min.z > zHi + 1) outside.push(o);
+      });
+      for (const o of outside) o.parent.remove(o);
+      clone.visible = true;
+      // Centre the slice on the piece origin: the slice's z-centre is
+      // d=C (so the clone's z offset is exactly C) and its vertical
+      // centre is the mean of the two cut sections' centres (same
+      // formula addTornPetals uses for the section centroid).
+      const cyAt = (zc) => (deckLocalYAt(zc) + 0.3 + (hullSectionAt(zc).k - 1)) / 2;
+      const yC = (cyAt(-lo) + cyAt(-hi)) / 2;
+      clone.position.set(0, -yC, C);
+      const locals = [];
+      if (lo > -CARRIER_LEN / 2 + 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), half)); // keep g-local z <= +half
+      if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), half));  // keep g-local z >= -half
+      const clipMats = [];
+      clone.traverse(o => {
+        if (o.isMesh) {
+          o.material = o.material.clone();
+          o.material.clippingPlanes = locals.map(() => new THREE.Plane());
+          o.material.userData.clipLocals = locals;
+          clipMats.push(o.material);
+        }
+      });
+      // Torn caps + petals at the interior cuts (carrier-local zc;
+      // the island trapezoid is skipped — the island left separately).
+      const capSeed = fracSeed(this._brkSeed, 800 + (salt || 0) * 37, this.lastHit ? this.lastHit.lz : 0);
+      const hitLx = plan && plan.hit ? (plan.hit.lx || 0) : 0;
+      const tensionSide = plan && plan.hit && plan.hit.pitch >= 0 ? 'top' : 'bottom';
+      const hotCut = plan ? plan.reason === 'detonation' : false;
+      if (lo > -CARRIER_LEN / 2 + 1) {
+        addSectionCap(clone, -lo, null, { hot: hotCut, seed: capSeed, tensionSide, hitLx });
+        const pg = addTornPetals(clone, -lo, 1, { hot: hotCut, seed: capSeed, tensionSide, hitLx, detonation: hotCut });
+        if (pg) pg.scale.setScalar(1); // no hinge reveal on an assembly piece
+      }
+      if (hi < CARRIER_LEN / 2 - 1) {
+        addSectionCap(clone, -hi, null, { hot: hotCut, seed: capSeed + 13, tensionSide, hitLx });
+        const pg = addTornPetals(clone, -hi, -1, { hot: hotCut, seed: capSeed + 13, tensionSide, hitLx, detonation: hotCut });
+        if (pg) pg.scale.setScalar(1);
+      }
+      // The island tore off as its own piece and the pod fans left as
+      // theirs — hide them in the slice so no part renders twice.
+      // (The duct caps stay: they close the bottom of the empty ducts.)
+      clone.traverse(o => {
+        if (!o.isMesh) return;
+        if (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
+            o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
+            o.name === 'islandAntenna' || o.name === 'islandPanelLine' ||
+            o.name.startsWith('rotorSpin_') || o.name.startsWith('rotorBlur_')) o.visible = false;
+      });
+      g.add(clone);
+      sliceClipMats = clipMats;
+      segLen = deckLen; massFrac = 0.13; areaFrac = 0.7; dragK = 1.5; halfBeam = 34; halfH = 10;
     }
     g.position.copy(worldPos);
     if (worldRot) {
@@ -2866,6 +3120,7 @@ export class Helicarrier {
     piece.burning = piece.reason === 'fire' || piece.reason === 'detonation';
     piece.spinMesh = spinMesh; piece.spinRate = spinRate;
     piece.bornT = ctx.time || 0;
+    if (sliceClipMats) piece.clipMats = sliceClipMats; // v1.6.5 deck slice
     piece.refreshClipPlanes();
     this.pieces.push(piece);
     return piece;
@@ -4298,7 +4553,7 @@ export class Helicarrier {
           this.y = this._floorRestY(); this.group.position.y = this.y;
           if (this.lastCapsize) { this.lastCapsize.rollDeg = +(this.roll * 180 / Math.PI).toFixed(1); this.lastCapsize.durationS = +cap.t.toFixed(1); }
           if (ctx.wreckage) ctx.wreckage.spawn(this.x, this.z, {
-            name: this.name, heading: this.heading,
+            name: this.name, heading: this.heading, side: this.side,
             along: 120, across: 35, chunks: 10, slickR0: 55,
             vx: 0, vz: 0, born: ctx.time, burning: this.fires.length > 0,
           });
@@ -4398,7 +4653,7 @@ export class Helicarrier {
         // with the current for the rest of the round (js/wreckage.js).
         // The short smoke puffs stay as the final gasp only.
         if (ctx.wreckage) ctx.wreckage.spawn(this.x, this.z, {
-          name: this.name, heading: this.heading,
+          name: this.name, heading: this.heading, side: this.side,
           along: 120, across: 35, chunks: 10, slickR0: 55,
           vx: this.vx || 0, vz: this.vz || 0, born: ctx.time,
           burning: this.fires.length > 0, // v1.5.0 D12: burning slick

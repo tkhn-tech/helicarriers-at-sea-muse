@@ -10,9 +10,13 @@
 // persists for the rest of the round.
 //
 // What a wreck leaves:
-//   - debris chunks: low-poly scorched/rust/grey hull fragments
-//     (boxes, flat plates, a few jagged tetrahedra), half-submerged,
-//     bobbing on the Gerstner waves, slowly tumbling;
+//   - debris chunks: REAL fragments of the carrier — triangle-slices
+//     of her own deck (with its runway markings), hull, island and
+//     pod deck, cut from the carrier template (see setTemplate). No
+//     invented boxes, no rust (rust is not a carrier colour), no
+//     scorched-black generic chunks — a fragment at the waterline
+//     must read as a piece of the helicarrier, from any angle.
+//     Half-submerged, bobbing on the Gerstner waves, slowly tumbling;
 //   - an oil slick: a flat radial-gradient sheen on the water that
 //     grows (spreads) and thins over minutes, never vanishing;
 //   - drift: the whole field rides a steady surface current
@@ -46,6 +50,7 @@
 // a live carrier or jet sails straight through a wreck field
 // untouched, exactly as it sailed through the old debris sprites.
 import * as THREE from 'three';
+import { sliceGroupRegion } from './carrier.js';
 
 export const WRECK_MAX_CHUNKS = 144;
 export const WRECK_MAX_SLICKS = 24;
@@ -98,22 +103,20 @@ export class WreckageField {
     this.group.name = 'wreckage';
     scene.add(this.group);
     this.oilTex = makeOilTexture();
-    // Shared chunk geometries/materials — one draw setup per chunk,
-    // no per-chunk GPU allocation.
-    this.chunkGeos = [
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.BoxGeometry(1, 1, 1), // flat plate (scaled thin)
-      new THREE.BoxGeometry(1.6, 0.5, 1.2), // flat plating shard (v1.6.3: no tetrahedra — debris reads as torn plating, not triangles)
-    ];
-    this.chunkMats = [
-      new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.9, metalness: 0.3 }), // scorched black
-      new THREE.MeshStandardMaterial({ color: 0x33383d, roughness: 0.9, metalness: 0.3 }), // scorched steel (breakup cap colour)
-      new THREE.MeshStandardMaterial({ color: 0x4a2c1a, roughness: 0.95, metalness: 0.2 }), // rust
-      new THREE.MeshStandardMaterial({ color: 0x5a646e, roughness: 0.8, metalness: 0.4 }), // bare hull grey
-    ];
+    // v1.6.5: the chunk pool holds PLACEHOLDER geometry/material —
+    // the real fragments are baked from the carrier template by
+    // setTemplate() (called from game.js once the models load) and
+    // assigned per chunk at spawn, by side. A pool mesh is never
+    // visible with the placeholder: spawn() assigns the real fragment
+    // before showing it, and spawns no chunks at all when the library
+    // is empty (a slick alone — never an invented fragment).
+    this._dummyGeo = new THREE.BoxGeometry(1, 1, 1);
+    this._dummyMat = new THREE.MeshStandardMaterial({ color: 0x5a646e, roughness: 0.8, metalness: 0.4 });
+    this.chunkMats = []; // every library material (game.js registers these as plain/fog materials)
+    this._lib = null; // [{geo, mats, matsEnemy, natLen, natWid, natThk}]
     this.chunkPool = [];
     for (let i = 0; i < WRECK_MAX_CHUNKS; i++) {
-      const m = new THREE.Mesh(this.chunkGeos[i % this.chunkGeos.length], this.chunkMats[i % this.chunkMats.length]);
+      const m = new THREE.Mesh(this._dummyGeo, this._dummyMat);
       m.visible = false;
       m.userData.wreck = null;
       this.group.add(m);
@@ -148,6 +151,105 @@ export class WreckageField {
     }
     this.fields = []; // {name, born, chunks:[rec], slick, x, z, heading, r0}
     this.spawned = 0; // lifetime count (probes / dbgInfo)
+  }
+  // Merge non-indexed sliced parts into one geometry with groups, so
+  // a multi-material fragment (deck surface + its runway markings)
+  // renders as a single pool mesh with a material array.
+  // (Parts are the slicer's non-indexed output, so this is a plain
+  // attribute concatenation.)
+  _mergeParts(parts) {
+    const merged = new THREE.BufferGeometry();
+    const attrs = ['position', 'normal', 'uv', 'color'];
+    for (const a of attrs) {
+      const arrays = parts.map(p => p.geo.attributes[a]).filter(Boolean);
+      if (!arrays.length || arrays.length !== parts.length) continue;
+      const total = arrays.reduce((s, x) => s + x.array.length, 0);
+      const out = new Float32Array(total);
+      let o = 0;
+      for (const arr of arrays) { out.set(arr.array, o); o += arr.array.length; }
+      merged.setAttribute(a, new THREE.BufferAttribute(out, arrays[0].itemSize));
+    }
+    let start = 0;
+    parts.forEach((p, i) => {
+      const count = p.geo.attributes.position.count;
+      merged.addGroup(start, count, i);
+      start += count;
+    });
+    merged.computeBoundingBox();
+    // v1.6.5: centre the fragment on its own origin. The sliced parts
+    // keep template-local coords (e.g. a deck piece cut at z −90..−60
+    // has its vertices 60–90 m from the origin) — without this, a pool
+    // mesh placed at the field position renders the fragment up to
+    // ~90 m away from where the field thinks it is, and mostly under
+    // the water. Centring makes the mesh origin the fragment centre,
+    // so the field position, freeboard and wave sampling all act on
+    // the fragment itself. Sizes are unchanged by the translate.
+    const c = merged.boundingBox.getCenter(new THREE.Vector3());
+    merged.translate(-c.x, -c.y, -c.z);
+    merged.computeBoundingBox(); merged.computeBoundingSphere();
+    return { geo: merged, mats: parts.map(p => p.mat) };
+  }
+  // v1.6.5: bake the fragment library from the carrier template —
+  // every chunk is a triangle-slice of the real ship (see
+  // sliceGroupRegion in carrier.js). Called once, from game.js after
+  // the models load. Two sides: enemy fragments use the crimson
+  // livery on hull/island/deck_outer (mirroring applyEnemyLivery);
+  // the deck texture and markings are untinted on both sides.
+  setTemplate(template) {
+    if (this._lib) return; // baked once
+    if (!template || !template.group) return;
+    const group = template.group;
+    const lib = [];
+    const isOverlay = (n) => n === 'crackRibbon' || n === 'deckRipple' || n === 'peelStripGroup' || n === 'peelStrip';
+    const thinFilter = (box) => (m, bb) => {
+      if (isOverlay(m.name)) return false;
+      if (m.name.startsWith('deck_top')) return true; // the textured deck surface
+      const h = bb.max.y - bb.min.y;
+      if (h > 1.5) return false; // thin surface detail only (markings, infill, patches)
+      const cx = (bb.min.x + bb.max.x) / 2, cy = (bb.min.y + bb.max.y) / 2, cz = (bb.min.z + bb.max.z) / 2;
+      return cx >= box.min.x && cx <= box.max.x && cy >= box.min.y && cy <= box.max.y && cz >= box.min.z && cz <= box.max.z;
+    };
+    const scorchedMat = new THREE.MeshStandardMaterial({ color: 0x2e2c2a, roughness: 0.95, metalness: 0.2 }); // soot-darkened hull
+    // Boxes are in template-local coords (x beam, z length, y up;
+    // deck y ≈ −4.65..+0.86, keel ≈ −13, island top ≈ +22).
+    const SPECS = [
+      { name: 'deckA', src: 'deck_top', markings: true, box: [[-16, -7, -90], [16, 3, -60]] },
+      { name: 'deckB', src: 'deck_top', markings: true, box: [[-12, -7, 30], [12, 3, 55]] },
+      { name: 'deckC', src: 'deck_top', markings: true, box: [[-8, -7, -10], [8, 3, 8]] },
+      { name: 'hullPort', src: 'hull_', scorched: true, box: [[-36, -13, -50], [-22, -2, -20]] },
+      { name: 'hullStbd', src: 'hull_', box: [[22, -13, 50], [36, -2, 80]] },
+      { name: 'island', src: 'island', box: [[10, 5, 55], [28, 22, 85]] },
+      { name: 'podDeck', src: 'deck_outer', box: [[-46, -7, 50], [-26, 3, 78]] },
+      { name: 'duct', src: 'hull_', box: [[28, -9, -88], [52, 1, -58]] },
+    ];
+    for (const spec of SPECS) {
+      const box = new THREE.Box3(
+        new THREE.Vector3(spec.box[0][0], spec.box[0][1], spec.box[0][2]),
+        new THREE.Vector3(spec.box[1][0], spec.box[1][1], spec.box[1][2]));
+      const filter = spec.markings ? thinFilter(box) : (m) => m.name.startsWith(spec.src);
+      const parts = sliceGroupRegion(group, box, filter);
+      if (!parts.length) continue;
+      const { geo, mats } = this._mergeParts(parts);
+      const matsEnemy = parts.map(p => {
+        const n = p.name || '';
+        if (n.startsWith('hull_') || n.startsWith('island_') || n === 'deck_outer') {
+          const cm = p.mat.clone(); cm.color.setHex(0x7a2e26); return cm;
+        }
+        return p.mat;
+      });
+      const bb = geo.boundingBox;
+      const dims = [bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z].sort((a, b) => b - a);
+      const entry = { name: spec.name, geo, mats, matsEnemy, natLen: dims[0], natWid: dims[1], natThk: dims[2] };
+      lib.push(entry);
+      if (spec.scorched) {
+        // A burnt plate: the same fragment, soot-darkened — the
+        // carrier's own hull, scorched, not a generic black box.
+        lib.push({ ...entry, name: spec.name + 'Scorch', mats: mats.map(() => scorchedMat), matsEnemy: mats.map(() => scorchedMat) });
+      }
+    }
+    if (!lib.length) { console.warn('wreckage: fragment library baked empty — chunks disabled'); return; }
+    this._lib = lib;
+    this.chunkMats = [...new Set(lib.flatMap(f => [...f.mats, ...f.matsEnemy]))];
   }
   // Current the fields drift on: steady, ~0.3 m/s in Calm, a touch
   // faster as the stage wind rises (STAGES wind 5/10/15/20). The
@@ -196,7 +298,9 @@ export class WreckageField {
   // after reclaiming (cannot happen while fields exist — reclaim frees
   // whole fields — but a single huge request is clamped, never fatal).
   spawn(x, z, opts = {}) {
-    const n = Math.min(opts.chunks || WRECK_CHUNKS_INTACT, WRECK_MAX_CHUNKS);
+    // v1.6.5: chunks: 0 is a real value (a crashed jet leaves a slick
+    // only) — do not let the || default turn it into 10.
+    const n = Math.min(opts.chunks !== undefined ? opts.chunks : WRECK_CHUNKS_INTACT, WRECK_MAX_CHUNKS);
     // Make room: purge finished fades, then fade the oldest field if
     // still short. A fade frees its slots in ~3 s — the spawn does not
     // wait for it, it just gets fewer chunks if the pools are full
@@ -216,6 +320,12 @@ export class WreckageField {
     }
     const heading = opts.heading || 0;
     const along = opts.along || 120, across = opts.across || 35;
+    const side = opts.side === 'enemy' ? 'enemy' : 'player';
+    const lib = this._lib || [];
+    if (!lib.length && !this._libWarned) {
+      this._libWarned = true;
+      console.warn('wreckage: no fragment library — spawning slick only, no chunks');
+    }
     const fx = Math.sin(heading), fz = -Math.cos(heading);
     const rx = Math.cos(heading), rz = Math.sin(heading);
     const field = {
@@ -228,6 +338,12 @@ export class WreckageField {
     for (let i = 0; i < n; i++) {
       const mesh = this._allocChunk();
       if (!mesh) break;
+      // v1.6.5: the chunk IS a fragment of the carrier — picked from
+      // the baked library by side, scaled UNIFORMLY so the deck
+      // texture and runway markings are never stretched. Without a
+      // library there are no chunks at all (slick only).
+      if (!lib.length) break;
+      const f = lib[(i + this.spawned) % lib.length];
       // Scatter along the hull axis (elongated ellipse), denser near
       // the centre; a couple of big hull plates, the rest small frags.
       const a = (Math.random() * 2 - 1), b = (Math.random() * 2 - 1);
@@ -236,10 +352,12 @@ export class WreckageField {
       const cx = x + fx * da + rx * db;
       const cz = z + fz * da + rz * db;
       const big = i < 2;
-      const len = big ? 22 + Math.random() * 12 : 5 + Math.random() * 13;
-      const wid = big ? 8 + Math.random() * 5 : 3 + Math.random() * 6;
-      const thk = 1.5 + Math.random() * 2;
-      mesh.scale.set(len, thk, wid);
+      const wantLen = big ? 22 + Math.random() * 12 : 5 + Math.random() * 13;
+      const k = Math.max(0.35, Math.min(1.8, wantLen / f.natLen));
+      const len = f.natLen * k, wid = f.natWid * k, thk = f.natThk * k;
+      mesh.geometry = f.geo;
+      mesh.material = side === 'enemy' ? f.matsEnemy : f.mats;
+      mesh.scale.setScalar(k);
       mesh.position.set(cx, 0, cz);
       mesh.rotation.set((Math.random() - 0.5) * 0.25, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.25);
       mesh.visible = true;
@@ -255,7 +373,7 @@ export class WreckageField {
         vz: (opts.vz || 0) * 0.3 + Math.cos(oa) * spread,
         yaw: mesh.rotation.y, yawRate: Math.max(-0.2 / len, Math.min(0.2 / len, (Math.random() - 0.5) * 0.05)),
         bobPhase: Math.random() * Math.PI * 2, bobAmp: 0.25 + Math.random() * 0.35,
-        thk, len, wid,
+        thk, len, wid, k,
       });
     }
     const slick = this._allocSlick();
@@ -343,8 +461,14 @@ export class WreckageField {
         // along the chunk's length and averaged: a 26 m plate does
         // not rise and fall with a 12 m wavelength wave, a 6 m
         // fragment does. Tilt comes from the local wave slope, scaled
-        // down with size; freeboard from thickness (a 3 m plate sits
-        // ~1.8 m down, ~1.2 m showing); yaw rate capped at 0.2/L.
+        // down with size; freeboard from thickness — the centre sits
+        // 0.3×thk below the mean surface, so the top rides
+        // 0.2×thk above it (a 3 m plate shows ~0.6 m, an 11 m hull
+        // block ~2.2 m). The old 0.6 factor buried chunky real
+        // fragments: an 11 m block's top sat 1.1 m under the surface
+        // and read as nothing at all. The fragments are centred on
+        // their origin (see _mergeParts), so this acts on the
+        // fragment itself. Yaw rate capped at 0.2/L.
         const len = rec.len || 10;
         const fx = Math.sin(rec.yaw), fz = Math.cos(rec.yaw);
         const wh0 = this.sea.waveHeight(rec.x, rec.z, time);
@@ -354,7 +478,7 @@ export class WreckageField {
         const od = this.sea.getOceanDataAt(rec.x, rec.z, time);
         const tiltScale = Math.min(1, 10 / len); // small fragments follow the slope, big plates average it out
         rec.yaw += Math.max(-0.2 / len, Math.min(0.2 / len, rec.yawRate)) * dt;
-        rec.mesh.position.set(rec.x, wh - rec.thk * 0.6, rec.z);
+        rec.mesh.position.set(rec.x, wh - rec.thk * 0.3, rec.z);
         rec.mesh.rotation.y = rec.yaw;
         rec.mesh.rotation.x = od.slopeZ * tiltScale;
         rec.mesh.rotation.z = -od.slopeX * tiltScale;
@@ -369,8 +493,9 @@ export class WreckageField {
         f.fading += dt;
         const ff = Math.min(1, f.fading / 3);
         for (const rec of f.chunks) {
-          const k = 1 - ff;
-          rec.mesh.scale.set(rec.len * k, rec.thk * k, rec.wid * k);
+          // v1.6.5: fragments are scaled uniformly (rec.k), so the fade
+          // shrinks them uniformly too — never stretch a deck fragment.
+          rec.mesh.scale.setScalar(rec.k * (1 - ff));
         }
         if (f.slick) f.slick.material.opacity = 0.55 * (1 - ff);
         if (f.ring) f.ring.material.opacity = 0.8 * (1 - ff);

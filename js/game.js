@@ -2398,6 +2398,9 @@ async function startAttract() {
     G.playerN = 2; G.enemyN = 2; G.stage = 0; G.form = 'C'; G.baseAlt = 350;
     initScene();
     G.models = await loadModels();
+    // v1.6.5: bake the wreckage fragment library from the carrier
+    // template, so every debris chunk is a real piece of the ship.
+    if (G.wreckage) G.wreckage.setTemplate(G.models.heli);
     G.playerFleet = spawnFleet('player', 2, 1200, 0);
     G.enemyFleet = spawnFleet('enemy', 2, -1200, Math.PI);
     G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
@@ -2461,6 +2464,9 @@ async function startGame() {
       throw err;
     }
   }
+  // v1.6.5: bake the wreckage fragment library from the carrier
+  // template (idempotent — setTemplate bakes once).
+  if (G.wreckage) G.wreckage.setTemplate(G.models.heli);
   G.playerFleet = spawnFleet('player', G.playerN, 1500, 0);
   G.enemyFleet = spawnFleet('enemy', G.enemyN, -1500, Math.PI);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];

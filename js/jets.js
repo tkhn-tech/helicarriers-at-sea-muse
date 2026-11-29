@@ -769,7 +769,11 @@ export class FighterJet {
         this._despawned = true;
         this.group.visible = false;
         if (ctx.wreckage) {
-          ctx.wreckage.spawn(this.x, this.z, { chunks: 4, slickR0: 12, along: 8, across: 6, heading: this.heading, name: 'jet-wreck' });
+          // v1.6.5: a crashed jet leaves an oil slick only — the
+          // wreckage chunks are carrier fragments, and a jet crash
+          // must not drop carrier deck plates (Hurricane did the
+          // same: one slick for a crashed jet).
+          ctx.wreckage.spawn(this.x, this.z, { chunks: 0, slickR0: 12, along: 8, across: 6, heading: this.heading, name: 'jet-wreck' });
         } else if (ctx.vfx.liveSprites() < 300) {
           for (let i = 0; i < 4; i++) {
             const d = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 6, seaH + 0.3, this.z + (Math.random() - 0.5) * 6, 90, 3, 2, 0.1, 0x1a1a1a, 0.7);
