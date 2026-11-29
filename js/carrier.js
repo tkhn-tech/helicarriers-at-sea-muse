@@ -1853,6 +1853,11 @@ export class Helicarrier {
     // v1.5.0 §3: freefall tear-off (aero load finishing weakened
     // damage) fires at most once per fall.
     this._fallTearDone = false;
+    // v1.6.6: the same tear-off, for an alive gravity descent
+    // (a crippled ship sinking under partial lift) — once per
+    // descent, re-armed when controlled flight resumes.
+    this._descentTearDone = false; this._descentTearT = 0;
+    this.lastDescentTear = null; // v1.6.6 R11: gate snapshot at tear time (probe evidence)
     // v1.5.0 sinking: flood-stage list/trim steps + implosion flag.
     this._sinkFloodStage = 0; this._sinkImploded = false;
     this._sinkTrimTarget = 0;
@@ -2177,7 +2182,12 @@ export class Helicarrier {
     // otherwise fire twice for one kill.
     // v1.5.0: a capsizing carrier cannot detonate either — her death is
     // the flooding roll, and a mid-capsize breakup would break the D8 path.
-    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing') return;
+    // v1.6.6: a carrier already sinking intact cannot detonate either —
+    // she is dead and going down whole; a late reactor detonation
+    // breaking her apart on the way down only converts a whole
+    // sinking into a disintegration. (The D11 post-splashdown
+    // cook-offs — visual pops — are untouched.)
+    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || this.state === 'sinking') return;
     // v1.2.0: explosions scale with what blew up — a reactor breach is
     // bigger and more violent than a magazine hit, which is bigger than
     // a deck hit. (Damage amounts and detonation gates are unchanged.)
@@ -2198,6 +2208,14 @@ export class Helicarrier {
       for (const c of ctx.carriers) if (c !== this) c.blastImpulse(this.x, this.z, 60 * scale, bkey);
     }
     ctx.msg(`${this.name}: ${zoneKey === 'reactor' ? 'REACTOR' : 'MAGAZINE'} DETONATION`);
+    // v1.6.6: a low-energy detonation (slow ship, low altitude, small
+    // hit — below the battle-speed floor of ~2.8) kills the ship but
+    // does not shatter her: she falls whole and the water-impact
+    // ladder decides her fate. The blast FX above still plays.
+    if (this._breakEnergy('detonation', { zone: zoneKey }) < 1.8) {
+      this.startFall(ctx, `${zoneKey === 'reactor' ? 'reactor' : 'magazine'} detonation — hull intact`);
+      return;
+    }
     this.breakUp(ctx, 'detonation', { zone: zoneKey });
   }
   startFall(ctx, reason, opts = {}) {
@@ -2288,7 +2306,15 @@ export class Helicarrier {
       const fireF = 1 + 0.12 * Math.min(4, this.fires.length);
       const liftF = 1 - 0.35 * Math.min(1, liftThrustAtImpact);
       const frag = (impactSpeed / 65) * attF * (1.3 - 0.6 * this.hpFrac) * fireF * liftF;
-      const outcome = frag < 1.0 ? 'intact' : frag < 1.8 ? 'partial' : 'shatter';
+      // v1.6.6 rebalance: the intact/partial boundary moves 1.0 ->
+      // 1.3 and the partial/shatter boundary 1.8 -> 2.2. The measured
+      // frag distribution is bimodal with a clean gap (10 kills at
+      // <= 1.03, 7 at >= 2.15, nothing between), so the new
+      // thresholds sit in the gap: slow falls (residual lift) now
+      // sink intact instead of shedding a piece, and the marginal
+      // shatter (frag 2.15) becomes a partial break. Fast falls
+      // (frag >= 2.36, ~80 m/s) still shatter, as physics demands.
+      const outcome = frag < 1.3 ? 'intact' : frag < 2.2 ? 'partial' : 'shatter';
       // v1.5.0 D10 slamming shatter: entry angle decides the damage.
       // Nose-down (|pitch| > 0.25): bow-flare slamming — the bow
       // crumples and the slam load runs aft as a whipping wave.
@@ -2308,10 +2334,22 @@ export class Helicarrier {
         const ivx = fwd.x * (this.forwardSpeed || 0) * 0.3, ivz = fwd.z * (this.forwardSpeed || 0) * 0.3;
         if (outcome === 'shatter') {
           if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, bowCrumple: true });
-          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 3, midshipCut: true });
+          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, midshipCut: true }); // v1.6.6: flat shatter 3 cuts -> 2 (3 sections, consistent with the nose-down shatter's 2 cuts + bow crumple)
           else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, mode: 'diagonal' });
         }
         else this.breakUp(ctx, 'water impact', { cuts: 1, energy: 1.4, impactVx: ivx, impactVz: ivz });
+        return;
+      }
+      // v1.6.6: a badly damaged hull arriving rolled over does not
+      // sink upright — she capsizes (D8 flooding roll) instead. The
+      // D8 path was unreachable in normal play (0 of 37 v1.6.5 kills
+      // capsized: it needs state 'alive', and a falling ship is never
+      // alive). The water arrival is the physical moment for it —
+      // the ship is already at the sea, so the staged list runs from
+      // the surface. A capsize is still a WHOLE outcome: she sinks
+      // intact, on her side.
+      if (Math.abs(rollW) > 0.25 && this.hpFrac <= 0.35) {
+        this.startCapsize(ctx, { fromWater: true });
         return;
       }
       this.state = 'sinking';
@@ -2362,9 +2400,13 @@ export class Helicarrier {
   // (breakHinge, added to roll in update()) until separation — true
   // geometric bending waits for phase 4. The old single-frame breakUp
   // (all pieces in one frame) is gone.
-  breakUp(ctx, reason, opts = {}) {
-    if (this.state === 'gone' || this.state === 'rested' || this.breakState !== 'none' || this.state === 'capsizing') return;
-    const fallVy = this.state === 'falling' ? this.vy : -5; // capture before state flips
+  // v1.6.6: breakup energy, factored out of breakUp() so detonate()
+  // can make the same decision with the same number: severity x
+  // speed x altitude x attitude (x1.3 detonation, x kill-kind
+  // energyMul). Identical inputs give an identical value — the gate
+  // in detonate() and the cut/pulverisation thresholds in breakUp()
+  // can never disagree about a kill's energy.
+  _breakEnergy(reason, opts = {}) {
     const hit = this.lastHit || {
       zone: 'reactor', amount: 30, lx: 0, lz: 0,
       speed: this.forwardSpeed, alt: this.y, pitch: this.pitch, roll: this.roll,
@@ -2377,6 +2419,26 @@ export class Helicarrier {
     let energy = severity * speedF * altF * attF;
     if (reason === 'detonation') energy *= 1.3;
     if (opts.energy) energy = opts.energy;
+    const killKind = reason === 'detonation' ? (opts.zone === 'reactor' ? 'reactor' : 'magazine')
+      : reason === 'water impact' ? 'water'
+      : reason === 'fire' ? 'fire' : 'structural';
+    const energyMul = { reactor: 1.15, magazine: 1.1, structural: 1.0, fire: 0.8, water: 1.0 }[killKind];
+    return energy * energyMul;
+  }
+  breakUp(ctx, reason, opts = {}) {
+    if (this.state === 'gone' || this.state === 'rested' || this.breakState !== 'none' || this.state === 'capsizing') return;
+    const fallVy = this.state === 'falling' ? this.vy : -5; // capture before state flips
+    const hit = this.lastHit || {
+      zone: 'reactor', amount: 30, lx: 0, lz: 0,
+      speed: this.forwardSpeed, alt: this.y, pitch: this.pitch, roll: this.roll,
+      heading: this.heading, lift: this.lift,
+    };
+    let energy = this._breakEnergy(reason, opts);
+    // v1.6.6: severity/speedF stay as locals — the Phase 0 FX below
+    // and the break plan use them directly (they are inputs to the
+    // energy, not the energy itself).
+    const severity = Math.max(0.6, Math.min(2, hit.amount / 40));
+    const speedF = 1 + Math.min(1.5, Math.abs(hit.speed) / 16);
     // v1.4.1 breakup variety: the kill kind picks a profile — a
     // reactor detonation tears fast and cooks off repeatedly, a
     // magazine detonation is nearly as violent, a structural fall
@@ -2399,7 +2461,7 @@ export class Helicarrier {
       water: { stagger: [0.08, 0.18], crack: [0.3, 0.5], hinge: [3, 6], releaseStart: [0.5, 0.8], cookoffs: [0, 1], energyMul: 1.0, order: 'nearest' },
     }[killKind];
     const lerp = (a, b) => a + rng() * (b - a);
-    energy *= PROFILE.energyMul;
+    // (v1.6.6: energyMul is applied inside _breakEnergy, not here.)
     // v1.5.0 destruction modes (research §8/§9, Tier 1 -> Tier 2): the
     // kill kind + seeded RNG pick ONE mode per kill; opts.mode forces
     // one (probes). Damage amounts/gates do not move — only the
@@ -2419,11 +2481,17 @@ export class Helicarrier {
       } else if (killKind === 'water') {
         mode = r < 0.4 ? 'diagonal' : 'transverse';
       } else { // structural / fire
+        // v1.6.6 rebalance: crippled (D9 — sheds pieces, core falls
+        // and sinks) up 17% -> 25%, so more kills end as a crippled
+        // flight then an intact sinking; asymmetric down 18% -> 12%,
+        // transverse down 20% -> 18%. Capsize/longitudinal/diagonal
+        // unchanged. (This table is only reached from a collision or
+        // a mid-fall stress breakup, so its leverage is limited.)
         if (r < 0.15 && this.hpFrac <= 0.35) mode = 'capsize';
-        else if (r < 0.32) mode = 'crippled';
-        else if (r < 0.47) mode = 'longitudinal';
-        else if (r < 0.62) mode = 'diagonal';
-        else if (r < 0.80) mode = 'asymmetric';
+        else if (r < 0.40) mode = 'crippled';
+        else if (r < 0.55) mode = 'longitudinal';
+        else if (r < 0.70) mode = 'diagonal';
+        else if (r < 0.82) mode = 'asymmetric';
         else mode = 'transverse';
       }
     }
@@ -2445,11 +2513,17 @@ export class Helicarrier {
     const asymmetric = mode === 'asymmetric';
     // Cut count from energy: 2 pieces for a light kill, up to 6 for a
     // violent one. A forced count (water impact) overrides.
+    // v1.6.6 rebalance: a normal battle-speed detonation (energy
+    // ~2.8-3.2) splits the hull into 3 big sections (2 cuts), not 4-5;
+    // 4 sections only above 3.8, 5 only above 5.0, 6 only above 6.5.
+    // Piece count and pulverisation now escalate together (see D7
+    // below), so the most violent kills — and only those — get both
+    // many pieces and a debris cloud.
     let nCuts = 1;
-    if (energy > 1.2) nCuts = 2;
-    if (energy > 2.0) nCuts = 3;
-    if (energy > 3.0) nCuts = 4;
-    if (energy > 4.5) nCuts = 5;
+    if (energy > 1.8) nCuts = 2;
+    if (energy > 3.8) nCuts = 3;
+    if (energy > 5.0) nCuts = 4;
+    if (energy > 6.5) nCuts = 5;
     if (opts.cuts) nCuts = opts.cuts;
     nCuts = Math.max(1, Math.min(5, nCuts));
     const hitAlong = Math.max(-1, Math.min(1, -hit.lz / (CARRIER_LEN / 2))); // +1 = bow
@@ -2496,11 +2570,15 @@ export class Helicarrier {
     if (asymmetric) {
       const hitSide = cutOff >= 0 ? 1 : -1;
       let kept = cuts.filter(c => c === cutOff || (c - cutOff) * hitSide > 0);
-      if (kept.length < 3) {
+      // v1.6.6: the clustered additions are capped at the
+      // energy-justified cut count — an asymmetric breakup must not
+      // add cuts the kill's energy does not justify.
+      const asymMax = Math.min(3, nCuts);
+      if (kept.length < asymMax) {
         for (const rOff of [35, 70, 105]) {
           const cand = cutOff + hitSide * rOff + (rng() - 0.5) * 8;
           if (cand >= -150 && cand <= 150 && !kept.some(c => Math.abs(c - cand) < 30)) kept.push(cand);
-          if (kept.length >= 3) break;
+          if (kept.length >= asymMax) break;
         }
       }
       cuts.length = 0;
@@ -2539,17 +2617,33 @@ export class Helicarrier {
     }
     // v1.5.0 D7 pulverisation rule (DECIDED — predictable from the
     // kill, never random): a segment pulverises iff the kill is a
-    // detonation, the segment CONTAINS the detonation point, and
-    // energy >= 3.0 — OR energy >= 4.5 and it is the centre segment
-    // (a detonation inside the segment). Forced 'pulverised' mode
-    // pulverises the centre segment (probes). A pulverised segment is
-    // not a piece at all: it becomes a debris burst + a few large
-    // remnants at its release time (see _separatePiece).
-    for (const seg of segments) {
+    // detonation and the segment is the blast segment, at high
+    // energy — OR it is the centre segment at extreme energy.
+    // v1.6.6 rebalance: the thresholds move up (hit 3.0 -> 3.8,
+    // centre 4.5 -> 5.0) and the blast segment is now the ONE segment
+    // whose centre is nearest the detonation point. The old
+    // containsHit test pulverised TWO segments whenever the
+    // detonation sat on a cut (the first cut runs through the hit),
+    // doubling the debris cloud — measured in v1.6.5: 15 of 22
+    // detonations pulverised, 2 segments each, 7-11 pieces total.
+    // Battle-speed bomb/missile detonations run 2.84-3.21, so only a
+    // flank-speed, high-altitude or big-hit detonation pulverises
+    // the hit segment now, and only the most violent kills (energy
+    // >= 5.0, e.g. a catastrophic collision detonation) take the
+    // centre segment too. Forced 'pulverised' mode pulverises the
+    // centre segment (probes). A pulverised segment is not a piece
+    // at all: it becomes a debris burst + a few large remnants at
+    // its release time (see _separatePiece).
+    let hitSeg = 0;
+    for (let i = 1; i < segments.length; i++) {
+      if (Math.abs(segments[i].centre - cutOff) < Math.abs(segments[hitSeg].centre - cutOff)) hitSeg = i;
+    }
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
       const containsHit = seg.lo <= cutOff && seg.hi >= cutOff;
       const isCentre = Math.abs(seg.centre) < 60;
       if (mode === 'pulverised') seg.pulverised = isCentre || containsHit;
-      else if (reason === 'detonation') seg.pulverised = (containsHit && energy >= 3.0) || (isCentre && energy >= 4.5);
+      else if (reason === 'detonation') seg.pulverised = (i === hitSeg && energy >= 3.8) || (isCentre && energy >= 5.0);
       else seg.pulverised = false;
     }
     // v1.5.0 D2 longitudinal deck split: the deck unzips along the
@@ -3186,8 +3280,60 @@ export class Helicarrier {
   // in steps (10° -> 20° -> 30°+) tied to events, then she rolls to
   // 90° and sinks on her side, intact. Driven by the existing zone
   // HP / flooding state — no new damage number.
-  startCapsize(ctx) {
-    if (this.state !== 'alive') return;
+  // v1.6.6: one weakened assembly tearing off on the airstream — a
+  // dead pod rips off its mount (list jumps toward the dead side),
+  // otherwise the island shears at its base. Factored out of the
+  // falling branch so the alive gravity descent can use the same
+  // mechanism: the single-piece loss needs the tear to happen on a
+  // descent that lands intact, and intact landings are almost all
+  // alive descents — the falling branch's tear-offs land at 72-84
+  // m/s and always break at the water. Returns true if the tear
+  // fired (the caller's once-per-descent flag is consumed even when
+  // the island is outside the surviving core and nothing spawns).
+  // v1.6.6 R11 gate (Nicholas's ruling, 29 Nov): the descent
+  // tear-off may only fire on a ship that is ALREADY BADLY DAMAGED
+  // — hull at wreck level (hpFrac <= 0.35, the level the capsize
+  // diversion uses) AND at least one lift pod already dead or at
+  // half health or worse. The shed assembly is then always a
+  // weakened one; a ship with healthy lift never sheds anything.
+  _badlyDamaged() {
+    return this.hpFrac <= 0.35 && this.pods.some(p => !p.alive || p.hp <= ZONE_HP.pod * 0.5);
+  }
+  _tryTearOff(ctx) {
+    const seaH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
+    if (this.y <= seaH + 80 || this._brkRng() >= (1 - this.hpFrac) * 0.08) return false;
+    // v1.6.0 duplicates fix (C): after a D9 the surviving core is
+    // the only hull left — only tear off an assembly still on it.
+    // A pod/island outside the core range already left with its
+    // segment in the first breakup, and a pod whose meshes are
+    // already hidden was already torn off; tearing either off
+    // again would duplicate it.
+    const onCore = (d) => !this._coreRange || (d >= this._coreRange[0] && d <= this._coreRange[1]);
+    const deadPod = this.pods.findIndex(p => !p.alive && onCore(-p.local.z) && p.meshes.some(m => m.visible));
+    this.group.updateMatrixWorld(true);
+    if (deadPod >= 0) {
+      const pod = this.pods[deadPod];
+      const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
+      this._spawnAssemblyPiece(ctx, 'pod', deadPod, wp);
+      this._addListStep(0.05, 'pod torn off in the fall', pod.local.x);
+    } else {
+      const ib = this._islandBoxLocal();
+      const cx = ib ? (ib.min.x + ib.max.x) / 2 : 20;
+      const cy = ib ? (ib.min.y + ib.max.y) / 2 : 15;
+      const cz = ib ? (ib.min.z + ib.max.z) / 2 : 72;
+      if (onCore(-cz)) {
+        const wp = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
+        this._spawnAssemblyPiece(ctx, 'island', undefined, wp);
+      }
+    }
+    return true;
+  }
+  startCapsize(ctx, opts = {}) {
+    // v1.6.6: a water-arrival capsize (from _waterImpact) starts from
+    // the sea in state 'falling'; a mid-air capsize stays impossible
+    // — the breakUp() capsize diversion still requires 'alive', so a
+    // ship cannot capsize at 300 m and descend at 0.5 m/s for 10 min.
+    if (this.state !== 'alive' && !(opts.fromWater && this.state === 'falling')) return;
     this.state = 'capsizing';
     this._crippled = false;
     const deadX = this.pods.filter(p => !p.alive).reduce((a, p) => a + p.local.x, 0);
@@ -4246,6 +4392,26 @@ export class Helicarrier {
         this.vy += a * dt;
         this.y += this.vy * dt;
         this.y = Math.min(650, this.y);
+        // v1.6.6: a badly damaged ship sinking under partial lift can
+        // shed one weakened assembly on the airstream — the
+        // single-piece loss. (The falling branch's tear-off cannot
+        // produce it: it fires only on lift=0 fast falls, which
+        // always break at the water, while intact landings are
+        // almost all alive descents.) Gated by _badlyDamaged():
+        // hull at wreck level AND a dead or half-health lift pod —
+        // Nicholas's ruling, 29 Nov: only if already badly damaged.
+        // Once per descent, on the same 0.4 s cadence and probability
+        // as the fall tear-off; a ship with healthy lift never sheds
+        // anything. lastDescentTear snapshots the gate at tear time
+        // (probe evidence that the gate held).
+        this._descentTearT -= dt;
+        if (!this._descentTearDone && this._descentTearT <= 0 && this.vy < -25 && this._badlyDamaged()) {
+          this._descentTearT = 0.4;
+          if (this._tryTearOff(ctx)) {
+            this._descentTearDone = true;
+            this.lastDescentTear = { hpFrac: +this.hpFrac.toFixed(3), deadPods: this.pods.filter(p => !p.alive).length, worstPodHp: Math.min(...this.pods.map(p => p.hp)) };
+          }
+        }
         // No altitude floor on a gravity descent — she falls to the
         // sea, and the impact ladder decides the outcome exactly as
         // for a fall (see _waterImpact). The floor stop below is for
@@ -4253,6 +4419,9 @@ export class Helicarrier {
         const seaHg = ctx.sea.waveHeight(this.x, this.z, ctx.time);
         if (this.y <= seaHg + 2) this._waterImpact(ctx);
       } else {
+        // v1.6.6: back in controlled flight — re-arm the descent
+        // tear-off for a later descent.
+        this._descentTearDone = false;
         // Controlled flight — the v1.4.0 climb model, unchanged except
         // that liftThrust is now the SPOOLED value (see above), so a
         // throttle step develops over the 6 s spool; the steady-state
@@ -4472,34 +4641,10 @@ export class Helicarrier {
       // airstream: a dead pod rips off its mount (list jumps toward
       // the dead side), otherwise the island shears at its base.
       if (!this._fallTearDone && this.breakState === 'none' && Math.abs(this.vy) > 25) {
-        const seaH1 = ctx.sea.waveHeight(this.x, this.z, ctx.time);
-        if (this.y > seaH1 + 80 && this._brkRng() < (1 - this.hpFrac) * 0.05) {
-          this._fallTearDone = true;
-          // v1.6.0 duplicates fix (C): after a D9 the surviving core is
-          // the only hull left — only tear off an assembly still on it.
-          // A pod/island outside the core range already left with its
-          // segment in the first breakup, and a pod whose meshes are
-          // already hidden was already torn off; tearing either off
-          // again would duplicate it.
-          const onCore = (d) => !this._coreRange || (d >= this._coreRange[0] && d <= this._coreRange[1]);
-          const deadPod = this.pods.findIndex(p => !p.alive && onCore(-p.local.z) && p.meshes.some(m => m.visible));
-          this.group.updateMatrixWorld(true);
-          if (deadPod >= 0) {
-            const pod = this.pods[deadPod];
-            const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
-            this._spawnAssemblyPiece(ctx, 'pod', deadPod, wp);
-            this._addListStep(0.05, 'pod torn off in the fall', pod.local.x);
-          } else {
-            const ib = this._islandBoxLocal();
-            const cx = ib ? (ib.min.x + ib.max.x) / 2 : 20;
-            const cy = ib ? (ib.min.y + ib.max.y) / 2 : 15;
-            const cz = ib ? (ib.min.z + ib.max.z) / 2 : 72;
-            if (onCore(-cz)) {
-              const wp = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
-              this._spawnAssemblyPiece(ctx, 'island', undefined, wp);
-            }
-          }
-        }
+        // v1.6.6: the tear-off body lives in _tryTearOff (shared with
+        // the alive gravity descent, which is where intact landings
+        // — and therefore single-piece losses — actually happen).
+        if (this._tryTearOff(ctx)) this._fallTearDone = true;
       }
       // v1.6.3: the falling vent is GONE. It spawned a near-black smoke
       // sprite (0x141414, vy +2) every 0.5 s from a hurt ship's deck
