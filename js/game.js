@@ -71,8 +71,8 @@ const DIRECTOR_SKILL = {
 const DIRECTOR_OPT_RANGE = 1400;
 const DIRECTOR_BAND = 250;
 const FORM = {
-  C: [[0, 450, 25], [-450, 450, -25], [0, 900, 0]],       // cruising wedge
-  A: [[-450, 200, 25], [450, 200, -25], [-900, 400, 0]],  // attack line
+  C: [[0, 450, 25], [-450, 450, -25], [0, 900, 0], [450, 900, 25], [-450, 900, -25], [0, 1350, 0], [450, 1350, 25]],       // cruising wedge (v1.6.8: ships 5-8; 5-6 follow the v1.7.0 session-3 wedge)
+  A: [[-450, 200, 25], [450, 200, -25], [-900, 400, 0], [900, 400, 25], [-1350, 600, -25], [1350, 600, 0], [-1800, 800, 25]],  // attack line (v1.6.8: ships 5-8; 5-6 follow the v1.7.0 session-3 line)
 };
 
 const G = {
@@ -281,7 +281,7 @@ function rederiveSlots(newFlag, fleet) {
 function spawnFleet(side, n, z0, heading) {
   const fleet = [];
   // Spawn line along z, 450 m apart, so carriers never overlap.
-  const offs = [[0, 0], [450, 450], [-450, -450], [0, 900]];
+  const offs = [[0, 0], [450, 450], [-450, -450], [0, 900], [450, 1350], [-450, 1350], [0, 1800], [450, 1800]]; // v1.6.8: 8 per side; 5-6 follow the v1.7.0 session-3 offsets — every pair >= 450 m apart
   for (let i = 0; i < n; i++) {
     const c = new Helicarrier({
       template: G.models.heli, side,
@@ -1073,15 +1073,20 @@ function carrierRowHTML(c, selectable) {
   // on phones (CSS shows .fic/.fcode/.fbar and hides .nm/.hp/.zones/.bar);
   // desktop keeps the full row. fic flags fire / loss / camera-follow.
   // v1.2.0: 🎥 marks the carrier being spectated (Hurricane v11.15).
-  const fic = G.camSpectate === c ? '🎥' : c.fires.length ? '🔥' : (c.state !== 'alive' ? '💥' : G.camFollow === c ? '🎥' : '🚢');
+  // v1.6.8: ⚠ marks a carrier hit by friendly fire in the last 10
+  // game-s (set in collisions.js) — visible on phones too, since .fic
+  // is shown there; the zones line carries the detail on desktop.
+  const ffRecent = G.time - (c.lastFriendlyHit ?? -1e9) < 10;
+  const fic = G.camSpectate === c ? '🎥' : ffRecent ? '⚠' : c.fires.length ? '🔥' : (c.state !== 'alive' ? '💥' : G.camFollow === c ? '🎥' : '🚢');
   const code = c.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
   const pct = Math.round(c.hpFrac * 100);
   const hpText = G.camSpectate === c ? 'WATCHING' : c.state === 'alive' ? pct + '%' : c.state.toUpperCase();
+  const ffNote = ffRecent ? ` · ⚠ FRIENDLY FIRE vs ${c.lastFriendlyWith}` : '';
   return `<div class="${cls}" data-cid="${c.id}">
     <h4><span class="fic">${fic}</span><span class="fcode">${code}</span><span class="nm">${c.name}</span><span class="hp">${hpText}</span></h4>
     <div class="fbar"><i class="${barCls}" style="width:${pct}%"></i></div>
     <div class="bar${hpCls}"><i style="width:${pct}%"></i></div>
-    <div class="zones">⇧ ${Math.round(c.lift * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}<br>${zoneLine(c)}</div>
+    <div class="zones">⇧ ${Math.round(c.lift * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${ffNote}<br>${zoneLine(c)}</div>
   </div>`;
 }
 function renderFleetPanels() {
@@ -1205,7 +1210,12 @@ function drawMinimap() {
     g.save();
     g.translate(px(c.x), pz(c.z));
     g.rotate(c.heading); // canvas: nose-up triangle rotated by heading (0 = -Z = up)
-    g.fillStyle = color;
+    // v1.6.8 friendly fire: a carrier hit by its own side in the last
+    // 10 game-s flashes its triangle (side colour ↔ white/amber at
+    // ~4 Hz) — the minimap covers both fleets, so enemy friendly
+    // fire is visible here too (the fleet list is player-only).
+    const ffRecent = G.time - (c.lastFriendlyHit ?? -1e9) < 10;
+    g.fillStyle = ffRecent && Math.floor(G.time * 4) % 2 === 0 ? '#ffffff' : color;
     g.beginPath(); g.moveTo(0, -14); g.lineTo(9, 10); g.lineTo(-9, 10); g.closePath(); g.fill();
     g.restore();
     if (c.state === 'gone' || c.state === 'rested') { g.strokeStyle = color; g.beginPath(); g.arc(px(c.x), pz(c.z), 8, 0, Math.PI * 2); g.stroke(); }
@@ -1380,8 +1390,8 @@ function directorEvaluate(now) {
   aliveE.forEach((c, i) => {
     if (c.wing && !c.wing._directorLaneSet) {
       c.wing._directorLaneSet = true;
-      c.wing.strikeLaneOffset = ((i % 3) - 1) * 120;
-      c.wing.strikeAltOffset = (i % 3) * 45;
+      c.wing.strikeLaneOffset = ((i % 8) - 3.5) * 120; // v1.6.8: 8 lanes (-420..+420) so 8v8 flights never share one — was % 3, % 6 in the v1.7.0 session-3 work
+      c.wing.strikeAltOffset = (i % 8) * 45;
     }
     if (!D.circleDir.has(c.id)) D.circleDir.set(c.id, i % 2 === 0 ? 1 : -1);
   });

@@ -4,7 +4,7 @@
 // POOL BUDGETS (raised for v1 — Hurricane's 600 particles / 160 sprites are
 // shared round-robin stealers and exhaust with several helicarriers burning
 // at once; the stock-take flagged this):
-//   P_MAX = 1600 particles, S_MAX = 420 sprites.
+//   P_MAX = 2400 particles, S_MAX = 420 sprites.
 // Both pools still round-robin and can steal the oldest live entry when
 // full — callers must never assume a spawn survives.
 //
@@ -43,7 +43,7 @@
 // pressure, so the pools can never be blown out by one kill.
 import * as THREE from 'three';
 
-export const P_MAX = 1600;
+export const P_MAX = 2400; // v1.6.8: raised from 1600 — the 8v8 demand probe pinned even a 6000 cap (unbounded: pre-existing detonation/fire/sinking smoke emitters spawn unguarded, vfx.js:28-35, and fill any pool during a 16-kill burst). 2400 is the 6v6-proven value (session-3 measured a 2277 peak there); saturation during a full 8v8 kill-all burst stays graceful by design (round-robin steal), sprites peak 123/420.
 export const S_MAX = 420;
 
 function makeSoftTexture() {

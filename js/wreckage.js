@@ -53,8 +53,8 @@ import * as THREE from 'three';
 import { sliceGroupRegion } from './carrier.js';
 
 export const WRECK_MAX_CHUNKS = 144;
-export const WRECK_MAX_SLICKS = 24;
-export const WRECK_MAX_FIELDS = 24; // one per slick in the pool —
+export const WRECK_MAX_SLICKS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks ~25 slicks (fleet8c), 24 reclaimed live wreckage mid-battle
+export const WRECK_MAX_FIELDS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks 27 fields (fleet8c); one per slick in the pool —
 // a full 8-carrier breakup round spawns far more fields than this,
 // so the oldest are still reclaimed — but as a 3 s FADE (v1.6.0 D2),
 // never an instant pop — and a normal round keeps every wreck.

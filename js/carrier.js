@@ -1823,6 +1823,7 @@ export class Helicarrier {
     this.yawRate = 0;
     this.slot = { dx: 0, dz: 0, dy: 0 };
     this.avoidUntil = 0; this.avoidOther = null; // post-impact avoidance window (collisions.js NEW-1)
+    this.lastFriendlyHit = -1e9; this.lastFriendlyWith = null; // v1.6.8: last same-side collision (game time + other carrier) — HUD marker (fleet row ⚠ + minimap flash)
     this.state = 'alive'; // alive | falling | sinking | capsizing | gone | rested (v1.6.0 Item 2: 'rested' = wreck on the seabed)
     this.fallT = 0; this.sinkT = 0; this.impactY = 0;
     this.fallRollRate = 0; this.fallPitchRate = 0; this.fallYawRate = 0;

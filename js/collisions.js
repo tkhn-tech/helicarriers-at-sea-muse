@@ -26,6 +26,18 @@
 // NOT this system: collisions are still detected and resolved when
 // carriers do meet.
 //
+// v1.6.8 friendly fire: same-side pairs are named in the message and
+// the log (FRIENDLY FIRE, with the side) and stamped on both carriers
+// (lastFriendlyHit / lastFriendlyWith) for the HUD markers. The
+// grind gate also accepts a sustained press (continuous overlap ≥
+// 1.0 game-s) as an alternative to the 0.5 m depth gate — the
+// per-substep push-apart kept a gentle press permanently below the
+// depth gate, so steady-heading contact at ≤ ~9 m/s never damaged.
+// The sustained condition is grind-only: putting it on the impact
+// gate bled a fast pair's approach speed before its deep hit and
+// killed the catastrophic breakUp. Damage amounts, closing gate and
+// cooldowns unchanged.
+//
 // Piece detection is different, on purpose: a piece's geometry AABB is
 // always full-ship (the v1.3.2 fragmentation fix — clipping is
 // rasterisation-only), so a piece's collision shape must come from its
@@ -615,9 +627,10 @@ export function checkCarrierCollisions(G, ctx, dt) {
       const a = carriers[i], b = carriers[j];
       if (!isSolid(a) || !isSolid(b)) continue;
       if (!a.alive && !b.alive) continue; // two wrecks do not collide
+      const key = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
       // Vertical overlap: hulls only touch while their altitude bands intersect.
       const dy = b.y - a.y;
-      if (Math.abs(dy) >= 2 * VERT_HALF) continue;
+      if (Math.abs(dy) >= 2 * VERT_HALF) { if (G.collContact) delete G.collContact[key]; continue; }
       // v1.4.0 solidity fix: carrier-carrier detection is the SAME OBB
       // SAT the snapshot (soliditySnapshot) measures with. The old
       // deepest-circle test understated the hull — the bow/stern circles
@@ -632,7 +645,33 @@ export function checkCarrierCollisions(G, ctx, dt) {
       // convention as the piece path (normal points A → B).
       const bodyA = carrierBody(a), bodyB = carrierBody(b);
       const sat = satOverlap(bodyA, bodyB);
-      if (sat.separated) continue;
+      if (sat.separated) { if (G.collContact) delete G.collContact[key]; continue; }
+      // v1.6.8 friendly fire: sustained-contact accumulator. The
+      // push-apart below clears the full overlap every substep (dt ≤
+      // 0.05 s), so the depth a check ever sees is bounded by closing
+      // × 0.05 s — at a gentle 4 m/s press that is 0.2 m, permanently
+      // below the 0.5 m GRAZE_DEPTH gate, and the ships slide along in
+      // contact forever with no damage and no log (measured: the
+      // ?collide=drift pair sat at exactly 208.5 m for 130 game-s).
+      // Track continuous overlap time per pair instead: a press held
+      // for ≥ 1.0 game-s is a GRIND, not a brush-past. The entry is
+      // cleared on any separation (above), so a flickering contact
+      // restarts the clock. The sustained condition applies to the
+      // GRIND gate only — NOT the impact gate: an impact is a discrete
+      // hit, gated on depth, and letting a sustained press fire an
+      // impact first bled the approach speed (carrierImpactResponse
+      // + markAvoidance) before a fast pair could reach its deep hit,
+      // so a FLANK-vs-FLANK head-on stopped producing its
+      // catastrophic breakUp (measured: closings 6.1-6.5 m/s, one
+      // ship survived at 0.788, vs 31.79 m/s + both broke up
+      // pre-change). Grind ticks deal the same damage either way and
+      // do not pre-empt the depth gate. Closing gate, cooldowns and
+      // damage formulas are unchanged.
+      if (!G.collContact) G.collContact = {};
+      if (G.collContact[key] === undefined) G.collContact[key] = G.time;
+      const contactT = G.time - G.collContact[key];
+      const sustained = contactT >= 1.0;
+      const friendly = a.side === b.side;
       const hit = { x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, nx: sat.nx, nz: sat.nz, depth: sat.depth };
       const y = (a.y + b.y) / 2;
       // Relative velocity at the contact point, split into normal
@@ -676,11 +715,12 @@ export function checkCarrierCollisions(G, ctx, dt) {
       // impact gates below (carrierImpactResponse, once per impact).
       // A separating pair gains no energy; a graze gets push-apart only.
 
-      const key = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
       const la = a.localFromWorld(hit.x, hit.z), lb = b.localFromWorld(hit.x, hit.z);
       const zoneA = a.zoneAt(la.lx, la.lz, false), zoneB = b.zoneAt(lb.lx, lb.lz, false);
 
       // One damaging impact per pair per cooldown window (Hurricane).
+      // v1.6.8: the impact gate stays depth-only (see the accumulator
+      // note above — the sustained condition lives on the grind gate).
       const cool = G.collCool[key] || -1e9;
       if (closing >= GENTLE_CLOSING && hit.depth >= GRAZE_DEPTH && G.time - cool >= IMPACT_COOLDOWN) {
         G.collCool[key] = G.time;
@@ -711,12 +751,24 @@ export function checkCarrierCollisions(G, ctx, dt) {
             if (c.alive) c.breakUp(ctx, `collision at ${closing.toFixed(0)} m/s closing`);
           }
         }
-        ctx.msg(`COLLISION — ${a.name} and ${b.name}: closing ${closing.toFixed(1)} m/s, ${dmgBase} damage each${catastrophic ? ' — CATASTROPHIC' : ''}`);
+        // v1.6.8 friendly fire: name it in the message and the log,
+        // and stamp both carriers so the HUD can mark it (fleet row
+        // + minimap flash, game.js). msg() is a no-op since v1.4.2
+        // (toasts removed at Nicholas's direction), so the HUD
+        // markers are the surface he actually sees.
+        if (friendly) {
+          a.lastFriendlyHit = G.time; b.lastFriendlyHit = G.time;
+          a.lastFriendlyWith = b.name; b.lastFriendlyWith = a.name;
+        }
+        ctx.msg(friendly
+          ? `FRIENDLY FIRE — ${a.name} and ${b.name} collided: closing ${closing.toFixed(1)} m/s, ${dmgBase} damage each${catastrophic ? ' — CATASTROPHIC' : ''}`
+          : `COLLISION — ${a.name} and ${b.name}: closing ${closing.toFixed(1)} m/s, ${dmgBase} damage each${catastrophic ? ' — CATASTROPHIC' : ''}`);
         logCollision(G, {
           t: +G.time.toFixed(1), kind, a: a.name, b: b.name, aId: a.id, bId: b.id,
           closing: +closing.toFixed(2), depth: +hit.depth.toFixed(1),
           dmgA, dmgB, zoneA, zoneB, x: +hit.x.toFixed(0), y: +y.toFixed(0), z: +hit.z.toFixed(0),
           shake: +ctx.vfx.shake.toFixed(1),
+          friendly, side: a.side,
         });
         markAvoidance(a, b, G.time);
         continue;
@@ -725,9 +777,12 @@ export function checkCarrierCollisions(G, ctx, dt) {
       // Grind damage (Hurricane v10.10): while the hulls stay overlapped
       // and sliding/pressing, both take repeated small ticks — a slow
       // grind still hurts, but the 1 s cooldown keeps it from insta-killing.
+      // v1.6.8: the depth half of the gate also accepts a sustained
+      // press (same accumulator as above) — a press held ≥ 1.0 game-s
+      // grinds even at shallow depth.
       const gCool = G.grindCool[key] || -1e9;
       const slide = Math.max(Math.abs(vt), closing * 0.5);
-      if (hit.depth >= GRAZE_DEPTH && (Math.abs(vt) > 1.5 || closing > GENTLE_CLOSING) && G.time - gCool >= GRIND_INTERVAL) {
+      if ((hit.depth >= GRAZE_DEPTH || sustained) && (Math.abs(vt) > 1.5 || closing > GENTLE_CLOSING) && G.time - gCool >= GRIND_INTERVAL) {
         G.grindCool[key] = G.time;
         const gDmg = Math.round(Math.min(12, 3 + 1.2 * slide));
         if (a.alive) a.damage(gDmg, la.lx, la.lz, false, ctx, { quiet: true, noIgnite: true });
@@ -738,7 +793,13 @@ export function checkCarrierCollisions(G, ctx, dt) {
         const sCool = G.scrapeCool[key] || -1e9;
         if (G.time - sCool >= 5) {
           G.scrapeCool[key] = G.time;
-          ctx.msg(`HULLS SCRAPING — ${a.name} and ${b.name} grinding together!`);
+          ctx.msg(friendly
+            ? `HULLS SCRAPING (FRIENDLY FIRE) — ${a.name} and ${b.name} grinding together!`
+            : `HULLS SCRAPING — ${a.name} and ${b.name} grinding together!`);
+        }
+        if (friendly) {
+          a.lastFriendlyHit = G.time; b.lastFriendlyHit = G.time;
+          a.lastFriendlyWith = b.name; b.lastFriendlyWith = a.name;
         }
         logCollision(G, {
           t: +G.time.toFixed(1), kind: 'grind', a: a.name, b: b.name, aId: a.id, bId: b.id,
@@ -746,6 +807,7 @@ export function checkCarrierCollisions(G, ctx, dt) {
           dmgA: a.alive ? gDmg : 0, dmgB: b.alive ? gDmg : 0, zoneA, zoneB,
           x: +hit.x.toFixed(0), y: +y.toFixed(0), z: +hit.z.toFixed(0),
           shake: +ctx.vfx.shake.toFixed(1),
+          friendly, side: a.side, sustained: hit.depth < GRAZE_DEPTH,
         });
         markAvoidance(a, b, G.time); // contact persists — keep the window open
       }
