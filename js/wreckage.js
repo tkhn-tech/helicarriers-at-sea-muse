@@ -345,14 +345,22 @@ export class WreckageField {
       if (!lib.length) break;
       const f = lib[(i + this.spawned) % lib.length];
       // Scatter along the hull axis (elongated ellipse), denser near
-      // the centre; a couple of big hull plates, the rest small frags.
+      // the centre; a couple of big hull plates, the rest medium plates.
+      // v1.6.7 minimum fragment size (Nicholas 29 Nov: NO overly small
+      // parts — the fragment set is simplified rather than keeping a
+      // small alien piece): every chunk is 20-34 m long. The old
+      // 5-18 m small frags are gone — at 5 m they read as anonymous
+      // dark specks, not carrier parts. WRECK_MIN_LEN is the floor;
+      // the library entries' natural lengths (18-32 m) all scale into
+      // it (k clamps at 0.35..1.8, so the smallest possible chunk is
+      // still >= 20 m: wantLen >= 20 and k >= wantLen/natLen).
       const a = (Math.random() * 2 - 1), b = (Math.random() * 2 - 1);
       const da = a * along * (0.35 + 0.65 * Math.abs(a));
       const db = b * across * (0.4 + 0.6 * Math.abs(b));
       const cx = x + fx * da + rx * db;
       const cz = z + fz * da + rz * db;
       const big = i < 2;
-      const wantLen = big ? 22 + Math.random() * 12 : 5 + Math.random() * 13;
+      const wantLen = big ? 22 + Math.random() * 12 : 20 + Math.random() * 14;
       const k = Math.max(0.35, Math.min(1.8, wantLen / f.natLen));
       const len = f.natLen * k, wid = f.natWid * k, thk = f.natThk * k;
       mesh.geometry = f.geo;

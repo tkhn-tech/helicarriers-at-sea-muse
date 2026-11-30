@@ -440,6 +440,30 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
   // v1.6.2: the per-substep displacement cap applies only when neither
   // body is a carrier — carrier grinding keeps the uncapped correction.
   const allow = (A.kind === 'piece' && B.kind === 'piece') ? pushAllow : null;
+  // v1.6.7 birth deconfliction (Nicholas 29 Nov: fragments interact as
+  // SOLIDS with each other — the v1.6.2 PUSH_CAP_PIECE allowance, 12/5284
+  // samples, worst -24.27 m, max 4 frames / 0.10 s inside the detonation
+  // fireball, is NOT carried forward). A piece is "newborn" for its first
+  // 0.5 game-s after release (bornT is set in _armPiece/_spawnAssemblyPiece).
+  // It has no visible history yet — the release frame is its first rendered
+  // frame — so the full overlap is removed by moving ONLY the newborn:
+  // the older body never jumps, so there is no teleport pop at all, and
+  // the overlap is gone before any render or snapshot can see it. When
+  // both are newborn the full correction is split by inverse mass (both
+  // uncapped). After 0.5 s the normal capped push resumes, so a mid-flight
+  // contact never teleports a piece with history. Carrier-involved pairs
+  // already bypass the cap (allow === null) and are untouched.
+  const isNewborn = (b) => b.kind === 'piece' && b.ref && typeof b.ref.bornT === 'number' && (G.time - b.ref.bornT) <= 0.5;
+  const bornA = isNewborn(A), bornB = isNewborn(B);
+  const soloA = bornA && !bornB, soloB = bornB && !bornA;
+  // Per-body cap allowance: a newborn's own push is uncapped (its first
+  // rendered frame is the corrected position); the other body keeps the cap.
+  const allowA = bornA ? null : allow;
+  const allowB = bornB ? null : allow;
+  // Share override: exactly one newborn takes the whole correction, so the
+  // older body does not move at all; otherwise the usual inverse-mass split.
+  const wA = soloA ? 1 : soloB ? 0 : A.invMass / invSum;
+  const wB = soloB ? 1 : soloA ? 0 : B.invMass / invSum;
 
   // --- positional separation, always applied, even for a gentle nudge,
   // so bodies never stay interpenetrated. Split by inverse mass; a body
@@ -466,21 +490,22 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
     const dir = hit.dir; // +1: B is above A — push B up / A down
     const aCan = canMoveY(A), bCan = canMoveY(B);
     if (aCan || bCan) {
-      const shareA = aCan ? (bCan ? A.invMass / invSum : 1) : 0;
-      const shareB = bCan ? (aCan ? B.invMass / invSum : 1) : 0;
-      if (shareA) pushBodyY(A, cappedPush(allow, A, -dir * hit.depth * shareA));
-      if (shareB) pushBodyY(B, cappedPush(allow, B, dir * hit.depth * shareB));
+      // v1.6.7: shares use wA/wB (newborn takes the whole correction).
+      const shareA = aCan ? (bCan ? wA : 1) : 0;
+      const shareB = bCan ? (aCan ? wB : 1) : 0;
+      if (shareA) pushBodyY(A, cappedPush(allowA, A, -dir * hit.depth * shareA));
+      if (shareB) pushBodyY(B, cappedPush(allowB, B, dir * hit.depth * shareB));
     } else {
       // Neither can move vertically (sinking pieces, carriers): fall
       // back to a horizontal shove along the line of centres.
       const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
-      pushBodyXZ(A, -nx, -nz, cappedPush(allow, A, hit.depth * (A.invMass / invSum)));
-      pushBodyXZ(B, nx, nz, cappedPush(allow, B, hit.depth * (B.invMass / invSum)));
+      pushBodyXZ(A, -nx, -nz, cappedPush(allowA, A, hit.depth * wA));
+      pushBodyXZ(B, nx, nz, cappedPush(allowB, B, hit.depth * wB));
     }
   } else {
-    pushBodyXZ(A, -hit.nx, -hit.nz, cappedPush(allow, A, hit.depth * (A.invMass / invSum)));
-    pushBodyXZ(B, hit.nx, hit.nz, cappedPush(allow, B, hit.depth * (B.invMass / invSum)));
+    pushBodyXZ(A, -hit.nx, -hit.nz, cappedPush(allowA, A, hit.depth * wA));
+    pushBodyXZ(B, hit.nx, hit.nz, cappedPush(allowB, B, hit.depth * wB));
   }
 
   // --- velocity deflection, only for an approaching pair (a separating

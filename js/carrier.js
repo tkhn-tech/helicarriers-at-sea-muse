@@ -73,7 +73,14 @@ export const PHYSICS = {
   RUDDER_SLEW: 8, // deg/s (was 40) — hard-over to hard-over in 8.8 s
   PITCH_MAX: 0.21, // rad, +-12 deg — unchanged
   PITCH_RATE_MAX: 0.06, // rad/s (3.4 deg/s) — reached at PITCH_ACCEL
-  CLIMB_MAX: 6, // m/s — climb is thrust-authority limited
+  CLIMB_MAX: 10, // m/s — climb is thrust-authority limited
+  // v1.6.7: was 6 — a 333 m ship with 45% thrust margin climbing at
+  // 3.6 m/s full-throttle (measured v167-climb: 3.36 m/s at thr 1.0,
+  // 2.28 at 0.9, 1.2 at 0.8, 0.65 at 0.75) felt broken — 56 s to gain
+  // 200 m. 10 m/s caps the new full-throttle climb (8.1) with room
+  // for pitch to add a little on top; pitch-only values do not move
+  // (1.25 m/s at hover, ~4 m/s at 16 m/s forward — both under the old
+  // cap already), so pitch feel is unchanged.
   // v1.4.2 throttle linearity ABOVE hover: the throttle term alone
   // spans (0-1)*8 = -8..+3.6 m/s, so the climb sum is clamped to -8
   // below (not -6) — clamping at -6 saturated the bottom ~17% of the
@@ -90,10 +97,25 @@ export const PHYSICS = {
   // The -8 clamp survives only as the pitch-down bound in controlled
   // flight.
   CLIMB_MAX_DN: 8, // m/s — descent authority (throttle term's natural floor)
-  TAU_VY: 5.0, // s — vertical speed chases the climb command
-  ALT_HOLD_CAP_UP: 6, ALT_HOLD_CAP_DN: -5, // m/s (was +15/-10)
+  TAU_VY: 3.0, // s — vertical speed chases the climb command
+  // v1.6.7: was 5.0 — with the 6 s rotor spool the climb took ~15-20 s
+  // to develop after a full-throttle step (measured v167-climb RESP).
+  // Controlled flight only: the gravity-descent and falling branches
+  // integrate acceleration directly, so freefall recovery numbers are
+  // untouched by this change.
+  ALT_HOLD_CAP_UP: 8, ALT_HOLD_CAP_DN: -5, // m/s (was +15/-10, hold-up was 6)
+  // v1.6.7: hold-up 6 -> 8 so a target-altitude climb keeps pace with
+  // the new throttle climb instead of being the slowest way up.
   LIFT_HOVER: 1 / 1.45, // 0.69 — hover threshold, re-anchored from 0.60
-  THROTTLE_CLIMB: 8, // m/s climb per unit lift excess over hover (throttle)
+  THROTTLE_CLIMB: 18, // m/s climb per unit lift excess over hover (throttle)
+  // v1.6.7: was 8 — full-throttle steady climb was (1.45-1)*8 = 3.6 m/s
+  // (measured 3.36). At 18 it is 8.1 m/s: a 120,000 t ship with 45%
+  // thrust margin climbing like a heavy helicopter (8-12 m/s), and
+  // equal 10% throttle steps still give equal climb steps (2.6 m/s
+  // each). Hover is unchanged: at 0.69 the excess is 0, so vy = 0.
+  // The spool tau (6 s) and T_LIFT_MAX_RATIO (1.45) are untouched, so
+  // the freefall recovery figures (350 m immediate FULL ramp recovers)
+  // are unchanged — recovery runs in the gravity-descent branch, not here.
   // v1.4.2 freefall — real physics (Nicholas 2026-11-26; supersedes spec
   // §8's "do not fix it from the mass", which capped the fall at a
   // 40-70 m/s terminal with a tau=2.5 s chase and gave ~27 m/s^2
@@ -136,7 +158,7 @@ function fallDragAccel(vy, area, mass) {
 // old 0.5 rad/s pitch rate (12 deg in 0.42 s) is gone — it was the
 // single most weightless-feeling number in the pitch path.
 const ALT_FLOOR = 150;
-const ALT_CEIL = 600;
+const ALT_CEIL = 5000; // v1.6.7: was 600, then 2100 — Nicholas raised the ceiling to 5000 m (29 Nov ~19:44 SGT). The start-altitude picker still tops out at 2000 m; the ceiling is the maximum flyable altitude, with the hard y-cap 200 m above it.
 
 let _loader = null;
 function loader() {
@@ -2453,12 +2475,12 @@ export class Helicarrier {
       : reason === 'water impact' ? 'water'
       : reason === 'fire' ? 'fire' : 'structural';
     const PROFILE = {
-      // stagger [s], crack [s], hinge [deg], releaseStart [s], cookoffs [n], energyMul, release order
-      reactor: { stagger: [0.10, 0.20], crack: [0.4, 0.7], hinge: [6, 10], releaseStart: [0.8, 1.1], cookoffs: [2, 4], energyMul: 1.15, order: 'nearest' },
-      magazine: { stagger: [0.10, 0.20], crack: [0.4, 0.7], hinge: [6, 9], releaseStart: [0.8, 1.1], cookoffs: [2, 3], energyMul: 1.1, order: 'nearest' },
-      structural: { stagger: [0.25, 0.55], crack: [0.9, 1.5], hinge: [2, 5], releaseStart: [1.4, 2.0], cookoffs: [0, 1], energyMul: 1.0, order: 'random' },
-      fire: { stagger: [0.4, 0.8], crack: [1.2, 2.0], hinge: [2, 4], releaseStart: [1.8, 2.6], cookoffs: [1, 3], energyMul: 0.8, order: 'random' },
-      water: { stagger: [0.08, 0.18], crack: [0.3, 0.5], hinge: [3, 6], releaseStart: [0.5, 0.8], cookoffs: [0, 1], energyMul: 1.0, order: 'nearest' },
+      // stagger [s], crack [s], hinge [deg], releaseStart [s], cookoffs [n], release order
+      reactor: { stagger: [0.10, 0.20], crack: [0.4, 0.7], hinge: [6, 10], releaseStart: [0.8, 1.1], cookoffs: [2, 4], order: 'nearest' },
+      magazine: { stagger: [0.10, 0.20], crack: [0.4, 0.7], hinge: [6, 9], releaseStart: [0.8, 1.1], cookoffs: [2, 3], order: 'nearest' },
+      structural: { stagger: [0.25, 0.55], crack: [0.9, 1.5], hinge: [2, 5], releaseStart: [1.4, 2.0], cookoffs: [0, 1], order: 'random' },
+      fire: { stagger: [0.4, 0.8], crack: [1.2, 2.0], hinge: [2, 4], releaseStart: [1.8, 2.6], cookoffs: [1, 3], order: 'random' },
+      water: { stagger: [0.08, 0.18], crack: [0.3, 0.5], hinge: [3, 6], releaseStart: [0.5, 0.8], cookoffs: [0, 1], order: 'nearest' },
     }[killKind];
     const lerp = (a, b) => a + rng() * (b - a);
     // (v1.6.6: energyMul is applied inside _breakEnergy, not here.)
@@ -2660,15 +2682,9 @@ export class Helicarrier {
       cuts.length = 0; cuts.push(longCutD);
     }
     // Island footprint in the carrier's local space, for section caps.
-    this.group.updateMatrixWorld(true);
-    const invM = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
-    let islBox = null;
-    this.group.traverse(o => {
-      if (o.isMesh && o.name.startsWith('island_')) {
-        const b = new THREE.Box3().setFromObject(o).applyMatrix4(invM);
-        islBox = islBox ? islBox.union(b) : b;
-      }
-    });
+    // v1.6.7 F6: via _islandBoxLocal (tight local box — the inline
+    // world-AABB version inflated under pitch/roll).
+    const islBox = this._islandBoxLocal();
     this.lastBreakup = { reason, kind: killKind, mode, diagAngleDeg: +(diagAngle * 180 / Math.PI).toFixed(1), pulverised: segments.filter(s => s.pulverised).length, pieces: segments.length, energy: +energy.toFixed(2), cuts: cuts.map(c => +c.toFixed(0)), hitZone: hit.zone, hitAmount: hit.amount, alt: +hit.alt.toFixed(0), speed: +hit.speed.toFixed(1), spread, order: PROFILE.order, stagger: 0, cookoffsPlanned: 0, cookoffsFired: 0, tearoffs: 0, tearoffsFired: 0 };
     // Object3D.clone() JSON-deep-clones userData; group.userData.carrier
     // points back at this Helicarrier (which owns the group) — a cycle
@@ -2885,7 +2901,7 @@ export class Helicarrier {
     // The steel body under the deck plate, tilted to follow the deck's
     // own slope over the strip (the deck rises ~0.8 m over 50 m).
     const slope = (deckLocalYAt(stripZ + 25) - deckLocalYAt(stripZ - 25)) / 50;
-    return { parts, backing: { slope, mat: DM.deckInfill } };
+    return { parts, backing: { slope, mat: DM.deckInfill }, box }; // v1.6.7: box returned for the partition audit (the strip's source region)
   }
   _buildBuckleMeshes(ctx, hit, mode) {
     this._buckleMeshes = [];
@@ -2929,12 +2945,25 @@ export class Helicarrier {
   }
   // Island footprint in the carrier's local space (as in breakUp).
   _islandBoxLocal() {
+    // v1.6.7 partition fix (F6): the box is computed from each mesh's
+    // GEOMETRY bounding box transformed by its matrix RELATIVE to the
+    // carrier group. The old code took the WORLD axis-aligned box
+    // (Box3.setFromObject) and inverse-mapped it — a world AABB is
+    // inflated by the carrier's pitch/roll, and inverse-mapping its
+    // corners does not un-inflate it, so a listing/falling ship got a
+    // box up to ~4x too big (partition probe run 2: island boxes of
+    // 34,684 / 129,387 / ~210,000 m^3 for the same island). Island
+    // meshes are axis-aligned in the carrier frame, so the relative
+    // transform keeps the box tight at any attitude.
     this.group.updateMatrixWorld(true);
     const invM = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
     let islBox = null;
     this.group.traverse(o => {
       if (o.isMesh && o.name.startsWith('island_')) {
-        const b = new THREE.Box3().setFromObject(o).applyMatrix4(invM);
+        if (!o.geometry) return;
+        if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+        const b = o.geometry.boundingBox.clone();
+        b.applyMatrix4(new THREE.Matrix4().copy(invM).multiply(o.matrixWorld));
         islBox = islBox ? islBox.union(b) : b;
       }
     });
@@ -2966,10 +2995,17 @@ export class Helicarrier {
   // releaseStart+0.1..0.8, segments release in a staggered order).
   // Assembly pieces themselves are skipped (their segLo/segHi are
   // local, not d-units, and they ARE the assembly).
-  _hideAssemblyInPieces(d, x, pred) {
+  // v1.6.7 partition fix (F3): a torn-off assembly is hidden in EVERY
+  // hull section, not just the one containing its d-centre. The old
+  // centre test missed assemblies whose box straddles a cut — the
+  // island spans d -99..-46 across the -75.5 cut (15,341 m^3 rendered
+  // twice) and a pod's inboard root reaches into the neighbouring
+  // section (2,640 m^3). Hiding by name in all sections is safe: the
+  // clip planes already remove these meshes wherever they do not
+  // belong, so the hide only bites where the mesh would render.
+  _hideAssemblyInPieces(x, pred) {
     for (const p of this.pieces) {
       if (p.assembly) continue;
-      if (p.segLo === undefined || d < p.segLo || d > p.segHi) continue;
       if (p.segKind === 'longPort' && x >= 0) continue;
       if (p.segKind === 'longStbd' && x < 0) continue;
       p.group.traverse(o => { if (pred(o)) o.visible = false; });
@@ -2983,7 +3019,17 @@ export class Helicarrier {
   // mesh, not a full-ship clone — an island/pod/strip is a small
   // fraction of 120,000 t, so it tumbles faster and decelerates
   // faster in air than a hull section.
-  _spawnAssemblyPiece(ctx, kind, podIdx, worldPos, worldRot, salt) {
+  _spawnAssemblyPiece(ctx, kind, podIdx, worldPos, worldRot, salt, opts) {
+    // v1.6.7 partition fix (F6): the island is ONE assembly and each pod
+    // is one — they spawn at most once per carrier. Three paths can spawn
+    // the island (breakup tearoff, pulverised-segment burst, fall tearoff)
+    // and their guards are order-dependent: the fall path has no
+    // visibility guard at all, so a carrier whose island tore off in the
+    // breakup spawned it again in the fall (and again in a second core
+    // breakup) — partition probe run 2, crippled case: three island
+    // pieces, boxes overlapping by 34,684 / 34,684 / 129,387 m^3.
+    if (kind === 'island' && this.pieces.some(p => p.assembly === 'island')) return undefined;
+    if (kind === 'pod' && podIdx !== undefined && this.pieces.some(p => p.assembly === 'pod' && p.podIdx === podIdx)) return undefined;
     const plan = this._breakPlan;
     // v1.6.0 V7: per-kind seed salt — the old fixed seed made every
     // pulverised remnant (and every peel strip) spawn as an identical
@@ -2996,6 +3042,7 @@ export class Helicarrier {
     let segLen = 30, massFrac = 0.01, areaFrac = 0.4, dragK = 1;
     let halfBeam = 12, halfH = 12, spinMesh = null, spinRate = 0;
     let sliceClipMats = null; // v1.6.5: the deck slice's clip materials (assigned to the piece below)
+    let srcRegion = null; // v1.6.7 partition audit: the carrier-local source region this piece claims (set per kind below)
     // v1.6.0 V11/D4: clone a mesh into the piece group from its
     // carrier-local transform (robust to nesting — the mesh's matrix
     // relative to the carrier group, decomposed). Materials are cloned
@@ -3033,8 +3080,9 @@ export class Helicarrier {
       });
       // v1.6.0 duplicates fix (B): the island also lives in any piece
       // whose segment contains it — hide it there too.
-      this._hideAssemblyInPieces(-ic.z, ic.x, isIslandMesh);
+      this._hideAssemblyInPieces(ic.x, isIslandMesh);
       segLen = 51; massFrac = 0.008; areaFrac = 0.34; dragK = 1; halfBeam = 12; halfH = 18;
+      if (ib) srcRegion = { type: 'box', min: [ib.min.x, ib.min.y, ib.min.z], max: [ib.max.x, ib.max.y, ib.max.z] }; // v1.6.7 partition audit
     } else if (kind === 'pod') {
       const pod = this.pods[podIdx];
       // v1.6.5: the duct is an OPEN ring, not a solid drum — the old
@@ -3051,12 +3099,39 @@ export class Helicarrier {
           const clone = cloneIntoPiece(m, pc);
           if (m.name.startsWith('rotorSpin_')) { spinMesh = clone; spinRate = 8; }
         }
-        pod.alive = false; pod.meshes.forEach(m => { m.visible = false; }); if (pod.rotorSpin) pod.rotorSpin.visible = false;
+        pod.alive = false; pod.meshes.forEach(m => { m.traverse(o => { o.visible = false; }); }); if (pod.rotorSpin) pod.rotorSpin.visible = false;
+        // v1.6.7 partition audit: the pod's source box in carrier-local
+        // coords (union of its meshes' GEOMETRY bboxes, relative
+        // transform — v1.6.7 F6: the old world-AABB version inflated
+        // under pitch/roll, like the island box). Traverse: pod.meshes
+        // can hold a GROUP (rotorAsm_* blur-disc group) — a group has
+        // no geometry of its own, so include its mesh descendants
+        // instead of reading .geometry off the group (that threw).
+        this.group.updateMatrixWorld(true);
+        const _invM = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
+        const _pb = new THREE.Box3();
+        for (const m of pod.meshes) {
+          m.traverse(o => {
+            if (!o.isMesh || !o.geometry) return;
+            if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+            const _wb = o.geometry.boundingBox.clone();
+            _wb.applyMatrix4(new THREE.Matrix4().copy(_invM).multiply(o.matrixWorld));
+            _pb.union(_wb);
+          });
+        }
+        if (!_pb.isEmpty()) srcRegion = { type: 'box', min: [_pb.min.x, _pb.min.y, _pb.min.z], max: [_pb.max.x, _pb.max.y, _pb.max.z] };
         // v1.6.0 duplicates fix (B): the pod also lives in any piece
         // whose segment contains it — hide it there too.
-        const podNames = new Set(pod.meshes.map(m => m.name).filter(n => n));
+        // v1.6.7 F6b: collect DESCENDANT mesh names, not just pod.meshes'
+        // own names — pod.meshes holds the rotorAsm_* GROUP, and the blur
+        // disc (rotorBlur_i) is its child. The old flat map never named
+        // the blur, so it leaked into hull sections (partition probe run
+        // 4, pulverised case: rotorBlur_1/2/3 stray in piece-hull-29/74
+        // while rotorSpin/podDuctCap hid correctly).
+        const podNames = new Set();
+        for (const m of pod.meshes) m.traverse(o => { if (o.isMesh && o.name) podNames.add(o.name); });
         if (pod.rotorSpin && pod.rotorSpin.name) podNames.add(pod.rotorSpin.name);
-        this._hideAssemblyInPieces(-pod.local.z, pod.local.x, (o) => o.isMesh && o.name && podNames.has(o.name));
+        this._hideAssemblyInPieces(pod.local.x, (o) => o.isMesh && o.name && podNames.has(o.name));
       }
       segLen = 38; massFrac = 0.012; areaFrac = 0.44; dragK = 1.5; halfBeam = 19; halfH = 8;
     } else if (kind === 'strip') {
@@ -3069,7 +3144,8 @@ export class Helicarrier {
       // hinge edge, x=-12, z=stripZ).
       this.group.updateMatrixWorld(true);
       const local = this.group.worldToLocal(new THREE.Vector3(worldPos.x, worldPos.y, worldPos.z));
-      const { parts, backing } = this._deckStripParts(local.z);
+      const { parts, backing, box } = this._deckStripParts(local.z); // v1.6.7: box is the strip's source region
+      srcRegion = { type: 'box', min: [box.min.x, box.min.y, box.min.z], max: [box.max.x, box.max.y, box.max.z] };
       for (const p of parts) {
         const mesh = new THREE.Mesh(p.geo, p.mat);
         mesh.name = 'asmStripDeck';
@@ -3093,13 +3169,18 @@ export class Helicarrier {
       // the invented light slab; keeping it would make a 15,600 t
       // section drift down like a leaf) and halfH is the section's
       // real half-height.
-      const deckLen = 44;
+      // v1.6.7 partition fix (F1): the slice length comes from the
+      // caller — a remnant is a slice of its pulverised segment, so a
+      // short segment yields a short remnant (never a fixed 44 m
+      // overflowing the segment). srcRegion records the clamped span.
+      const deckLen = (opts && opts.deckLen) || 44;
       const half = deckLen / 2;
       this.group.updateMatrixWorld(true);
       const local = this.group.worldToLocal(new THREE.Vector3(worldPos.x, worldPos.y, worldPos.z));
       const C = -local.z; // slice centre in d-units
       const lo = C - half, hi = C + half;
       const zLo = -hi, zHi = -lo; // carrier-local z range of the slice
+      srcRegion = { type: 'seg', lo, hi, half: null, diagAngle: 0 }; // v1.6.7 partition audit
       // v1.6.5: group.userData.carrier points back at this Helicarrier —
       // a cycle that makes Object3D.clone() throw ("Converting circular
       // structure to JSON"). beginBreakup strips it before a real
@@ -3162,13 +3243,24 @@ export class Helicarrier {
       }
       // The island tore off as its own piece and the pod fans left as
       // theirs — hide them in the slice so no part renders twice.
-      // (The duct caps stay: they close the bottom of the empty ducts.)
+      // v1.6.7 partition fix (F2): a pod that leaves as its own piece
+      // takes its WHOLE mesh set with it — duct caps included. The old
+      // code kept the caps in the slice "to close the bottom of the
+      // empty ducts", which rendered the same cap twice (partition
+      // probe: 232-390 m^3). Pods that stay in the slice keep their
+      // caps (their ducts are not empty).
+      const leavingPodNames = new Set();
+      for (const pi of ((opts && opts.podIdxs) || [])) {
+        const pd = this.pods[pi];
+        if (pd) for (const m of pd.meshes) if (m.name) leavingPodNames.add(m.name);
+      }
       clone.traverse(o => {
         if (!o.isMesh) return;
         if (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
             o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
             o.name === 'islandAntenna' || o.name === 'islandPanelLine' ||
             o.name.startsWith('rotorSpin_') || o.name.startsWith('rotorBlur_')) o.visible = false;
+        else if (o.name && leavingPodNames.has(o.name)) o.visible = false;
       });
       g.add(clone);
       sliceClipMats = clipMats;
@@ -3207,6 +3299,8 @@ export class Helicarrier {
       (rng() - 0.5) * 0.5, (rng() - 0.5) * 0.5, vx, vz);
     piece.segLen = segLen; piece.massFrac = massFrac; piece.areaFrac = areaFrac; piece.dragK = dragK;
     piece.assembly = kind; piece.parentCarrier = this; piece.carrierName = this.name;
+    if (kind === 'pod') piece.podIdx = podIdx; // v1.6.7 F6: one piece per pod
+    if (srcRegion) piece.srcRegion = srcRegion; // v1.6.7 partition audit
     piece.reason = plan ? plan.reason : 'structural';
     piece.halfBeamOverride = halfBeam; piece.halfHOverride = halfH;
     piece.centreLocal = { x: 0, y: 0, z: 0 }; piece.segCentre = 0;
@@ -3575,16 +3669,20 @@ export class Helicarrier {
       if (this.wing) this.wing.handleCarrierFalling(ctx);
       if (ctx.onCarrierLost) ctx.onCarrierLost(this);
       ctx.msg(`${this.name} broke up (${plan.reason}) — ${plan.segments.length} pieces falling`);
-      // v1.5.0 D3: peel strips become light debris at the first tear.
+      // v1.6.7 partition fix (F4): the peel strip NO LONGER becomes a
+      // flying piece at the first tear. The strip is sliced from the
+      // real deck, and the same 12x50 m deck patch stays rendered on
+      // the segment piece covering that region (the deck_top mesh is
+      // one large mesh — the patch cannot be hidden per-region), so
+      // the flying copy double-rendered the patch (partition probe:
+      // 2,400 m^3 vs the hull, 480 m^3 strip-vs-strip, 1,680 m^3 vs
+      // the remnant). The curled flap stays as a pre-breakup visual
+      // only: it is removed here, and the segment pieces render the
+      // deck patch exactly once. _spawnAssemblyPiece 'strip' is now
+      // unreachable (kept, dead, for reference).
       if (this._buckleMeshes.length) {
-        let stripIdx = 0;
         for (const b of this._buckleMeshes) {
           if (b.kind !== 'strip') continue;
-          b.group.updateWorldMatrix(true, false);
-          const wp = new THREE.Vector3(); b.group.getWorldPosition(wp);
-          const wq = new THREE.Quaternion(); b.group.getWorldQuaternion(wq);
-          const wr = new THREE.Euler().setFromQuaternion(wq);
-          this._spawnAssemblyPiece(ctx, 'strip', undefined, wp, wr, stripIdx++);
           if (b.group.parent) b.group.parent.remove(b.group);
         }
         this._buckleMeshes = this._buckleMeshes.filter(b => b.kind !== 'strip');
@@ -3656,6 +3754,10 @@ export class Helicarrier {
         this.lastBreakup.durationS = +t.toFixed(2);
         this.lastBreakup.releases = savedPlan.segments.map(s => s.releaseAt === Infinity ? null : +(s.releaseBreakT || 0).toFixed(2));
         this.lastBreakup.coreSeg = [core.lo, core.hi];
+        // v1.6.7 partition audit (F5): keep the plan segments after the
+        // plan is nulled, so the probe can run tiling/containment/
+        // destroyed tests on the finished breakup.
+        this.lastBreakup.segments = savedPlan.segments.map(s => ({ lo: s.lo, hi: s.hi, kind: s.kind, pulverised: !!s.pulverised, centre: s.centre }));
       }
       this._teardownFlexGroups();
       // The core falls as a damaged hull; the crippled lift keeps
@@ -3677,6 +3779,10 @@ export class Helicarrier {
         this.lastBreakup.hingeMaxDeg = +(plan.hingeMax * 180 / Math.PI).toFixed(1);
         this.lastBreakup.durationS = +t.toFixed(2);
         this.lastBreakup.releases = plan.segments.map(s => +(s.releaseBreakT || 0).toFixed(2));
+        // v1.6.7 partition audit (F5): keep the plan segments after the
+        // plan is nulled, so the probe can run tiling/containment/
+        // destroyed tests on the finished breakup.
+        this.lastBreakup.segments = plan.segments.map(s => ({ lo: s.lo, hi: s.hi, kind: s.kind, pulverised: !!s.pulverised, centre: s.centre }));
       }
       this.state = 'gone';
       this.group.visible = false;
@@ -3737,11 +3843,26 @@ export class Helicarrier {
       }
     }
     const podsHere = this.pods.filter(p => p.alive && (-p.local.z) >= seg.lo && (-p.local.z) <= seg.hi);
-    const nDeck = Math.max(1, Math.min(3, Math.round(segLenP / 60)));
+    // v1.6.7 partition fix (F1): a remnant is a slice OF its pulverised
+    // segment, never wider. The old fixed 44 m slice centred on the
+    // segment overflowed short segments by metres on each side and
+    // double-claimed deck/hull there (partition probe: up to 27,744 m^3
+    // per overlap). In diagonal mode the segment is a wedge, so the
+    // safe slab is the centreline span inset by half-beam x |tan(angle)|
+    // on each side (the diagonal edge extends that far past the
+    // centreline cut). Remnants tile the safe span; a safe span under
+    // 20 m yields no remnant at all — that segment is fully destroyed.
+    const diagA = plan ? (plan.diagAngle || 0) : 0;
+    const inset = 34 * Math.abs(Math.tan(diagA));
+    const safeLo = seg.lo + inset, safeHi = seg.hi - inset;
+    const safeLen = safeHi - safeLo;
+    const podsLeaving = podsHere.slice(0, 2);
+    const nDeck = safeLen >= 20 ? Math.max(1, Math.min(3, Math.round(safeLen / 60))) : 0;
     for (let i = 0; i < nDeck; i++) {
-      const off = nDeck > 1 ? (i - (nDeck - 1) / 2) * (segLenP / nDeck) : 0;
-      const rp = this.group.localToWorld(new THREE.Vector3((rng() - 0.5) * 20, deckLocalYAt(-seg.centre - off) + 2, -seg.centre - off));
-      this._spawnAssemblyPiece(ctx, 'deck', undefined, rp, undefined, i);
+      const deckLen = Math.min(44, safeLen / nDeck);
+      const cD = safeLo + safeLen * (i + 0.5) / nDeck;
+      const rp = this.group.localToWorld(new THREE.Vector3((rng() - 0.5) * 20, deckLocalYAt(-cD) + 2, -cD));
+      this._spawnAssemblyPiece(ctx, 'deck', undefined, rp, undefined, i, { deckLen, podIdxs: podsLeaving.map(p => this.pods.indexOf(p)) });
     }
     if (spawnIsland) {
       const ib = plan.islBox;
@@ -3907,6 +4028,12 @@ export class Helicarrier {
     piece.diagAngle = diagAngle || 0;
     piece.diagLo = !!diagAngle && lo > -CARRIER_LEN / 2 + 1;
     piece.diagHi = !!diagAngle && hi < CARRIER_LEN / 2 - 1;
+    // v1.6.7 partition audit: the source region this piece claims in
+    // the intact carrier's local frame (d = distance along the hull
+    // from midships; local z = -d). 'seg' = full cross-section over
+    // [lo, hi]; 'wedge' = the same span cut by one diagonal plane;
+    // 'half' = one side (x<=0 port / x>=0 starboard) over [lo, hi].
+    piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0 };
     piece.carrierName = this.name;
     // v1.5.0: per-piece fall identity. A longitudinal half is half
     // the ship (massFrac/areaFrac 0.5) and only 42 m wide — its
@@ -4391,7 +4518,7 @@ export class Helicarrier {
         const a = -9.81 * (1 - liftThrust) + fallDragAccel(this.vy, area, PHYSICS.MASS);
         this.vy += a * dt;
         this.y += this.vy * dt;
-        this.y = Math.min(650, this.y);
+        this.y = Math.min(5200, this.y); // v1.6.7: was 650, then 2200 — hard cap is ALT_CEIL (5000) + 200 m headroom
         // v1.6.6: a badly damaged ship sinking under partial lift can
         // shed one weakened assembly on the airstream — the
         // single-piece loss. (The falling branch's tear-off cannot
@@ -4451,7 +4578,7 @@ export class Helicarrier {
             (Math.abs(this.forwardSpeed) * 0.8 + 6) * Math.sin(this.pitch)));
           const pitchClimbM = pitchClimb >= 0 ? pitchClimb * marginFrac : pitchClimb;
           // v1.4.2: the descent clamp is CLIMB_MAX_DN (8), not
-          // CLIMB_MAX (6). Below hover the throttle term is
+          // CLIMB_MAX (10 since v1.6.7). Below hover the throttle term is
           // acceleration, not a velocity (see the v1.6.2 note above),
           // so this clamp now bounds pitch-down descents only.
           climb = Math.max(-PHYSICS.CLIMB_MAX_DN, Math.min(PHYSICS.CLIMB_MAX, pitchClimbM + throttleClimb));
@@ -4486,7 +4613,7 @@ export class Helicarrier {
         // branch's impact is the only way down to the sea. The snap
         // therefore fires only on a descent command (climb <= 0) — a
         // recovery climbing out (climb > 0) never trips it.
-        this.y = Math.min(650, this.y);
+        this.y = Math.min(5200, this.y); // v1.6.7: was 650, then 2200 — see above
         if (this.y <= ALT_FLOOR && this.vy < 0 && climb <= 0) { this.y = ALT_FLOOR; this.vy = 0; }
         if (this.y >= ALT_CEIL) { this.y = ALT_CEIL; if (this.vy > 0) this.vy = 0; }
       }

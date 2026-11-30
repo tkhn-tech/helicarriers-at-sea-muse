@@ -80,7 +80,7 @@ const G = {
   models: null, started: false, time: 0, timeScale: 1,
   playerFleet: [], enemyFleet: [], allCarriers: [],
   selected: null, mode: 'FLEET', // INDV | FLEET | ANCHOR
-  stage: 0, form: 'C', skill: 'veteran', baseAlt: 350, enemyAI: 'auto',
+  stage: 0, form: 'C', skill: 'veteran', baseAlt: 550, enemyAI: 'auto', // v1.6.7: default cruise altitude 350 -> 550 m
   waypoint: null, targetMode: 'nearest', targetCarrier: null,
   bombs: [], missiles: [],
   camYaw: 0.6, camPitch: 0.32, camDist: 1100, camPan: { x: 0, y: 0 },
@@ -933,7 +933,7 @@ function cameraTarget() {
     if (s.state === 'gone') t.y = G.sea.waveHeight(t.x, t.z, G.time);
     return t;
   }
-  return { x: 0, y: 350, z: 0 };
+  return { x: 0, y: G.baseAlt, z: 0 }; // v1.6.7: was a hard 350 — follow the cruise altitude
 }
 function updateCamera(dt) {
   const t = cameraTarget();
@@ -2205,7 +2205,7 @@ function cycleShip() {
 }
 function adjustAlt(d) {
   if (!G.selected) return;
-  G.selected.targetAlt = clamp(G.selected.targetAlt + d, 200, 600);
+  G.selected.targetAlt = clamp(G.selected.targetAlt + d, 200, 5000); // v1.6.7: was 600, then 2100 — ceiling is now 5000 m
   msg(`${G.selected.name} target altitude ${Math.round(G.selected.targetAlt)} m`);
 }
 // v1.4.0 throttle: collective-style rotor strength, 0..1 (69% hovers).
@@ -2395,7 +2395,7 @@ function attractUpdate(dt) {
 }
 async function startAttract() {
   try {
-    G.playerN = 2; G.enemyN = 2; G.stage = 0; G.form = 'C'; G.baseAlt = 350;
+    G.playerN = 2; G.enemyN = 2; G.stage = 0; G.form = 'C'; G.baseAlt = 550; // v1.6.7: demo reset follows the 550 m default
     initScene();
     G.models = await loadModels();
     // v1.6.5: bake the wreckage fragment library from the carrier

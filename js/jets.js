@@ -42,7 +42,14 @@ export const JET_TRAP_SPEED = 65;
 export const JET_STALL_SPEED = 65;   // ~126 kt
 export const JET_RECOVER_SPEED = 78;
 export const JET_MIN_ALT = 15;       // above the sea
-export const JET_MAX_ALT = 1200;
+export const JET_MAX_ALT = 5500;  // v1.6.7: was 1200 — the carrier ceiling
+// is 5000 m, so jets must be able to climb to a 5000 m deck (CAP patrol
+// is deck+250) and trap back onto it. The old 1200 m clamp pinned jets
+// 3800 m below a 5000 m deck: CAP orbited below its carrier and trap
+// never completed (jets stayed in rtb forever — v167-ceil-jets probe).
+// Jets only climb when their aim is high, so low-deck behaviour is
+// unchanged; SAM/CIWS ranges are horizontal-only, so air-defence
+// exposure does not change either.
 export const BOMB_RELEASE_ALT = 60;  // m above target deck at release
 export const BOMB_RELEASE_DIST = 100; // m horizontal from target at release
 export const BOMB_DMG = 30;
@@ -773,7 +780,11 @@ export class FighterJet {
           // wreckage chunks are carrier fragments, and a jet crash
           // must not drop carrier deck plates (Hurricane did the
           // same: one slick for a crashed jet).
-          ctx.wreckage.spawn(this.x, this.z, { chunks: 0, slickR0: 12, along: 8, across: 6, heading: this.heading, name: 'jet-wreck' });
+          // v1.6.7: pass born — without it the field defaulted to
+          // born=0, so its age read as the whole game time: the slick
+          // rendered at full spread with its burning ring already
+          // gone, and the wreckage summary's ages were meaningless.
+          ctx.wreckage.spawn(this.x, this.z, { chunks: 0, slickR0: 12, along: 8, across: 6, heading: this.heading, name: 'jet-wreck', born: ctx.time });
         } else if (ctx.vfx.liveSprites() < 300) {
           for (let i = 0; i < 4; i++) {
             const d = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 6, seaH + 0.3, this.z + (Math.random() - 0.5) * 6, 90, 3, 2, 0.1, 0x1a1a1a, 0.7);
@@ -1778,7 +1789,22 @@ export class AirWing {
         s.jets.forEach(j => {
           if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(j.state)) return;
           if (j.deckLocal) j.startSlideOff(this.carrier, ctx);
-          else { j.crash('lost with ' + this.carrier.name, ctx); j.vy = -5; j.vx = 0; j.vz = 0; }
+          else {
+            // v1.6.7: a never-placed parked jet has no deck position —
+            // its x/y/z are the (0,0,0) constructor defaults, so
+            // crash()ing in place sank it at the map origin and left
+            // its oil slick ~1,500 m from the wreck (16 slicks
+            // clustered at the origin in a 4v4 kill-all). Put it on
+            // the falling deck first (spread along the deck like a
+            // parked row — j.id, not the per-squadron index, so the
+            // four jets take four distinct spots), then crash as
+            // before — the jet goes down with the ship and the slick
+            // lands at the wreck.
+            const slot = j.id % 4;
+            const p = this.carrier.deckPoint((slot - 1.5) * 14, -120 + slot * 80);
+            j.x = p.x; j.y = p.y + 2.4; j.z = p.z;
+            j.crash('lost with ' + this.carrier.name, ctx); j.vy = -5; j.vx = 0; j.vz = 0;
+          }
         });
         s.state = 'deckReady';
         s.queuedLoadout = null; s.queuedTarget = null;
