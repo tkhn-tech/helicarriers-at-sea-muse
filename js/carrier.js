@@ -1156,7 +1156,15 @@ export function normalizeJet(sceneObj) {
   inner.rotation.y = Math.PI; // nose +Z (GLB) -> nose -Z (game)
   const group = new THREE.Group();
   group.add(inner);
-  group.traverse(o => { if (o.name === 'helmet.002') o.visible = false; });
+  group.traverse(o => {
+    if (o.name === 'helmet.002' || o.name === 'helmet002') o.visible = false; // v1.7.0 B6: the real name is helmet002 — the old check never fired
+    if (o.name === 'Canopy' && o.material) {
+      // v1.7.0 B6: the GLB canopy is MeshPhysicalMaterial with
+      // transmission 1 but transparent FALSE, so it renders as a dark
+      // opaque hump. Plain transparent physical glass instead.
+      o.material = new THREE.MeshPhysicalMaterial({ color: 0xa8c8d8, transparent: true, opacity: 0.25, roughness: 0.05, metalness: 0, transmission: 0, depthWrite: false, side: THREE.FrontSide });
+    }
+  });
   return { group, scale };
 }
 
@@ -1774,6 +1782,10 @@ export class Helicarrier {
     this.name = opts.name;
     this.template = opts.template;
     this.group = opts.template.group.clone(true);
+    this._buildWeapons(); // v1.7.0: bow railgun turret + VLS hatch — after
+    // the clone, BEFORE applyEnemyLivery, so the housing (named
+    // hull_turret*) gets the enemy crimson tint and the barrels
+    // (turretBarrel) keep their dark metal.
     if (opts.side === 'enemy') applyEnemyLivery(this.group);
     this.deckLocalY = opts.template.deckLocalY;
     this.deckHalfX = opts.template.deckHalfX;
@@ -1897,7 +1909,7 @@ export class Helicarrier {
     // Zones
     this.pods = opts.template.podLocals.map((p, i) => ({
       hp: ZONE_HP.pod, alive: true, local: p, meshes: [], disc: null,
-      rotorSpin: null, blur: null, spinRate: 0, spinAngle: 0, wobble: 0, // v1.4.1 film beat (Winter Soldier/ILM): engines wobble when hit — a struck fan tilts and shudders, decaying over ~1 s
+      rotorSpin: null, blur: null, spinRate: 0, spinAngle: 0, wobble: 0, smokeT: 0, // v1.4.1 film beat (Winter Soldier/ILM): engines wobble when hit — a struck fan tilts and shudders, decaying over ~1 s
       // v1.4.0: diagonal pairs spin the same way, adjacent pods
       // counter-rotate (quadcopter-style). Pod order is sorted by
       // (z, x), so the old index rule (i===0||i===3) pairs the WRONG
@@ -1948,6 +1960,44 @@ export class Helicarrier {
     this.group.userData.carrier = this;
     this.wing = null; // set by game (AirWing)
   }
+  // v1.7.0 weapons: bow railgun turret + stern VLS hatch, built from the
+  // same DM materials as the hull so the turret reads as part of the
+  // carrier (fragment rule: the turret sits entirely inside the bow
+  // segment −166..−83 and the hatch inside the stern segment
+  // +83..+166, so breakup slicing never cuts through them — they ride
+  // intact on their hull piece). Local frame: +x starboard, +y up,
+  // −z bow. Called from the constructor AFTER the template clone and
+  // BEFORE applyEnemyLivery, so the housing (hull_turret*) is tinted
+  // crimson on the enemy side and the barrels (turretBarrel) are not.
+  _buildWeapons() {
+    const train = new THREE.Group();
+    train.position.set(0, deckLocalYAt(-150), -150); // bow deck, y −4.65
+    this.group.add(train);
+    const housing = dbox(6, 2.5, 8, DM.lightGrey, 0, 1.25, 0);
+    housing.name = 'hull_turretHousing';
+    train.add(housing);
+    const elev = new THREE.Group();
+    elev.position.set(0, 2.5, -2);
+    train.add(elev);
+    const slide = new THREE.Group();
+    elev.add(slide);
+    const muzzles = [];
+    for (const sx of [-1.6, 1.6]) {
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 16, 10), DM.hubMetal);
+      barrel.rotation.x = -Math.PI / 2; // points −z (bow)
+      barrel.position.set(sx, 0, -8);
+      barrel.name = 'turretBarrel';
+      slide.add(barrel);
+      const m = new THREE.Object3D();
+      m.position.set(sx, 0, -16);
+      slide.add(m);
+      muzzles.push(m);
+    }
+    const hatch = dbox(10, 0.5, 12, DM.darkMark, 0, deckLocalYAt(150) + 0.25, 150);
+    hatch.name = 'vlsHatch';
+    this.group.add(hatch);
+    this.turret = { train, elev, slide, muzzles };
+  }
   _assignPodMeshes() {
     const podMeshes = [];
     this.group.traverse(o => {
@@ -1979,6 +2029,12 @@ export class Helicarrier {
     });
   }
   get lift() { return this.pods.filter(p => p.alive).length / 4; }
+  // v1.7.0 graded lift: per-pod thrust factor from its own HP (continuous,
+  // not binary). Binary lift stays for kill triggers/messages; only the
+  // THRUST path reads liftFrac.
+  _podFrac(p) { return p.alive ? Math.max(0, Math.min(1, p.hp / 100)) : 0; }
+  get liftFrac() { return this.pods.reduce((a, p) => a + this._podFrac(p), 0) / 4; }
+  get hoverThrottle() { return 1 / (PHYSICS.T_LIFT_MAX_RATIO * Math.max(this.liftFrac, 1e-6)); }
   get alive() { return this.state === 'alive'; }
   get totalHp() {
     let s = this.pods.reduce((a, p) => a + Math.max(0, p.hp), 0);
@@ -2107,7 +2163,7 @@ export class Helicarrier {
   }
   damage(amount, lx, lz, fromAbove, ctx, opts) {
     if (this.state !== 'alive') return;
-    const zoneKey = this.zoneAt(lx, lz, fromAbove);
+    const zoneKey = (opts && opts.zone) || this.zoneAt(lx, lz, fromAbove);
     // v1.2.0: remember the killing-blow context — where she was hit,
     // how hard, and her speed/altitude/attitude at the time — so the
     // breakup that follows varies with the damage, not a fixed script.
@@ -2115,7 +2171,7 @@ export class Helicarrier {
       zone: zoneKey, amount, lx, lz,
       speed: this.forwardSpeed, alt: this.y,
       pitch: this.pitch, roll: this.roll, heading: this.heading,
-      lift: this.lift,
+      lift: this.liftFrac,
     };
     const wp = this.deckPoint(Math.max(-this.deckHalfX, Math.min(this.deckHalfX, lx)), Math.max(-this.deckHalfZ, Math.min(this.deckHalfZ, lz)));
     const szF = CARRIER_LEN / 42;
@@ -2136,7 +2192,7 @@ export class Helicarrier {
     // key per hit, shared with detonate()/breakUp() below so a kill
     // that detonates applies a single impulse, not three stacked ones.
     if (amount >= 15 && ctx.carriers) {
-      const bkey = `hit:${this.id}:${++this._hitSeq}`;
+      const bkey = (opts && opts.blastKey) || `hit:${this.id}:${++this._hitSeq}`;
       this._lastBlastKey = bkey;
       for (const c of ctx.carriers) c.blastImpulse(wp.x, wp.z, amount * 0.6, bkey);
     }
@@ -2154,7 +2210,7 @@ export class Helicarrier {
         this.ignite('pod:' + this.pods.indexOf(pod), lx, lz, amount / 20, ctx);
         // v1.5.0 §6: losing a pod steps the list +3° toward the dead side.
         this._addListStep(0.052, 'pod lost', pod.local.x);
-        ctx.msg(`${this.name}: lift pod destroyed — lift ${(this.lift * 100) | 0}%`);
+        ctx.msg(`${this.name}: lift pod destroyed — lift ${(this.liftFrac * 100) | 0}%`);
       }
     } else {
       const z = this.zones[zoneKey];
@@ -2325,7 +2381,7 @@ export class Helicarrier {
       // cold zero-throttle fall (no fires, no thrust) and bite only
       // when the condition is present: 4 fires raise frag ~48%, full
       // thrust cuts it 35%.
-      const liftThrustAtImpact = Math.min(this.throttle * PHYSICS.T_LIFT_MAX_RATIO, this.lift * PHYSICS.T_LIFT_MAX_RATIO);
+      const liftThrustAtImpact = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
       const fireF = 1 + 0.12 * Math.min(4, this.fires.length);
       const liftF = 1 - 0.35 * Math.min(1, liftThrustAtImpact);
       const frag = (impactSpeed / 65) * attF * (1.3 - 0.6 * this.hpFrac) * fireF * liftF;
@@ -2433,7 +2489,7 @@ export class Helicarrier {
     const hit = this.lastHit || {
       zone: 'reactor', amount: 30, lx: 0, lz: 0,
       speed: this.forwardSpeed, alt: this.y, pitch: this.pitch, roll: this.roll,
-      heading: this.heading, lift: this.lift,
+      heading: this.heading, lift: this.liftFrac,
     };
     const severity = Math.max(0.6, Math.min(2, hit.amount / 40));
     const speedF = 1 + Math.min(1.5, Math.abs(hit.speed) / 16); // faster ship = wilder tumble
@@ -2454,7 +2510,7 @@ export class Helicarrier {
     const hit = this.lastHit || {
       zone: 'reactor', amount: 30, lx: 0, lz: 0,
       speed: this.forwardSpeed, alt: this.y, pitch: this.pitch, roll: this.roll,
-      heading: this.heading, lift: this.lift,
+      heading: this.heading, lift: this.liftFrac,
     };
     let energy = this._breakEnergy(reason, opts);
     // v1.6.6: severity/speedF stay as locals — the Phase 0 FX below
@@ -4218,9 +4274,10 @@ export class Helicarrier {
     // Counter-rotating diagonal pairs spin opposite ways.
     for (const pod of this.pods) {
       if (!pod.rotorSpin) continue;
+      const fPod = this._podFrac(pod);
       const demand = (this.state === 'sinking' || this.state === 'gone' || this.state === 'capsizing') ? 0
-        : Math.max(0, Math.min(1.15, this.throttle / Math.max(this.lift, 0.25) + 0.1 * (Math.abs(this.forwardSpeed) / 20) + (this.vy > 1 ? 0.05 : 0)));
-      let target = pod.alive ? 30 * demand : 0;
+        : Math.max(0, Math.min(1.15, this.throttle / Math.max(this.liftFrac, 0.25) + 0.1 * (Math.abs(this.forwardSpeed) / 20) + (this.vy > 1 ? 0.05 : 0)));
+      let target = pod.alive ? 30 * demand * Math.max(0.2, fPod) : 0;
       // v1.5.0 §3 windmilling: an attached-but-unpowered pod in
       // freefall windmills in the airstream (~4 rad/s) instead of
       // stopping dead — it reads as "still alive", and it spins while
@@ -4234,9 +4291,10 @@ export class Helicarrier {
       // wobbles — the fan disc tilts and shudders on its axis while
       // it still spins, decaying over ~1 s. Tilt only; the spin
       // rate/direction and the duct housing are untouched.
-      if (pod.wobble > 0.01) {
+      const wobEff = Math.max(pod.wobble, (1 - fPod) * 0.35);
+      if (wobEff > 0.01) {
         pod.wobble *= Math.exp(-dt * 0.8);
-        const w = pod.wobble * 0.04 * Math.sin(ctx.time * 9 + pod.spinAngle * 0.5);
+        const w = wobEff * 0.04 * Math.sin(ctx.time * 9 + pod.spinAngle * 0.5);
         pod.rotorSpin.rotation.x = w;
         pod.rotorSpin.rotation.z = w * 0.7;
       } else if (pod.rotorSpin.rotation.x !== 0 || pod.rotorSpin.rotation.z !== 0) {
@@ -4244,6 +4302,18 @@ export class Helicarrier {
         pod.rotorSpin.rotation.z = 0;
       }
       if (pod.blur) pod.blur.material.opacity = 0.10 + 0.22 * Math.max(0, Math.min(1, pod.spinRate / 30)); // v1.2.1: fan disc reads solid from below
+      // v1.7.0 graded lift: a pod below 25% thrust vents a thin grey
+      // smoke trail while alive — gated hard on the v1.6.4 orb-line
+      // rule (controlled level flight only: alive, not breaking up,
+      // lift at/above hover). Dies the moment the ship leaves alive.
+      if (pod.alive && fPod < 0.25 && fPod > 0 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+        pod.smokeT -= dt;
+        if (pod.smokeT <= 0) {
+          pod.smokeT = 0.5;
+          const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y + 2, pod.local.z));
+          ctx.vfx.spawnSprite(wp.x, wp.y, wp.z, 1.2, 6, 6, 0, 0x9a9a9a, 0.22);
+        }
+      }
     }
     // Island radar bar sweeps while the carrier lives.
     if (this.radar && this.state === 'alive') this.radar.rotation.y += dt * 1.5;
@@ -4431,11 +4501,13 @@ export class Helicarrier {
       }
       this.heelKick *= Math.exp(-dt * 1.2);
       // Lift layer (Pandora lift/list rules, adapted): list toward dead pods.
-      const deadX = this.pods.filter(p => !p.alive).reduce((a, p) => a + p.local.x, 0);
-      // v1.5.0 §6: the list target is the lift-loss lean PLUS the
-      // event-driven steps in _damageList; it eases at dt*2 so each
-      // step reads as a step, not a slow drift.
-      const listTarget = Math.max(-0.45, Math.min(0.45, (1 - this.lift) * 0.12 * (deadX >= 0 ? 1 : -1) + this._damageList));
+      // v1.7.0 graded lift: continuous asymmetric list proportional to
+      // (port lift - starboard lift); +x is starboard. A 100/0 split
+      // lists ~0.12 rad (~7 deg); a pod at 50% ~1.7 deg. _damageList
+      // steps still add on top; eases at dt*2 as before.
+      const portLift = this.pods.reduce((a, p) => a + (p.local.x < 0 ? this._podFrac(p) : 0), 0);
+      const stbdLift = this.pods.reduce((a, p) => a + (p.local.x >= 0 ? this._podFrac(p) : 0), 0);
+      const listTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (portLift - stbdLift) + this._damageList));
       this.list += (listTarget - this.list) * Math.min(1, dt * 2);
       // v1.4.0 roll: bank (coordinated-turn result, lagged at TAU_ROLL
       // in game.js) + damage list + blast heel. Bank is never eased
@@ -4457,7 +4529,7 @@ export class Helicarrier {
       // rate target is proportional to the attitude error instead,
       // capped at the same max rate — the return is as mass-limited as
       // the deflection (~5-6 s from 12 deg), not a snap.
-      const auth = 0.5 + 0.5 * this.lift;
+      const auth = 0.5 + 0.5 * this.liftFrac;
       let pitchRateTarget;
       if (Math.abs(this.pitchInput) > 0.05) {
         pitchRateTarget = Math.max(-1, Math.min(1, this.pitchInput)) * PHYSICS.PITCH_RATE_MAX * auth;
@@ -4483,9 +4555,11 @@ export class Helicarrier {
       //   liftThrust < 1: gravity descent — net vertical acceleration
       //     from the lift shortfall, with drag, the SAME equation as
       //     the falling branch: a = -g*(1 - liftThrust) + a_drag. At
-      //     0.69 a = 0 (hover); just below, a slow sink; half throttle
-      //     -2.7 m/s^2; zero throttle full freefall (a = -g + drag,
-      //     80.8 m/s from 350 m, as verified). No velocity cap, no
+      //     full lift, 0.69 a = 0 (hover); just below, a slow sink;
+      //     half throttle -2.7 m/s^2; zero throttle full freefall
+      //     (a = -g + drag, 80.8 m/s from 350 m, as verified). A hurt
+      //     ship hovers at 1/(1.45 x liftFrac) instead (v1.7.0 graded
+      //     lift). No velocity cap, no
       //     hold, no pitch vertical on this side: the old model chased
       //     a capped velocity (throttleClimb = excess*8, clamped at
       //     -8 m/s) and jumped to the freefall branch at throttle <
@@ -4504,12 +4578,12 @@ export class Helicarrier {
       //     -g*(1 - liftThrust) instead of sinking steadily at
       //     ~2.2 m/s. She could never hover; now she falls like the
       //     physics says. (3-pod ships still hold: 1.09W max.)
-      const liftTarget = Math.min(this.throttle * PHYSICS.T_LIFT_MAX_RATIO, this.lift * PHYSICS.T_LIFT_MAX_RATIO);
+      const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
       if (liftTarget < this._liftSpool) this._liftSpool = liftTarget;
-      else this._liftSpool += (liftTarget - this._liftSpool) * (1 - Math.exp(-dt / PHYSICS.ROTOR_SPOOL_TAU));
+      else this._liftSpool += (liftTarget - this._liftSpool) * (1 - Math.exp(-dt * this.liftFrac / PHYSICS.ROTOR_SPOOL_TAU));
       const liftThrust = this._liftSpool;
       this.liftThrustNow = liftThrust; // v1.4.2: lift actually produced (downwash + probes)
-      const marginFrac = Math.max(0, Math.min(1, (this.lift * PHYSICS.T_LIFT_MAX_RATIO - 1) / (PHYSICS.T_LIFT_MAX_RATIO - 1)));
+      const marginFrac = Math.max(0, Math.min(1, (this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO - 1) / (PHYSICS.T_LIFT_MAX_RATIO - 1)));
       if (liftThrust < 1 && !this._crippled && this.breakState === 'none') {
         // Gravity descent (see the note above). Hold is suspended and
         // targetAlt tracks the ship, so hold resumes at the descent
@@ -4554,13 +4628,14 @@ export class Helicarrier {
         // that liftThrust is now the SPOOLED value (see above), so a
         // throttle step develops over the 6 s spool; the steady-state
         // climb stays linear in throttle, hover at 0.69 unchanged.
-        // (v1.4.0 spec §2.1/§7.4: throttle is a TOTAL lift demand,
-        // shared over the surviving fans up to their combined 1.45xW
-        // max; pitch climb authority scales with the REMAINING lift
-        // margin: full lift -> full 6 m/s; 3 pods (margin 8.75%) ->
-        // ~1.2 m/s; <=2 pods -> no margin, pitch cannot climb. Pitch
-        // DOWN is not margin-limited. At default throttle a 3-pod ship
-        // still holds altitude (demand 1.0W is inside her 1.09W max).)
+        // (v1.4.0 spec §2.1/§7.4: throttle is a fraction of the fans'
+        // CURRENT capability (v1.7.0 graded lift: lift = throttle x
+        // liftFrac x 1.45) — a hurt ship needs more throttle to hover
+        // (0.79 at liftFrac 0.875, 0.92 at 0.75) and cannot hover at
+        // all below liftFrac 0.69; pitch climb authority scales with
+        // the REMAINING lift margin: full lift -> full 6 m/s; 3 pods
+        // (margin 8.75%) -> ~1.2 m/s; <=2 pods -> no margin, pitch
+        // cannot climb. Pitch DOWN is not margin-limited.)
         let climb = 0;
         const dy = this.targetAlt - this.y;
         if (dy > 2) climb = Math.min(PHYSICS.ALT_HOLD_CAP_UP, dy * 0.2);
@@ -4684,8 +4759,8 @@ export class Helicarrier {
       // Damage falls never take this path: _fallZeroThrottle is false.
       let liftThrust = 0;
       if (this._fallZeroThrottle) {
-        const liftTarget = Math.min(this.throttle * PHYSICS.T_LIFT_MAX_RATIO, this.lift * PHYSICS.T_LIFT_MAX_RATIO);
-        this._fallSpool += (liftTarget - this._fallSpool) * (1 - Math.exp(-dt / PHYSICS.ROTOR_SPOOL_TAU));
+        const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
+        this._fallSpool += (liftTarget - this._fallSpool) * (1 - Math.exp(-dt * this.liftFrac / PHYSICS.ROTOR_SPOOL_TAU));
         liftThrust = this._fallSpool;
       }
       // v1.5.0 D9: a crippled remainder keeps producing lift while she

@@ -74,6 +74,8 @@ export class GameAudio {
   }
   whoosh() { this._noise(0.7, 0.18, 900, 1.2); this._blip(220, 0.5, 'sawtooth', 0.03); }
   samLaunch() { this._noise(0.5, 0.2, 1400, 1); this._blip(440, 0.4, 'sawtooth', 0.05); }
+  railgun() { this._noise(0.25, 0.12, 3000, 1.5); this._blip(180, 0.25, 'square', 0.04); } // v1.7.0: railgun crack
+  rocketLaunch() { this._noise(0.8, 0.5, 700, 1); this._blip(160, 0.6, 'sawtooth', 0.04); } // v1.7.0: heavy-rocket whoosh
   boom(big) { this._noise(big ? 1.4 : 0.9, big ? 0.5 : 0.35, 220, 0.6); this._blip(55, big ? 1.2 : 0.8, 'sine', 0.3); }
   thunder() { this._noise(2.2, 0.3, 120, 0.5); this._blip(40, 2.0, 'sine', 0.2); }
   alarm(now) {

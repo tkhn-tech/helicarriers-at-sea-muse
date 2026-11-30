@@ -4,7 +4,7 @@
 // POOL BUDGETS (raised for v1 — Hurricane's 600 particles / 160 sprites are
 // shared round-robin stealers and exhaust with several helicarriers burning
 // at once; the stock-take flagged this):
-//   P_MAX = 2400 particles, S_MAX = 420 sprites.
+//   P_MAX = 1600 particles, S_MAX = 420 sprites.
 // Both pools still round-robin and can steal the oldest live entry when
 // full — callers must never assume a spawn survives.
 //
@@ -183,7 +183,7 @@ export class VFX {
     // every frame by the owner (allocExt/setExt); invisible slots cost
     // nothing (drawRange covers visible slots only). Entries share the
     // pool entry shape so the same sort/write helpers serve both.
-    this.EXT_MAX = 400; // 96 jets x 4 (port/stbd/strobe/shadow) = 384
+    this.EXT_MAX = 600; // v1.7.0: 144 jets x 4 (port/stbd/strobe/shadow) = 576 + 24 margin
     this.extPool = [];
     for (let i = 0; i < this.EXT_MAX; i++) {
       const sp = {

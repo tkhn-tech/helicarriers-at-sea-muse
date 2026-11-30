@@ -38,7 +38,7 @@ export const JET_CRUISE_SPEED = 140;
 export const JET_ATTACK_SPEED = 170;
 export const JET_CATAPULT_SPEED = 75;
 export const JET_DIVE_SPEED = 190;
-export const JET_TRAP_SPEED = 65;
+export const JET_TRAP_SPEED = 72; // v1.7.0 B5: was 65 (D4, probe-gated)
 export const JET_STALL_SPEED = 65;   // ~126 kt
 export const JET_RECOVER_SPEED = 78;
 export const JET_MIN_ALT = 15;       // above the sea
@@ -120,7 +120,17 @@ export function steerJetTo(jet, aim, slowingR, maxSpeed, dt, opts = {}) {
     // Dive ~34 deg, gain speed by falling, mushy controls.
     const fx = Math.sin(jet.heading), fz = -Math.cos(jet.heading);
     tx = fx; ty = -0.55; tz = fz;
-    sp = 0;
+    // v1.7.0 B2 (follow-up): the dive aim MUST be unit — the lateral
+    // step below assumes a unit (tx,ty,tz), and the unnormalised
+    // (fx,-0.55,fz) (|t| = 1.14) corrupted the perpendicular-velocity
+    // removal, injecting ~30 m/s in two steps so a stalled jet
+    // "recovered" in 0.1 s without falling (probe: minY 296.2 from 300).
+    // Normalised, the stall is a real dive recovery: speed builds
+    // through the vertical channel toward wantVy ≈ -72 m/s.
+    const _tl = Math.hypot(tx, ty, tz) || 1; tx /= _tl; ty /= _tl; tz /= _tl;
+    sp = 150; // v1.7.0 B2: dive toward dive speed — wantVy = ty*sp ≈ -72,
+    // so the jet gains speed by falling and recovers past 78 m/s instead
+    // of the vertical accel fighting the fall at wantVy 0.
   } else {
     // Aim-behind override: turn instead of decelerating through zero.
     const vLen = Math.max(1, jet.speed);
@@ -155,16 +165,31 @@ export function steerJetTo(jet, aim, slowingR, maxSpeed, dt, opts = {}) {
     if (opts.dive && !jet.stalled) sp = Math.max(sp, JET_DIVE_SPEED + (jet._diveGain || 0));
     sp = Math.max(80, sp); // commanded floor (not stalled)
   }
+  // v1.7.0 B1: two-loop coordinated-turn steering (Pandora
+  // AircraftAIController): the outer loop turns the heading error into a
+  // commanded turn rate, the inner loop banks for it. omegaSm is now the
+  // SMOOTHED COMMANDED rate (not the measured rate) — the rollT line
+  // below banks for it unchanged. opts.bankCap caps the bank; patrol
+  // leaves the 75 deg default (spec's 30 deg cap cannot hold a ~350 m
+  // orbit at 140 m/s — see the CAP bank-cap deviation note).
+  const _bankCap = (opts.bankCap !== undefined ? opts.bankCap : 75) * Math.PI / 180;
+  const _desH = Math.atan2(tx, -tz);
+  let _headErr = _desH - jet.heading;
+  _headErr = ((_headErr + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  const _V1 = Math.max(1, jet.speed);
+  const _omegaMax = 9.81 * Math.tan(_bankCap) / _V1;
+  const _omegaDes = clamp(_headErr / 1.5, -_omegaMax, _omegaMax);
+  jet.omegaSm = (jet.omegaSm || 0) + (clamp(_omegaDes, -1.5, 1.5) - (jet.omegaSm || 0)) * Math.min(1, dt * 6);
   // Longitudinal accel toward desired speed along aim — v1.5.0 M1:
   // 50 -> 18 m/s^2 (Hurricane's measured real-Hornet value, 10-15 in
   // its units; 18 m/s^2 here). Near-instant before; now a jet takes
   // ~3.3 s to add 60 m/s, so climbs and turn exits cost real time.
   const curAlong = jet.vx * tx + jet.vy * ty + jet.vz * tz;
-  const accel = jet.stalled ? 0 : 18;
+  const accel = jet.stalled ? 0 : 18 * Math.pow(Math.exp(-jet.y / 8500), 0.7); // v1.7.0 B3: thrust lapse with altitude (rho/rho0 = exp(-y/8500)); x0.91 at 1200 m, x0.97 at 350 m
   let dAlong = clamp(sp - curAlong, -accel * dt, accel * dt);
   jet.vx += tx * dAlong; jet.vy += ty * dAlong; jet.vz += tz * dAlong;
   // Lateral (turn) accel — cap order: longitudinal first, then lateral.
-  const latCap = (jet.stalled ? 15 : 45) * turnMul;
+  const latCap = (jet.stalled ? 15 : Math.max(10, _V1 * Math.abs(jet.omegaSm))) * turnMul; // v1.7.0 B1: lateral cap follows the commanded turn rate
   const pvx = jet.vx - tx * (jet.vx * tx + jet.vy * ty + jet.vz * tz);
   const pvy = jet.vy - ty * (jet.vx * tx + jet.vy * ty + jet.vz * tz);
   const pvz = jet.vz - tz * (jet.vx * tx + jet.vy * ty + jet.vz * tz);
@@ -187,6 +212,15 @@ export function steerJetTo(jet, aim, slowingR, maxSpeed, dt, opts = {}) {
     const s0 = Math.hypot(jet.vx, jet.vy, jet.vz);
     if (s0 > 1) {
       const k = Math.max(0, 1 - _indDecel * dt / s0);
+      jet.vx *= k; jet.vy *= k; jet.vz *= k;
+    }
+  } else {
+    // v1.7.0 B2: stalled separation drag — a stalled wing bleeds ~2 m/s^2
+    // (Pandora §0 separation drag), so the dive mushes instead of
+    // accelerating cleanly.
+    const s0 = Math.hypot(jet.vx, jet.vy, jet.vz);
+    if (s0 > 1) {
+      const k = Math.max(0, 1 - 2 * dt / s0);
       jet.vx *= k; jet.vy *= k; jet.vz *= k;
     }
   }
@@ -222,8 +256,9 @@ export function steerJetTo(jet, aim, slowingR, maxSpeed, dt, opts = {}) {
     jet.vx = nvx; jet.vz = nvz;
     jet.heading += yd;
   } else if (jet.yawDrift) jet.yawDrift = 0;
-  const omega = dh / Math.max(dt, 1e-3);
-  jet.omegaSm = (jet.omegaSm || 0) + (clamp(omega, -1.5, 1.5) - (jet.omegaSm || 0)) * Math.min(1, dt * 6);
+  // v1.7.0 B1: the measured-omegaSm update is gone — omegaSm is now the
+  // SMOOTHED COMMANDED rate (set above from the heading error). `dh` is
+  // kept: the heading integration above uses it.
   let pitchT;
   if (jet.stalled) pitchT = -0.6;
   else pitchT = clamp(Math.asin(clamp(jet.vy / Math.max(jet.speed, 1), -1, 1)) + (opts.trap ? 0.14 : opts.attack ? 0 : 0.05), -1.05, 1.05);
@@ -231,7 +266,7 @@ export function steerJetTo(jet, aim, slowingR, maxSpeed, dt, opts = {}) {
   let rollT;
   if (opts.pullout) rollT = 0;
   else if (opts.defensive) rollT = opts.defSide * 1.05;
-  else if (jet.stalled) rollT = jet.stallSide * 0.5;
+  else if (jet.stalled) { jet._wobble = (jet._wobble || 0) + dt * 2.5; rollT = jet.stallSide * (0.5 + 0.25 * Math.sin(jet._wobble)); } // v1.7.0 B2: spin wobble in the stall
   else rollT = clamp(-Math.atan2(jet.speed * jet.omegaSm, 9.81), -1.31, 1.31);
   // v1.3.0: a damaged wing rolls the jet toward the dead side even in
   // level flight (roll bias), and SAM evasion is driven from the jet's
@@ -1654,6 +1689,10 @@ export class AirSquadron {
       y: leader.y - 3,
       z: leader.z + rz * ox + fz * oz,
     };
+    // v1.7.0 B4: slot-velocity lead — the slot moves with the leader, so
+    // aim half a second ahead of the leader's velocity instead of at the
+    // slot's current position (cuts the corner-cutting / slot chase).
+    aim.x += (leader.vx || 0) * 0.5; aim.y += (leader.vy || 0) * 0.5; aim.z += (leader.vz || 0) * 0.5;
     // Formation separation: the slot swings around the leader whenever
     // the leader turns, and a wingman chasing it can cut the corner
     // straight through the leader's position — inside the 10 m mid-air

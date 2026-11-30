@@ -3,12 +3,13 @@
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
 import { Sea, STAGES } from './sea.js';
-import { VFX } from './vfx.js';
+import { VFX, P_MAX, S_MAX } from './vfx.js';
 import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js';
 import { checkCarrierCollisions, soliditySnapshot } from './collisions.js';
 import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact } from './jets.js';
 import { GameAudio } from './audio.js';
 import { AirDefenseSystem } from './airdefense.js';
+import { RailgunSystem } from './railgun.js'; // v1.7.0: bow railguns + heavy rockets
 import { WreckageField } from './wreckage.js';
 
 const $ = id => document.getElementById(id);
@@ -522,7 +523,7 @@ function driveCarrierPhysics(c, dt, rudderDeg, orderedSpeed) {
   c.spoolSpeed += clamp(orderedSpeed - c.spoolSpeed, -rate * dt, rate * dt);
   c.forwardSpeed += (c.spoolSpeed - c.forwardSpeed) * (1 - Math.exp(-dt / PHYSICS.TAU_SPEED));
   // Turn: bank-limited, lagged, authority scales with lift (§7.4).
-  const auth = 0.5 + 0.5 * c.lift;
+  const auth = 0.5 + 0.5 * c.liftFrac;
   const speedFactor = 0.15 + 0.85 * Math.min(1, Math.abs(c.forwardSpeed) / 12);
   let omegaCmd = c.rudder * PHYSICS.OMEGA_MAX * speedFactor * c.steeringFactor * auth;
   const omegaCap = GRAV * Math.tan(PHYSICS.BANK_MAX) / Math.max(Math.abs(c.forwardSpeed), 6);
@@ -692,6 +693,16 @@ function updateSteering(dt) {
     const keyPitch = (G.keys['ArrowUp'] ? 1 : 0) + (G.keys['ArrowDown'] ? -1 : 0);
     G.selected.pitchInput = clamp(G.pitchTrack + keyPitch, -1, 1);
     G.selected.throttle = clamp(G.throttle, 0, 1);
+  }
+  // v1.7.0 graded lift: AI carriers hold at their EFFECTIVE hover — a
+  // hurt AI ship at the old 0.69 default would slowly sink while its
+  // throttle said hover. Player throttle is theirs; the hover tick
+  // shows them where hover is. Ships that cannot hover at any
+  // throttle (hover > 1) get no floor — they sink per gravity.
+  for (const c of G.allCarriers) {
+    if (!c.alive || c === G.selected) continue;
+    const hov = c.hoverThrottle;
+    if (hov <= 1 && c.throttle < hov) c.throttle = hov;
   }
   // Collision debug course (?collide= / debug button): the pair steers
   // at each other with fixed rudder/telegraph, bypassing the keep-out
@@ -1055,11 +1066,19 @@ function tacTargetValid() {
 }
 
 // ---------- HUD ----------
+function podDot(p) {
+  // v1.7.0 graded lift: pod grade chips — dead dark ✕, else ● coloured
+  // by thrust fraction (green ≥0.75, amber ≥0.5, orange ≥0.25, red below).
+  if (!p.alive) return '<span style="color:#555">✕</span>';
+  const f = p.hp / 100;
+  const col = f >= 0.75 ? '#7ed491' : f >= 0.5 ? '#ffd166' : f >= 0.25 ? '#ff9f43' : '#ff5a5a';
+  return `<span style="color:${col}">●</span>`;
+}
 function zoneLine(c) {
   // v1.4.1: zones as single-letter codes + numbers (R reactor, M
   // magazine, B bridge, D deck, E engines) — same readouts, no words.
   const z = c.zones;
-  const podLine = 'Pods ' + c.pods.map(p => p.alive ? '●' : '✕').join('');
+  const podLine = 'Pods ' + c.pods.map(podDot).join('');
   const f = (k, label) => `<b>${label}</b> ${Math.round(z[k].hp / z[k].max * 100)}%`;
   const fires = c.fires.map(f => `<span class="fire">🔥${f.zone.replace('pod:', 'pod ')}</span>`).join(' ');
   return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${fires ? '<br>' + fires : ''}`;
@@ -1069,6 +1088,7 @@ function carrierRowHTML(c, selectable) {
   const hpCls = c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? ' hurt' : ' crit';
   const barCls = c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? 'mid' : 'low';
   const wing = c.wing ? ` · ✈ ${c.wing.remaining} (${c.wing.airborneCount()} ↑)` + (c.wing.squadrons.some(s => s.state === 'launchQueued') ? ' · ⏳' : '') + (c.wing.squadrons.some(s => s.loadout === 'cap' && ['catapult', 'climb', 'patrol', 'intercept'].includes(s.state)) ? ' · 🛡' : c.wing.capOn ? ' · 🛡' : '') : '';
+  const guns = c.guns ? (c.deckFactor >= 0.3 ? ' · 🎯' : ' · 🎯✕') : ''; // v1.7.0: railgun live (🎯) or deck-wrecked silent (🎯✕)
   // v1.1.0: Hurricane v11.30 visual row — icon + short code + health bar
   // on phones (CSS shows .fic/.fcode/.fbar and hides .nm/.hp/.zones/.bar);
   // desktop keeps the full row. fic flags fire / loss / camera-follow.
@@ -1086,7 +1106,7 @@ function carrierRowHTML(c, selectable) {
     <h4><span class="fic">${fic}</span><span class="fcode">${code}</span><span class="nm">${c.name}</span><span class="hp">${hpText}</span></h4>
     <div class="fbar"><i class="${barCls}" style="width:${pct}%"></i></div>
     <div class="bar${hpCls}"><i style="width:${pct}%"></i></div>
-    <div class="zones">⇧ ${Math.round(c.lift * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${ffNote}<br>${zoneLine(c)}</div>
+    <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
   </div>`;
 }
 function renderFleetPanels() {
@@ -1148,8 +1168,8 @@ function updateStatus() {
   // v1.4.1: icons/bars/dots/numbers — ship icon + code + lift mini-bar
   // + % + pod dots; alt/speed as icons + numbers; jets/bombs/sea as
   // icons + numbers. No readout lost, no words left in the pills.
-  const pods = s.pods.map(p => p.alive ? '●' : '✕').join('');
-  const liftPct = Math.round(s.lift * 100);
+  const pods = s.pods.map(podDot).join('');
+  const liftPct = Math.round(s.liftFrac * 100);
   const code = s.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
   $('pillShip').innerHTML = `<b>🚢 ${code}</b> <span class="minibar"><i style="width:${liftPct}%"></i></span> ${liftPct}% · ${pods}`;
   $('pillNav').textContent =
@@ -1159,6 +1179,31 @@ function updateStatus() {
     `💣 ${G.bombStats.drops}/${G.bombStats.hits} · 🌊 ${STAGES[G.stage].name} ${G.sea.HS.toFixed(1)}`;
   $('miniStats').innerHTML =
     `<span class="dot you"></span> ${G.playerFleet.filter(c => c.alive).length}/${G.playerFleet.length} · <span class="dot foe"></span> ${G.enemyFleet.filter(c => c.alive).length}/${G.enemyFleet.length}`;
+  // v1.7.0 graded lift: hover tick on the throttle track — the
+  // effective hover mark for the selected ship, moving as pods
+  // degrade. Same knob geometry as syncThrottleUI (centre travel =
+  // track height minus knob height). Hidden when the ship is not
+  // alive or cannot hover at any throttle.
+  const tick = $('thrHoverTick'), track = $('thrTrack'), knob = $('thrKnob');
+  if (tick && track && knob) {
+    const ht = s.hoverThrottle;
+    if (!s.alive || ht > 1) tick.style.display = 'none';
+    else {
+      const travel = Math.max(1, track.getBoundingClientRect().height - knob.getBoundingClientRect().height);
+      tick.style.display = 'block';
+      tick.style.top = `calc(50% + ${((0.5 - ht) * travel).toFixed(1)}px)`;
+    }
+  }
+  // v1.7.0 weapons: Air Ops gun status for the selected carrier
+  // (status-only — the guns are automatic, player and AI alike).
+  const aoGuns = $('aoGuns');
+  if (aoGuns) {
+    if (!s.guns) aoGuns.textContent = '';
+    else {
+      const gs = s.guns.status();
+      aoGuns.textContent = `🎯 Railgun ${gs.railgun} · 🚀 Rocket ${gs.rocket}`;
+    }
+  }
 }
 
 // ---------- Minimap / tactical radar (v1.3.0, F) ----------
@@ -1210,6 +1255,15 @@ function drawMinimap() {
     g.save();
     g.translate(px(c.x), pz(c.z));
     g.rotate(c.heading); // canvas: nose-up triangle rotated by heading (0 = -Z = up)
+    // v1.7.0: railgun blind arc — the stern sector the bow turret
+    // cannot reach (±80° around the stern, 160° total), as a faint
+    // wedge. Bow is −y (canvas angle −90°), stern +y (+90°), so the
+    // blind sector runs 10°..170°.
+    if (c.guns && c.state === 'alive') {
+      g.beginPath(); g.moveTo(0, 0);
+      g.arc(0, 0, 3500 / R * W / 2, 10 * Math.PI / 180, 170 * Math.PI / 180);
+      g.closePath(); g.fillStyle = 'rgba(228,87,46,0.07)'; g.fill();
+    }
     // v1.6.8 friendly fire: a carrier hit by its own side in the last
     // 10 game-s flashes its triangle (side colour ↔ white/amber at
     // ~4 Hz) — the minimap covers both fleets, so enemy friendly
@@ -1349,7 +1403,7 @@ function directorLog(kind, fields) {
 function directorScoreTarget(tgt, from, noise) {
   let s = 40;
   s += (1 - tgt.hpFrac) * 70; // damaged first
-  s += (1 - tgt.lift) * 30; // crippled lift
+  s += (1 - tgt.liftFrac) * 30; // crippled lift
   if (tgt.fires.length) s += 15;
   if (!tgt.canLaunch) s += 10; // deck too damaged to strike back
   if (tgt === G.selected) s += 8; // flagship premium — small, not dominant
@@ -2346,7 +2400,7 @@ function bindDebug() {
   $('dbgPod').addEventListener('click', () => {
     const c = G.selected;
     const pod = c.pods.find(p => p.alive);
-    if (pod) { pod.hp = 0; pod.alive = false; pod.meshes.forEach(m => { m.visible = false; }); msg(`${c.name}: lift pod destroyed (debug) — lift ${Math.round(c.lift * 100)}%`); renderFleetPanels(); }
+    if (pod) { pod.hp = 0; pod.alive = false; pod.meshes.forEach(m => { m.visible = false; }); msg(`${c.name}: lift pod destroyed (debug) — lift ${Math.round(c.liftFrac * 100)}%`); renderFleetPanels(); }
   });
   $('dbgFire').addEventListener('click', () => { G.selected.ignite('deck', 0, 50); msg('Deck fire started (debug)'); });
   $('dbgBombProbe').addEventListener('click', runBombProbe);
@@ -2480,6 +2534,9 @@ async function startGame() {
   G.playerFleet = spawnFleet('player', G.playerN, 1500, 0);
   G.enemyFleet = spawnFleet('enemy', G.enemyN, -1500, Math.PI);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
+  // v1.7.0: one fire-control system per carrier (player and AI alike).
+  // NOT in spawnFleet — the menu-demo 2v2 fleets stay gunless.
+  for (const c of G.allCarriers) c.guns = new RailgunSystem(c);
   buildWarmupQueue(); // v1.6.0 perf: pre-warm GL programs (see pumpWarmup)
   // v1.4.0 (item 6): a new round starts with a clean sea — no wreckage
   // carried over from the attract scene or a previous round.
@@ -2541,6 +2598,8 @@ function stepSim(dt) {
   const ctx = makeCtx();
   for (const c of G.allCarriers) c.update(dt, ctx);
   for (const c of G.allCarriers) if (c.wing) c.wing.update(dt, ctx);
+  // v1.7.0: railguns + heavy rockets (one fire-control per carrier).
+  for (const c of G.allCarriers) if (c.guns) c.guns.update(dt, ctx, G);
   checkCarrierCollisions(G, ctx, dt);
   // Release a forced collision course after the first impact: normal
   // steering (incl. the 600 m keep-out) takes over so the carriers
@@ -2788,7 +2847,7 @@ function loop(now) {
   drawMinimap();
   pumpWarmup(); // v1.6.0 perf: 4 warmed materials render this frame
   if (DEBUG) {
-    $('dbgInfo').textContent = `t=${G.time.toFixed(0)}s · jets up ${G.allCarriers.reduce((a, c) => a + (c.wing ? c.wing.airborneCount() : 0), 0)} · bombs ${G.bombs.length} · missiles ${G.missiles.length} · SAMs ${G.airDefense ? G.airDefense.sams.length : 0} · parts steal: P ${G.vfx.pCursor}/${1600} S ${G.vfx.spCursor}/${420}` +
+    $('dbgInfo').textContent = `t=${G.time.toFixed(0)}s · jets up ${G.allCarriers.reduce((a, c) => a + (c.wing ? c.wing.airborneCount() : 0), 0)} · bombs ${G.bombs.length} · missiles ${G.missiles.length} · SAMs ${G.airDefense ? G.airDefense.sams.length : 0} · parts steal: P ${G.vfx.pCursor}/${P_MAX} S ${G.vfx.spCursor}/${S_MAX}` +
       (G.wreckage ? ` · wreck ${G.wreckage.fields.length} fields / ${G.wreckage.chunkCount} chunks / ${G.wreckage.slickCount} slicks` : '') +
       (G.director && G.director.focus ? ` · focus ${G.director.focus.name} · wave ${G.director.waveId}${G.director.waveActive ? ' (firing)' : ''} · launches ${G.director.stats.launches}` : '');
   }

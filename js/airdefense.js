@@ -183,7 +183,11 @@ export class AirDefenseSystem {
         if (['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'divert', 'spinout'].includes(j.state)) jets.push(j);
       }
     }
-    for (const m of G.missiles) if (m.alive) missiles.push(m);
+    // v1.7.0 own-AD fix: skip ordnance from the carrier's own side —
+    // a heavy rocket launches from the carrier's own deck, inside its
+    // own CIWS/SAM envelope. Missiles without a side (ASMs) keep the
+    // old behaviour: they are defended against by everyone.
+    for (const m of G.missiles) if (m.alive && m.side !== carrier.side) missiles.push(m);
     for (const b of G.bombs) if (b.alive) bombs.push(b);
     return { jets, missiles, bombs };
   }
