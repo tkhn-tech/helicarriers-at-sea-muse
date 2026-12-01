@@ -6,13 +6,16 @@
 // equal-variance quantiles, m0 fetch law) are verbatim.
 import * as THREE from 'three';
 
-// v1.6.0 Item 2: the seabed. SEA_FLOOR_Y = -90 m — the intact hull's keel
-// (-30 m) at the old -55 m sink-curve end is -85 m, so a wreck comes to rest
-// just below where it used to vanish: the sink curves need clamping, not
-// retiming. Deep enough to read as sunk (a 55 m hull + island stays well
-// under), shallow enough for the camera to reach underwater (murk FogExp2
-// 0.005 keeps a wreck visible at ~200 m inspection range).
-export const SEA_FLOOR_Y = -90;
+// v1.6.0 Item 2: the seabed. v1.7.1: SEA_FLOOR_Y = -250 m (was -90 m —
+// Nicholas, 2026-12-01: the ocean looked shallow). The intact hull's keel
+// (-34 m) rests at -216 m, so a wreck comes to rest well under the surface
+// with the island top (+34 m) still ~180 m down. The sink curves need no
+// retiming beyond the duration scaling in carrier.js (sinkDurScale): the
+// descent RATES are unchanged, only the time to the floor grows (~3.6x
+// for a level hull). Camera/murk unchanged (FogExp2 0.005 keeps a wreck
+// visible at ~200 m inspection range); the camera has no floor and follows
+// a rested wreck to her real depth (game.js cameraTarget).
+export const SEA_FLOOR_Y = -250;
 export const STAGES = [
   { name: 'Calm',   speed: 20, amp: 0.35, wind: 5,  sky: 0x9fc3d8, sea: 0x1a5a78, sunI: 1.15 },
   { name: 'Rough',  speed: 25, amp: 0.70, wind: 10, sky: 0x7e9db4, sea: 0x174a64, sunI: 1.0 },

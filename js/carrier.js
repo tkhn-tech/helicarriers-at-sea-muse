@@ -24,6 +24,26 @@ import { SEA_FLOOR_Y } from './sea.js'; // v1.6.0 Item 2: wrecks rest on the sea
 import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js';
 import { FA18_B64 } from '../assets/fa18.b64.js';
 
+// v1.7.1: the seabed moved from -90 m to -250 m (SEA_FLOOR_Y). Every sink
+// duration in the game was tuned against the -90 m floor, and every sink
+// curve is quadratic in normalised time — so an unchanged duration over a
+// ~3.6x deeper drop would sink the wreck ~3.6x FASTER. That is not what
+// was asked for: the sink SPEEDS stay exactly as designed and only the
+// time to the floor grows. sinkDurScale() is the whole fix: at the moment
+// a carrier or piece enters its deep sink, multiply its duration by
+// dropNew/dropOld (both drops from the same live attitude, dropOld
+// recomputed against the legacy -90 m floor), which preserves the max
+// descent rate (2*drop/duration) exactly. LEGACY_FLOOR_Y is the reference
+// the old durations were tuned against — it is not a second floor and
+// nothing rests on it.
+const LEGACY_FLOOR_Y = -90;
+function sinkDurScale(startY, restY) {
+  const dropNew = Math.max(55, startY - restY + 5);
+  const restYOld = restY - (SEA_FLOOR_Y - LEGACY_FLOOR_Y);
+  const dropOld = Math.max(55, startY - restYOld + 5);
+  return dropNew / dropOld;
+}
+
 export const CARRIER_LEN = 333;
 export const GRAV = 9.81;
 const ZONE_HP = { pod: 100, reactor: 150, magazine: 120, bridge: 100, deck: 120, engines: 150 };
@@ -1537,6 +1557,7 @@ export class BreakupPiece {
         // negatively buoyant ones take the deep curve from here.
         if (bp.floodDur <= 8) {
           this.state = 'sinking'; this.sinkT = 0; this._deepStartY = this.y;
+          this._scaleSinkDurForFloor(); // v1.7.1: keep the sink speed, stretch the time
         } else {
           this.state = 'floating'; this.floodF = 0; this._buoy = bp;
           this._floodSide = Math.sign(this.rollRate) || (this.roll >= 0 ? 1 : -1);
@@ -1610,6 +1631,7 @@ export class BreakupPiece {
         // Fully flooded: hand over to the deep sink, anchored to the
         // origin altitude at handover (no jump).
         this.state = 'sinking'; this.sinkT = 0; this._deepStartY = this.y;
+        this._scaleSinkDurForFloor(); // v1.7.1: keep the sink speed, stretch the time
       }
     } else if (this.state === 'sinking') {
       this.sinkT += dt / this.sinkDur;
@@ -1731,6 +1753,17 @@ export class BreakupPiece {
     // v1.6.0 Item 2: no piece state is 'gone' any more (wrecks rest on
     // the seabed instead of despawning), so this is unconditional.
     this.refreshClipPlanes();
+  }
+  // v1.7.1: scale the deep-sink duration by the drop ratio when the
+  // piece enters its deep sink, so the descent RATE (vMaxPiece, set at
+  // breakup from the piece size) is unchanged by the deeper seabed and
+  // only the time grows. Called once, at the sinking entry; the flooding
+  // duration (floodDur) already ran and is untouched.
+  _scaleSinkDurForFloor() {
+    if (this._sinkDurScaled) return;
+    this._sinkDurScaled = true;
+    const restY = SEA_FLOOR_Y - (this.pieceBoxCorners(_bpBox).minY - this.y);
+    this.sinkDur *= sinkDurScale(this._deepStartY, restY);
   }
   // v1.5.0 D11: fire any pending cook-offs whose clock has come due.
   // Each burst is visual/audio only. The clock is the compressed real
@@ -2437,6 +2470,11 @@ export class Helicarrier {
       // not a fixed 30 s — no two sinkings run the same clock.
       this._sinkDur = 24 + this._brkRng() * 14;
       this.impactY = seaH;
+      // v1.7.1: the seabed moved to -250 m. Scale the sink duration by
+      // the drop ratio so the sink SPEED is unchanged (the 24–38 s was
+      // tuned against the -90 m floor) and only the time to the floor
+      // grows (~3.6x for a level hull).
+      this._sinkDur *= sinkDurScale(this.impactY, this._floorRestY());
       // v1.4.0 mass (audit F10): the final list comes from the
       // damage state (impact roll + damage list), not a constant.
       this.sinkRollTarget = Math.max(-0.6, Math.min(0.6, this.roll + this.list));
@@ -4871,6 +4909,13 @@ export class Helicarrier {
         const ns = cap.stages[cap.stage];
         cap.listTarget = ns.listDeg * Math.PI / 180 * cap.side;
         if (this.lastCapsize) this.lastCapsize.stages.push({ t: +cap.t.toFixed(1), listDeg: ns.listDeg, event: ns.event });
+        // v1.7.1: the final stage is the sink to the seabed — scale its
+        // duration by the drop ratio (same rule as the intact sink) so
+        // the sink speed is unchanged and only the time grows.
+        if (cap.stage === cap.stages.length - 1 && !cap._sinkScaled) {
+          cap._sinkScaled = true;
+          cap.sinkDur *= sinkDurScale(cap.impactY, this._floorRestY());
+        }
       }
       const listErr = cap.listTarget - this.list;
       this.list += Math.max(-0.06 * dt, Math.min(0.06 * dt, listErr));

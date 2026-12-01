@@ -44,6 +44,28 @@ const ZONE_ANCHORS = [
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 
+// ---- v1.7.1: railgun tracer beams ----
+// A beam is a pair of additive cylinders (bright core + wide glow) plus
+// a glowing head sprite at the slug, drawn muzzle -> slug while the
+// slug flies and frozen muzzle -> hit point for a 0.4 s fade after it
+// dies. Colour by side: player green, enemy red. One shared unit
+// cylinder geometry; per-beam materials (opacity fades independently).
+// THREE.Line is 1 px in WebGL and unreadable at play distances, so the
+// beam is real geometry: core r=1.6 m, glow r=5 m.
+const BEAM_COLOR = { player: 0x00ff44, enemy: 0xff2a1a };
+const BEAM_CORE_R = 1.6, BEAM_GLOW_R = 6;
+const BEAM_FADE = 0.4; // s after the slug dies
+const BEAM_MAX_PER_SYS = 8;
+const _UP = new THREE.Vector3(0, 1, 0);
+const _beamV = new THREE.Vector3();
+const _beamDir = new THREE.Vector3();
+const _beamMid = new THREE.Vector3();
+let _beamGeo = null;
+function beamGeometry() {
+  if (!_beamGeo) _beamGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
+  return _beamGeo;
+}
+
 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 function angDiff(a, b) {
   let d = a - b;
@@ -64,6 +86,7 @@ export class RailgunSlug {
     this.ctx = ctx;
     this.alive = true;
     this.t = 0;
+    this.hitPoint = null; // v1.7.1: resolved impact point (set on hit)
     this.minDist = Infinity; // closest approach to the target (miss distance)
   }
   // Hit test vs the target's local box (+ prox fuse margins), sampled
@@ -92,10 +115,10 @@ export class RailgunSlug {
     const n = Math.max(1, Math.ceil(stepLen / 15));
     for (let i = 1; i <= n; i++) {
       const f = i / n;
-      const hit = this._hitAt(
-        this.px + (this.x - this.px) * f,
-        this.py + (this.y - this.py) * f,
-        this.pz + (this.z - this.pz) * f);
+      const hx = this.px + (this.x - this.px) * f;
+      const hy = this.py + (this.y - this.py) * f;
+      const hz = this.pz + (this.z - this.pz) * f;
+      const hit = this._hitAt(hx, hy, hz);
       if (hit) {
         // Same damage call bombs use (jets.js): resolves to a zone by
         // deck position. fromAbove=false: a railgun slug is flat-
@@ -107,8 +130,22 @@ export class RailgunSlug {
         // (slug.aimLx/aimLz), not the entry point — _hitAt returns the
         // bow face for a dead-ahead shot.
         this._hit = true;
+        this.hitPoint = { x: hx, y: hy, z: hz };
         this.target.damage(RAILGUN_DMG, this.aimLx ?? hit.lx, this.aimLz ?? hit.lz, false, this.ctx);
-        if (this.ctx.vfx) this.ctx.vfx.burst(this.x, this.y, this.z, 12, [1, 0.8, 0.4], 6, 3);
+        // v1.7.1: impact FX at the slug's RESOLVED hit point (the entry
+        // point on the hull), not the step-end position. damage() already
+        // fires hitFX at the deck point of the aim zone; this is the
+        // flash + fireball + debris + smoke AT the impact, scaled to a
+        // 40-damage hit — a burst, not a detonation. Pool-guarded like
+        // the other v1.5 emitters.
+        if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200 && this.ctx.vfx.liveSprites() < 300) {
+          const vfx = this.ctx.vfx;
+          vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
+          vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
+          vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
+          vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
+          vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
+        }
         this.alive = false;
         return;
       }
@@ -272,6 +309,9 @@ export class RailgunSystem {
     this.lastBlast = null; // {target, bx, bz, hits:[{zone, d, dmg}]}
     this.hits = 0;       // slugs that hit (probe accounting)
     this.missDistances = []; // closest approach (m) of each slug that missed
+    this.beams = [];     // v1.7.1: live tracer beams (see _spawnBeam)
+    this.lastHit = null; // v1.7.1: {t, point, target, side} of latest slug hit (probe accounting)
+    this._scene = null;  // v1.7.1: set in update() from ctx.scene
   }
   get gunsLive() {
     const c = this.carrier;
@@ -317,6 +357,13 @@ export class RailgunSystem {
     this.target = null;
     this.rocketTarget = null;
     if (!foes.length) return;
+    // v1.7.1: a Passive enemy never attacks — no railgun target and no
+    // rocket target at all, so neither weapon fires and the turret stays
+    // at the bow (the fire blocks below both require a target). Player
+    // fire control is untouched: player guns keep firing in passive
+    // mode. Defensive AD (CIWS/SAM) is not an attack and is not gated
+    // here — it lives in airdefense.js, not in this system.
+    if (c.side === 'enemy' && G.enemyAI === 'passive') return;
     const focus = this._focusTarget(G);
     // Railgun target: score each live foe (spec §1.5).
     let best = null, bestScore = -Infinity;
@@ -408,6 +455,7 @@ export class RailgunSystem {
       tgt, ctx);
     slug.aimLx = aimLx; slug.aimLz = aimLz; // damage zone (see above)
     this.slugs.push(slug);
+    this._spawnBeam(slug, gunIdx, ctx);
     this.reloadT[gunIdx] = RAILGUN_RELOAD;
     this.shotsFired++;
     this.recoil = 1;
@@ -423,6 +471,82 @@ export class RailgunSystem {
       }
     }
     if (ctx.audio && ctx.audio.railgun) ctx.audio.railgun();
+  }
+  // v1.7.1: tracer beam for one slug — additive core + glow cylinders
+  // muzzle -> slug, plus a glowing head sprite at the slug itself.
+  // Colour by firing side (player green, enemy red). The beam is owned
+  // by the system, not the slug: it lives while the slug flies, then
+  // freezes at muzzle -> hit point and fades for BEAM_FADE. Every beam
+  // is removed by _updateBeams (fade expiry) or _removeBeam — no beam
+  // outlives its slug by more than the fade, and materials are disposed
+  // on removal (the cylinder geometry is shared, never disposed).
+  _spawnBeam(slug, gunIdx, ctx) {
+    const scene = ctx.scene || this._scene;
+    if (!scene || !ctx.vfx) return;
+    if (this.beams.length >= BEAM_MAX_PER_SYS) this._removeBeam(this.beams[0]);
+    const color = BEAM_COLOR[this.carrier.side] ?? 0xffffff;
+    // Core: NORMAL blending, near-opaque — a solid vivid line that reads
+    // against both the bright sky and the dark sea (additive red over a
+    // light sky washes to pink-white and nearly vanishes). The glow
+    // stays additive for the halo.
+    const coreMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false, fog: true });
+    const glowMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, fog: true });
+    const core = new THREE.Mesh(beamGeometry(), coreMat);
+    const glow = new THREE.Mesh(beamGeometry(), glowMat);
+    core.frustumCulled = false; glow.frustumCulled = false;
+    const headMat = new THREE.SpriteMaterial({ map: ctx.vfx.softTex, color, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
+    const head = new THREE.Sprite(headMat);
+    head.scale.set(16, 16, 1);
+    scene.add(core); scene.add(glow); scene.add(head);
+    this.beams.push({
+      slug, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null,
+      start: new THREE.Vector3(slug.x, slug.y, slug.z),
+      end: new THREE.Vector3(slug.x, slug.y, slug.z),
+    });
+  }
+  _removeBeam(b) {
+    if (this._scene) { this._scene.remove(b.core); this._scene.remove(b.glow); this._scene.remove(b.head); }
+    b.coreMat.dispose(); b.glowMat.dispose(); b.headMat.dispose();
+    const i = this.beams.indexOf(b);
+    if (i >= 0) this.beams.splice(i, 1);
+  }
+  _updateBeams(dt) {
+    const c = this.carrier;
+    for (const b of [...this.beams]) {
+      if (b.slug.alive) {
+        // Start tracks the live muzzle (the firing ship moves); end is
+        // the slug — the beam grows with the projectile. A dead firing
+        // carrier keeps her last muzzle (the slug outlives her).
+        if (c.alive) { this._muzzleWorld(b.gunIdx, _beamV); b.start.copy(_beamV); }
+        b.end.set(b.slug.x, b.slug.y, b.slug.z);
+        b.head.position.copy(b.end);
+      } else if (b.fade === null) {
+        // Slug died: freeze the beam at muzzle -> hit point (or the
+        // last position on a miss) and fade it out.
+        b.fade = BEAM_FADE;
+        if (b.slug.hitPoint) b.end.set(b.slug.hitPoint.x, b.slug.hitPoint.y, b.slug.hitPoint.z);
+        b.head.visible = false;
+      } else {
+        b.fade -= dt;
+        if (b.fade <= 0) { this._removeBeam(b); continue; }
+      }
+      // Orient the cylinders muzzle -> end.
+      _beamDir.subVectors(b.end, b.start);
+      const len = _beamDir.length();
+      if (len < 0.5) { b.core.visible = false; b.glow.visible = false; continue; }
+      b.core.visible = true; b.glow.visible = true;
+      _beamMid.addVectors(b.start, b.end).multiplyScalar(0.5);
+      _beamDir.normalize();
+      for (const [mesh, r] of [[b.core, BEAM_CORE_R], [b.glow, BEAM_GLOW_R]]) {
+        mesh.position.copy(_beamMid);
+        mesh.quaternion.setFromUnitVectors(_UP, _beamDir);
+        mesh.scale.set(r, len, r);
+      }
+      const f = b.fade === null ? 1 : Math.max(0, b.fade / BEAM_FADE);
+      b.coreMat.opacity = 0.95 * f;
+      b.glowMat.opacity = 0.32 * f;
+      b.headMat.opacity = f;
+    }
   }
   _launchRocket(ctx, G) {
     const c = this.carrier;
@@ -442,17 +566,24 @@ export class RailgunSystem {
   }
   update(dt, ctx, G) {
     const c = this.carrier;
+    this._scene = ctx.scene || this._scene;
     // Slugs integrate first: a fired slug keeps flying even if its
     // carrier dies mid-flight (same rule as the rocket).
     for (const s of this.slugs) {
       const wasAlive = s.alive;
       s.update(dt);
-      if (wasAlive && !s.alive && s._hit) this.hits++;
+      if (wasAlive && !s.alive && s._hit) {
+        this.hits++;
+        this.lastHit = { t: G.time, point: s.hitPoint ? { ...s.hitPoint } : null, target: s.target ? s.target.name : null, side: c.side };
+      }
       // A slug that dies without hitting: record its closest approach
       // (miss distance) for the spec §1.7 hit-rate gate.
       if (wasAlive && !s.alive && !s._hit && isFinite(s.minDist)) this.missDistances.push(s.minDist);
     }
     this.slugs = this.slugs.filter(s => s.alive);
+    // v1.7.1: tracer beams update even when the carrier is dead — a
+    // fired slug keeps flying, and so does its beam.
+    this._updateBeams(dt);
     if (!c.alive) return;
     for (let i = 0; i < 2; i++) this.reloadT[i] -= dt;
     this.rocketT -= dt;
