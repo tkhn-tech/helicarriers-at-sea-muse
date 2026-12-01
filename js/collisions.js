@@ -104,6 +104,10 @@ const PIECE_HALF_BEAM = 42;   // hull half-beam for a piece OBB — the STL
 const PIECE_HALF_H_LEVEL = 20; // vertical half-extent of a level piece (keel -29..deck +5 about the centre, island aside)
 const GRID_CELL = 256;        // broadphase cell, m — a carrier spans ~2 cells, a piece ~1
 
+// v1.7.2 (sinking solidity): scratch box for the snapshot's stack check
+// (pieceBoxCorners fills it; see soliditySnapshot).
+const _snapBox = { minY: 0, maxY: 0, minX: 0, minZ: 0, cx: 0, cy: 0, cz: 0 };
+
 const wrapAngle = a => ((a + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
 
 // Five circles along the hull, tapered at bow/stern (Hurricane L3523).
@@ -128,7 +132,14 @@ function effVel(c) {
 }
 
 function isSolid(c) {
-  return c.state === 'alive' || c.state === 'falling' || c.state === 'capsizing' || (c.state === 'sinking' && c.sinkT < 1);
+  // v1.7.2 (sinking solidity): 'rested' wrecks are solid too — a wreck
+  // on the seabed is still a 120,000,000 kg steel body, and a sinking
+  // ship must rest ON it, never pass through it. 'sinking' stays solid
+  // at any sinkT (the old sinkT < 1 cutoff is dropped — a ship deep in
+  // her sink is still a solid body; the sinkT >= 1 window was nearly
+  // unreachable anyway, since the sink curve reaches the floor at f=1).
+  // 'gone' carriers have no hull (their pieces are separate bodies).
+  return c.state === 'alive' || c.state === 'falling' || c.state === 'capsizing' || c.state === 'sinking' || c.state === 'rested';
 }
 
 function logCollision(G, entry) {
@@ -168,7 +179,11 @@ function carrierBody(c) {
     // side, the same reason pieces use 42. The snapshot measures this
     // body, so the envelope is what the ALWAYS-solid rule is judged on.
     halfLen: CARRIER_LEN / 2, halfBeam: PIECE_HALF_BEAM, halfH: VERT_HALF,
-    vel: effVel(c), invMass: 1 / CARRIER_MASS, alive: c.alive, state: c.state,
+    // v1.7.2 (sinking solidity): a rested wreck is IMMOVABLE (invMass
+    // 0) — a sinking ship landing on it must take the whole push, never
+    // shove the wreck through the seabed. Live/sinking/falling carriers
+    // keep the real inverse mass.
+    vel: effVel(c), invMass: c.state === 'rested' ? 0 : 1 / CARRIER_MASS, alive: c.alive, state: c.state,
     circles: hullCircles(c),
   };
 }
@@ -215,6 +230,7 @@ function _pieceBoxBody(p, boxCx, boxCy, boxCz, hx, hy, hz, sub) {
     : p.vy;
   // v1.5.0: piece mass from massFrac when set (assemblies and halves),
   // else ∝ segLen as before. Sub-boxes of one piece share its mass.
+  // v1.7.2 (sinking solidity): a rested piece is IMMOVABLE (invMass 0).
   const mass = p.massFrac !== null && p.massFrac !== undefined
     ? Math.max(1.5, CARRIER_MASS * p.massFrac)
     : Math.max(1.5, Math.min(CARRIER_MASS, CARRIER_MASS * (p.segLen || 60) / CARRIER_LEN));
@@ -223,7 +239,7 @@ function _pieceBoxBody(p, boxCx, boxCy, boxCz, hx, hy, hz, sub) {
     x: cx, z: cz, y: cy, fx, fz, rx: -fz, rz: fx,
     halfLen, halfBeam, halfH,
     vel: { x: p.vx || 0, z: p.vz || 0, y: vy || 0 },
-    invMass: 1 / mass, alive: false, state: p.state,
+    invMass: p.state === 'rested' ? 0 : 1 / mass, alive: false, state: p.state,
     segLen: p.segLen || 60, mass,
   };
 }
@@ -268,11 +284,14 @@ function pieceBodies(p) {
   return out.length ? out : [_pieceBoxBody(p, cx, cy, cz, hb, hy, hz, 0)];
 }
 
-// Every solid body in the round: carriers (alive/falling/sinking) plus
-// the live pieces of every carrier, including carriers already 'gone'
-// whose pieces are still falling/sinking. A diagonal piece contributes
-// several boxes (pieceBodies); floating pieces are NOT solid — like
-// wreckage, they are debris to sail through, not obstacles (v1.6.0 B2).
+// Every solid body in the round: carriers (alive/falling/sinking/
+// rested) plus the live pieces of every carrier, including carriers
+// already 'gone' whose pieces are still falling/sinking. A diagonal
+// piece contributes several boxes (pieceBodies); floating pieces are
+// NOT solid — like wreckage, they are debris to sail through, not
+// obstacles (v1.6.0 B2). Rested pieces ARE solid (v1.7.2, sinking
+// solidity) — a wreck on the seabed is still steel, and a sinking
+// piece must rest on it, never pass through it.
 export function solidBodies(G) {
   const out = [];
   for (const c of G.allCarriers) {
@@ -284,10 +303,56 @@ export function solidBodies(G) {
       if (p.held) continue;
       // v1.6.3: a plunging piece is a solid body too — it is still
       // falling, just in water, with a real integrated vy.
-      if (p.state === 'falling' || p.state === 'sinking' || p.state === 'plunging') out.push(...pieceBodies(p));
+      if (p.state === 'falling' || p.state === 'sinking' || p.state === 'plunging' || p.state === 'rested') out.push(...pieceBodies(p));
     }
   }
   return out;
+}
+
+// v1.7.2 (sinking solidity): the support pass. For every sinking or
+// rested carrier/piece, find the highest solid surface below her that
+// she would land on — the deck of a rested wreck, the top of a rested
+// piece, or the top of a slower-sinking body below her — and stamp it
+// on her as _supportTop (world height) + _supportName, for the sink /
+// rest branches in carrier.js to clamp to. The pass runs every frame
+// (checkCarrierCollisions runs after the carrier updates), so a body
+// that slides off a wreck loses its support the next frame and resumes
+// sinking to the floor, and a stack sinking together follows its
+// support down. A body with no support below keeps _supportTop =
+// -Infinity and rests on the seabed as before. Supports are 'rested'
+// or 'sinking' bodies only — a live carrier flying above is not a
+// floor, and a falling carrier is moving too fast to rest on. Damage
+// is untouched: this pass only reads positions and writes _supportTop.
+function computeSupports(G, bodies) {
+  // Reset first: a body that lost its support must not keep a stale one.
+  for (const c of G.allCarriers) {
+    if (c.state === 'sinking' || c.state === 'rested') { c._supportTop = -Infinity; c._supportName = null; }
+    for (const p of c.pieces) {
+      if (p.state === 'sinking' || p.state === 'rested') { p._supportTop = -Infinity; p._supportName = null; }
+    }
+  }
+  const supported = bodies.filter(b => b.state === 'sinking' || b.state === 'rested');
+  if (!supported.length) return;
+  for (const S of supported) {
+    for (const B of bodies) {
+      if (B === S || B.ref === S.ref) continue;
+      if (B.state !== 'rested' && B.state !== 'sinking') continue;
+      // A piece never rests on its OWN parent carrier (it is born
+      // inside the parent's hull); same-piece sub-boxes never support
+      // each other (they overlap by construction at the seams).
+      if (S.kind === 'piece' && B.kind === 'carrier' && S.ref.parentCarrier === B.ref) continue;
+      if (B.kind === 'piece' && S.kind === 'carrier' && B.ref.parentCarrier === S.ref) continue;
+      // Cheap pre-filter: footprints cannot overlap past ~400 m, and
+      // the support must be below the supported body's centre.
+      if (Math.abs(B.x - S.x) > 400 || Math.abs(B.z - S.z) > 400) continue;
+      if (B.y >= S.y) continue;
+      const sat = satOverlap(S, B);
+      if (sat.separated) continue;
+      const top = B.kind === 'carrier' ? B.ref.deckTopAt(S.x, S.z) : B.ref.topAt(S.x, S.z);
+      if (!Number.isFinite(top) || top >= S.y) continue;
+      if (top > S.ref._supportTop) { S.ref._supportTop = top; S.ref._supportName = B.name; }
+    }
+  }
 }
 
 // 2-D SAT on two OBBs in XZ. Returns { separated: true, gap } when
@@ -474,8 +539,19 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
   const allowB = bornB ? null : allow;
   // Share override: exactly one newborn takes the whole correction, so the
   // older body does not move at all; otherwise the usual inverse-mass split.
-  const wA = soloA ? 1 : soloB ? 0 : A.invMass / invSum;
-  const wB = soloB ? 1 : soloA ? 0 : B.invMass / invSum;
+  // v1.7.2 (render-crash fix, 1 Dec): a rested wreck is IMMOVABLE
+  // (invMass 0, see solidBodies) — when BOTH bodies in a pair are rested,
+  // invSum is 0 and the split below divided 0/0 = NaN, which the
+  // positional push then wrote into the pieces' group.position.x/z
+  // (trap: two 'rested' middle sections went [NaN, finite y, NaN] on
+  // entry to BreakupPiece.update at t=24.17, and the NaN matrix then
+  // poisoned a clip plane and threw firstElem.toArray in the renderer).
+  // Same guard as the carrier-carrier split below (invSumAB > 0 ? … : 0):
+  // two immovable bodies take no correction — neither can move, and a
+  // rested wreck must never be shoved through the seabed. The newborn
+  // override above is untouched (a newborn is never rested).
+  const wA = soloA ? 1 : soloB ? 0 : (invSum > 0 ? A.invMass / invSum : 0);
+  const wB = soloB ? 1 : soloA ? 0 : (invSum > 0 ? B.invMass / invSum : 0);
 
   // --- positional separation, always applied, even for a gentle nudge,
   // so bodies never stay interpenetrated. Split by inverse mass; a body
@@ -528,7 +604,11 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
   let vn;
   if (hit.vertical) vn = rvy * hit.dir;
   else vn = rvx * hit.nx + rvz * hit.nz;
-  if (vn < 0) {
+  // v1.7.2 (render-crash fix, 1 Dec): same invSum = 0 guard as the
+  // positional split above — two immovable (rested) bodies exchange no
+  // momentum; without it j is ±Infinity and deflectBody's j * invMass
+  // (Infinity * 0) writes NaN into the velocity state.
+  if (vn < 0 && invSum > 0) {
     const e = carrier ? 0.1 : 0.25; // restitution: steel on steel, mostly dead
     const j = -(1 + e) * vn / invSum;
     if (hit.vertical) {
@@ -621,12 +701,15 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
 // (exposed to probes on window.__game).
 export function checkCarrierCollisions(G, ctx, dt) {
   const carriers = G.allCarriers;
-  const invM = 1 / CARRIER_MASS, invSum = 2 * invM;
+  // v1.7.2 (sinking solidity): the support pass runs first, on the
+  // full body list — sinking/rested carriers and pieces need their
+  // _supportTop stamped before the pair loops below read the stacks.
+  const bodies = solidBodies(G);
+  computeSupports(G, bodies);
   for (let i = 0; i < carriers.length; i++) {
     for (let j = i + 1; j < carriers.length; j++) {
       const a = carriers[i], b = carriers[j];
       if (!isSolid(a) || !isSolid(b)) continue;
-      if (!a.alive && !b.alive) continue; // two wrecks do not collide
       const key = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
       // Vertical overlap: hulls only touch while their altitude bands intersect.
       const dy = b.y - a.y;
@@ -646,6 +729,34 @@ export function checkCarrierCollisions(G, ctx, dt) {
       const bodyA = carrierBody(a), bodyB = carrierBody(b);
       const sat = satOverlap(bodyA, bodyB);
       if (sat.separated) { if (G.collContact) delete G.collContact[key]; continue; }
+      // v1.7.2 (sinking solidity): the STACK GATE. The old code skipped
+      // every pair where neither carrier was alive ("two wrecks do not
+      // collide") — so a sinking ship descended straight through a
+      // rested wreck, and two ships sinking onto the same spot passed
+      // through each other. A pair is now skipped ONLY when it is a
+      // genuine stack: the upper carrier's lowest box corner sits at or
+      // above the lower carrier's deck at that point (gap >= -0.5 m —
+      // the support mechanism in carrier.js holds her there, and the
+      // -0.5 m absorbs one frame of descent lag). A stack is a rest,
+      // not a collision: no push-apart (which would slide her sideways
+      // off the wreck), no damage, no log. A real interpenetration
+      // (gap < -0.5 m — a falling ship crashing into a wreck, or two
+      // sinking ships whose boxes truly overlap) still pushes apart
+      // and damages exactly as before. Live-live pairs never reach
+      // this gate: two carriers in flight are a collision, not a
+      // stack, and keep the existing behaviour.
+      if (!a.alive || !b.alive) {
+        const U = a.y >= b.y ? a : b, L = U === a ? b : a;
+        // v1.7.2 (true sinking/rest): the VISUAL lowest hull point,
+        // not the box corner — the box corner sits ~13 m below the
+        // real hull at small list, so a correctly stacked ship (visual
+        // hull on the deck) reads as a -13 m interpenetration by the
+        // box and would be shoved off the wreck. Falls back to the box.
+        const _uLow = (typeof U._visualLowOff === 'function') ? U._visualLowOff() : null;
+        const uBottom = U.y + ((_uLow !== null && _uLow !== undefined) ? _uLow : U.boxMinOff());
+        const gap = uBottom - L.deckTopAt(U.x, U.z);
+        if (gap >= -0.5) { if (G.collContact) delete G.collContact[key]; continue; }
+      }
       // v1.6.8 friendly fire: sustained-contact accumulator. The
       // push-apart below clears the full overlap every substep (dt ≤
       // 0.05 s), so the depth a check ever sees is bounded by closing
@@ -700,8 +811,14 @@ export function checkCarrierCollisions(G, ctx, dt) {
       // 2 m/s per side left deep overlaps clearing over seconds, i.e.
       // visible interpenetration; a constraint projection is not a
       // velocity, and all velocity responses stay capped/gated).
-      const pushA = hit.depth * 0.5 * (invM / invSum) * 2;
-      const pushB = hit.depth * 0.5 * (invM / invSum) * 2;
+      // v1.7.2 (sinking solidity): the split uses the bodies' inverse
+      // masses, not a hardcoded 50/50 — a rested wreck has invMass 0
+      // and never moves, so the other ship takes the whole push and the
+      // wreck is never shoved through the seabed. Two live carriers
+      // have equal invMass, so the split is exactly 50/50 as before.
+      const invSumAB = bodyA.invMass + bodyB.invMass;
+      const pushA = invSumAB > 0 ? hit.depth * (bodyA.invMass / invSumAB) : 0;
+      const pushB = invSumAB > 0 ? hit.depth * (bodyB.invMass / invSumAB) : 0;
       a.x -= hit.nx * pushA; a.z -= hit.nz * pushA;
       b.x += hit.nx * pushB; b.z += hit.nz * pushB;
       a.group.position.x = a.x; a.group.position.z = a.z;
@@ -815,7 +932,8 @@ export function checkCarrierCollisions(G, ctx, dt) {
   }
 
   // --- Piece-involved pairs (piece-carrier, piece-piece), broadphase grid ---
-  const bodies = solidBodies(G);
+  // (bodies is the list built at the top of this function, after the
+  // support pass — it already includes rested carriers and pieces.)
   if (bodies.some(b => b.kind === 'piece')) {
     const grid = new Map();
     const cellKey = (cx, cz) => cx + ':' + cz;
@@ -952,6 +1070,42 @@ export function soliditySnapshot(G) {
       } else {
         const sat = satOverlap(A, B);
         gap = sat.separated ? sat.gap : -Math.min(sat.depth, vHalf - Math.abs(dy));
+      }
+      // v1.7.2 (sinking solidity): the STACK check. The box gap above
+      // treats two stacked wrecks as interpenetrated — the boxes
+      // overlap (a 70 m vertical band for two carriers) even when the
+      // hulls are correctly resting on each other. When the box gap is
+      // negative, measure the SURFACE gap instead: the upper body's
+      // VISUAL lowest hull point (see _visualLowOff; the box bottom is
+      // in empty space ~13 m below the hull at small list) against the
+      // lower body's top surface (deck for a carrier, box top for a
+      // piece) at the upper body's centre. A surface gap >= -0.5 m is
+      // a stack (a rest, not a violation) and replaces the box gap; a
+      // more negative surface gap is a real interpenetration and the
+      // box gap stands. Known approximation: the lower carrier's top
+      // is the deck, not the island wedge (see deckTopAt) — a stack
+      // over the island reads up to ~28 m too generous. The forced-case
+      // probe measures the visual gap alongside this number.
+      if (gap < -0.5) {
+        const U = A.y >= B.y ? A : B, L = U === A ? B : A;
+        // v1.7.2 (true sinking/rest): the VISUAL lowest point, not the
+        // box bottom — a correctly stacked wreck reads as interpenetrated
+        // by the box (the corner is in empty space ~13 m below the hull
+        // at small list). Falls back to the box when the heightfield is
+        // unavailable. Known approximation (unchanged): the lower
+        // carrier's top is the deck, not the island wedge.
+        const _uLow = (U.ref && typeof U.ref._visualLowOff === 'function') ? U.ref._visualLowOff() : null;
+        const uBottom = (_uLow !== null && _uLow !== undefined) ? U.y + _uLow
+          : (U.kind === 'carrier'
+            ? U.y + U.ref.boxMinOff()
+            : U.ref.pieceBoxCorners(_snapBox).minY);
+        const lTop = L.kind === 'carrier'
+          ? L.ref.deckTopAt(U.x, U.z)
+          : L.ref.topAt(U.x, U.z);
+        if (Number.isFinite(uBottom) && Number.isFinite(lTop)) {
+          const surfaceGap = uBottom - lTop;
+          if (surfaceGap >= -0.5) gap = surfaceGap;
+        }
       }
       checked++;
       if (gap < minGap) { minGap = gap; worst = { a: A.name, b: B.name, aId: A.id, bId: B.id, gap: +gap.toFixed(2) }; }

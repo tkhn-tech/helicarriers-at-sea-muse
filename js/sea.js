@@ -6,25 +6,96 @@
 // equal-variance quantiles, m0 fetch law) are verbatim.
 import * as THREE from 'three';
 
-// v1.6.0 Item 2: the seabed. v1.7.1: SEA_FLOOR_Y = -250 m (was -90 m —
-// Nicholas, 2026-12-01: the ocean looked shallow). The intact hull's keel
-// (-34 m) rests at -216 m, so a wreck comes to rest well under the surface
-// with the island top (+34 m) still ~180 m down. The sink curves need no
-// retiming beyond the duration scaling in carrier.js (sinkDurScale): the
-// descent RATES are unchanged, only the time to the floor grows (~3.6x
-// for a level hull). Camera/murk unchanged (FogExp2 0.005 keeps a wreck
-// visible at ~200 m inspection range); the camera has no floor and follows
-// a rested wreck to her real depth (game.js cameraTarget).
-export const SEA_FLOOR_Y = -250;
+// v1.7.2: the seabed is UNEVEN now — one shared seeded noise function
+// floorY(x, z) drives BOTH the visible floor mesh and the sinking
+// physics, so a wreck rests exactly where the rendered seabed is.
+// Deepest -300 m, shallow shelves to -40 m (a capsized carrier on her
+// side stands ~68 m + island tall, so a -40 m shelf leaves her upper
+// works above the waterline). New seed each round, same seed for mesh
+// and physics within the round (setFloorSeed). SEA_FLOOR_Y is kept as
+// the DEEPEST point for code that needs a single reference depth;
+// nothing rests on the flat constant any more. v1.7.1's flat floor was
+// -250 m (was -90 m — Nicholas, 2026-12-01: the ocean looked shallow).
+// The intact hull's keel (-34 m) rests at -216 m on the old flat floor,
+// so a wreck came to rest well under the surface with the island top
+// (+34 m) still ~180 m down. The sink curves need no retiming beyond
+// the duration scaling in carrier.js (sinkDurScale): the descent RATES
+// are unchanged, only the time to the floor grows. Camera/murk
+// unchanged (FogExp2 0.005 keeps a wreck visible at ~200 m inspection
+// range); the camera has no floor and follows a rested wreck to her
+// real depth (game.js cameraTarget).
+export const SEA_FLOOR_Y = -300; // deepest point (v1.7.2 uneven seabed)
+export const SEA_FLOOR_SHALLOW = -40; // shallowest shelf
+export const MAP_HALF = 8400; // v1.7.2: playable half-extent (was 4200) — minimap + spawn bounds; 2x linear, 4x the area
+export const FLOOR_SPAN = 12000; // v1.7.2: fixed floor mesh half-extent (beyond the minimap, so the floor never ends under a ship)
 export const STAGES = [
-  { name: 'Calm',   speed: 20, amp: 0.35, wind: 5,  sky: 0x9fc3d8, sea: 0x1a5a78, sunI: 1.15 },
-  { name: 'Rough',  speed: 25, amp: 0.70, wind: 10, sky: 0x7e9db4, sea: 0x174a64, sunI: 1.0 },
-  { name: 'Storm',  speed: 30, amp: 1.05, wind: 15, sky: 0x5a7286, sea: 0x12394e, sunI: 0.85 },
+  // v1.7.2: each weather type carries its own fog (near/far, colour =
+  // the stage sky so the horizon blends). The old fog was one flat
+  // setting for every stage (800/6000, Calm-coloured) — v1.6.7 measured
+  // the sea ~81% fogged at 5000 m altitude, and a target at railgun
+  // range (3.5 km) 52% fogged. All four stages are much lighter now,
+  // and the ordering is kept (Calm clearest, Hurricane foggiest):
+  // at 5000 m the sea is 21% / 27% / 31% / 38% fogged (was 81%),
+  // at 3.5 km a target is 11% / 17% / 20% / 25% fogged (was 52%).
+  { name: 'Calm',   speed: 20, amp: 0.35, wind: 5,  sky: 0x9fc3d8, sea: 0x1a5a78, sunI: 1.15, fogNear: 2000, fogFar: 16000 },
+  { name: 'Rough',  speed: 25, amp: 0.70, wind: 10, sky: 0x7e9db4, sea: 0x174a64, sunI: 1.0,  fogNear: 1500, fogFar: 13000 },
+  { name: 'Storm',  speed: 30, amp: 1.05, wind: 15, sky: 0x5a7286, sea: 0x12394e, sunI: 0.85, fogNear: 1200, fogFar: 11000 },
   // v1.3.0 Hurricane (Hurricane Fleet's 4th stage): wind 20, bigger Hs,
   // heavier foam/rain feel. Only reached by the menu picker or by the
   // distance-driven progression — never the default.
-  { name: 'Hurricane', speed: 35, amp: 1.4, wind: 20, sky: 0x46586a, sea: 0x0e2c40, sunI: 0.7 },
+  { name: 'Hurricane', speed: 35, amp: 1.4, wind: 20, sky: 0x46586a, sea: 0x0e2c40, sunI: 0.7, fogNear: 1000, fogFar: 9000 },
 ];
+// ---- v1.7.2 uneven seabed: seeded value-noise fbm ----
+// One function for the whole game: the visible floor mesh displaces
+// its vertices with floorY(), and the sinking physics rests wrecks on
+// floorY() at their position, so the two can never disagree. Seeded
+// per round (setFloorSeed — game.js startGame, ?floorseed= for probes).
+// Shape: 3-octave value-noise fbm, base wavelength 3500 m (a few
+// shelves and deeps across the map), mapped -170 ± 260 m and clamped
+// to [-300, -40]. The scale is set by the fbm's measured distribution
+// (std ~0.28, so ±260 m puts ~10% of the map on shallow shelves and
+// ~7% in the deeps, varying by seed) — the naive ±160 m assumed the fbm
+// spans [-1, 1] uniformly, but it is concentrated near 0, so 160 m gave
+// a 90 m band around -240 m with no shelf and no deep at all (measured
+// on seed 12345 before this fix). The clamps make flat-topped shelves (a
+// noise maximum is flat by construction, so a beached wreck sits
+// near-level) and flat abyssal plains; the transitions between them are
+// the slopes a wreck tilts on (max ~0.23, typically ~0.12). Defined for
+// every (x, z) — no edge, no bounds.
+let _floorSeed = 1;
+export function setFloorSeed(seed) { _floorSeed = (seed | 0) || 1; }
+export function getFloorSeed() { return _floorSeed; }
+function _floorHash(ix, iz) {
+  // NB: the shifts here MUST be logical (>>>) — an arithmetic shift (>>)
+  // zeroes the sign bit in the XOR, capping the hash at 0.5 and biasing
+  // the whole seabed deep (measured: fbm mean -0.48, never positive).
+  let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(_floorSeed, 144665)) | 0;
+  h = (h ^ (h >>> 13)) | 0; h = Math.imul(h, 1274126177);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+function _floorNoise(x, z) { // value noise, bilinear smoothstep, [0, 1]
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+  const a = _floorHash(ix, iz), b = _floorHash(ix + 1, iz);
+  const c = _floorHash(ix, iz + 1), d = _floorHash(ix + 1, iz + 1);
+  return a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz;
+}
+function _floorFbm(x, z) { // 3 octaves, roughly [-1, 1]
+  let v = 0, amp = 0.55, f = 1, norm = 0;
+  for (let o = 0; o < 3; o++) { v += amp * (_floorNoise(x * f, z * f) * 2 - 1); norm += amp; amp *= 0.5; f *= 2.03; }
+  return v / norm;
+}
+export function floorY(x, z) {
+  const raw = -170 + 260 * _floorFbm(x / 3500, z / 3500);
+  return Math.max(SEA_FLOOR_Y, Math.min(SEA_FLOOR_SHALLOW, raw));
+}
+export function floorSlope(x, z) { // gradient by central differences, 25 m step
+  const e = 25;
+  return { gx: (floorY(x + e, z) - floorY(x - e, z)) / (2 * e), gz: (floorY(x, z + e) - floorY(x, z - e)) / (2 * e) };
+}
+
 const G_GAME = 9.81;
 const JONSWAP_FETCH = 300000, JONSWAP_GAMMA = 3.3, SPEC_N = 14;
 
@@ -38,6 +109,7 @@ function jonswapS(om, U) {
 
 export class Sea {
   constructor(scene, stageIdx = 0) {
+    this.scene = scene; // v1.7.2: setStage/setFloorSeed apply fog + rebuild the floor mesh
     this.stageIdx = stageIdx;
     this.WAVES = [];
     this.ampCur = STAGES[stageIdx].amp;
@@ -185,7 +257,10 @@ export class Sea {
   tideAt(t) { return { x: Math.sin((t / 720) * Math.PI * 2) * 1.0, z: 0 }; }
 
   makeOcean(scene) {
-    const RINGS = [12, 24, 48, 96, 144, 192, 288, 384, 512, 850, 1200, 1700, 2400, 3000];
+    // v1.7.2: rings out to 8000 m (was 3000 m) — the fog is much lighter
+    // now, so the sea must still cover the horizon instead of ending
+    // in a visible disc edge 3 km from the focus. +192 verts, negligible.
+    const RINGS = [12, 24, 48, 96, 144, 192, 288, 384, 512, 850, 1200, 1700, 2400, 3000, 4500, 6000, 8000];
     const SPOKES = 64;
     const pos = [0, 0, 0];
     for (const R of RINGS) for (let i = 0; i < SPOKES; i++) {
@@ -401,16 +476,51 @@ export class Sea {
     this.ocean = new THREE.Mesh(g, mat);
     this.ocean.frustumCulled = false;
     scene.add(this.ocean);
-    // v1.6.0 Item 2: the visual seabed — a dark sandy disc at SEA_FLOOR_Y,
-    // wide enough to cover the ocean (radius 3000 m). MeshBasicMaterial so
-    // it reads through the underwater murk fog; it follows the ocean focus
-    // in update() like the surface does, so the floor never ends mid-map.
-    const floorGeo = new THREE.CircleGeometry(3200, 64);
-    this.floor = new THREE.Mesh(floorGeo, new THREE.MeshBasicMaterial({ color: 0x4a4238 }));
-    this.floor.rotation.x = -Math.PI / 2;
-    this.floor.position.y = SEA_FLOOR_Y;
-    scene.add(this.floor);
+    // v1.7.2: the visual seabed is a FIXED displaced plane spanning the
+    // whole playable area and beyond (±FLOOR_SPAN), not a disc following
+    // the focus — the floor is uneven now, so the mesh must show the
+    // same floorY() the physics rests wrecks on, everywhere. Rebuilt
+    // when the seed changes (setFloorSeed, per round); 192 segments
+    // (125 m cells) keep the rendered floor within ~1 m of floorY.
+    // MeshBasicMaterial (unlit, fogged) as before, so it reads through
+    // the underwater murk.
     this._frame = 0;
+    this.buildFloorMesh();
+  }
+  // v1.7.2: (re)build the floor mesh from floorY() at the current seed.
+  // The plane sits at the origin (local == world coords), rotated flat,
+  // each vertex dropped to the local floor depth.
+  buildFloorMesh() {
+    if (this.floor) {
+      this.scene.remove(this.floor);
+      this.floor.geometry.dispose();
+      this.floor.material.dispose();
+      this.floor = null;
+    }
+    const S = FLOOR_SPAN, SEG = 192;
+    const g = new THREE.PlaneGeometry(S * 2, S * 2, SEG, SEG);
+    g.rotateX(-Math.PI / 2);
+    const pos = g.attributes.position;
+    for (let i = 0; i < pos.count; i++) pos.setY(i, floorY(pos.getX(i), pos.getZ(i)));
+    this.floor = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x4a4238 }));
+    this.floor.frustumCulled = false;
+    this.scene.add(this.floor);
+  }
+  // v1.7.2: new seed for the round — same seed for mesh and physics.
+  setFloorSeed(seed) {
+    setFloorSeed(seed);
+    this.buildFloorMesh();
+  }
+  // Handles for probes and game.js (the same function the physics uses).
+  floorY(x, z) { return floorY(x, z); }
+  floorSlope(x, z) { return floorSlope(x, z); }
+  // v1.7.2: the air fog for the current weather stage (colour = the
+  // stage sky). Called by setStage and by game.js when the camera
+  // resurfaces; never while submerged (the murk is FogExp2).
+  applyAirFog() {
+    const s = STAGES[this.stageIdx];
+    this.scene.fog = new THREE.Fog(s.sky, s.fogNear, s.fogFar);
+    this.scene.background.setHex(s.sky);
   }
   setStage(i) {
     this.stageIdx = i;
@@ -421,6 +531,10 @@ export class Sea {
     this.uniforms.uSky.value.setHex(s.sky);
     this.uniforms.uBase.value.setHex(s.sea);
     this.uniforms.uSunI.value = s.sunI;
+    // v1.7.2: the fog follows the weather — unless the camera is
+    // underwater, where the murk (FogExp2) rules and the surfacing
+    // branch restores the air fog instead.
+    if (!this.scene.fog || !this.scene.fog.isFogExp2) this.applyAirFog();
   }
   // ships: [{x,z,heading,forwardSpeed,len,beam, onWater}] — only hulls at/near
   // the water feed the wake uniforms; flying carriers skip (no wake in the sky).
@@ -434,7 +548,8 @@ export class Sea {
     const mx = Math.round(focusX / OCEAN_STEP) * OCEAN_STEP;
     const mz = Math.round(focusZ / OCEAN_STEP) * OCEAN_STEP;
     this.ocean.position.set(mx, 0, mz);
-    if (this.floor) this.floor.position.set(mx, SEA_FLOOR_Y, mz); // v1.6.0 Item 2: seabed follows the focus
+    // v1.7.2: the floor is fixed now (buildFloorMesh spans ±FLOOR_SPAN)
+    // and no longer follows the focus.
     const pos = this.oceanPos.array, base = this.oceanBase;
     const nrm = this.oceanNrm;
     const range = this.WAVE_AMP_SUM * this.ampCur + 0.1;

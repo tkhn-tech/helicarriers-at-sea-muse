@@ -2,7 +2,7 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES } from './sea.js';
+import { Sea, STAGES, MAP_HALF } from './sea.js';
 import { VFX, P_MAX, S_MAX } from './vfx.js';
 import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js';
 import { checkCarrierCollisions, soliditySnapshot } from './collisions.js';
@@ -219,8 +219,8 @@ function initScene() {
   $('app').appendChild(renderer.domElement);
   G.renderer = renderer;
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x9fc3d8);
-  scene.fog = new THREE.Fog(0x9fc3d8, 800, 6000);
+  scene.background = new THREE.Color(STAGES[G.stage].sky);
+  scene.fog = new THREE.Fog(STAGES[G.stage].sky, STAGES[G.stage].fogNear, STAGES[G.stage].fogFar); // v1.7.2: per-weather fog (was one flat 800/6000 for all stages)
   G.scene = scene;
   G.camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 1, 12000);
   const sun = new THREE.DirectionalLight(0xfff2d8, 2.2);
@@ -980,8 +980,8 @@ function updateCamera(dt) {
         G.scene.fog = new THREE.FogExp2(0x06283a, 0.005); // murk: a sinking hull stays visible at inspection range
         G.scene.background.setHex(0x0a3547);
       } else {
-        G.scene.fog = new THREE.Fog(0x9fc3d8, 800, 6000);
-        G.scene.background.setHex(0x9fc3d8);
+        // v1.7.2: back to the current weather's air fog (per-stage).
+        G.sea.applyAirFog();
       }
       const tint = $('waterTint');
       if (tint) tint.style.opacity = submerged ? '0.85' : '0';
@@ -1214,17 +1214,17 @@ function updateStatus() {
 const SQ_COLORS = { climb: '#dfeef5', ingress: '#ffd166', attack: '#ff7a3c', egress: '#e8b13c', rtb: '#58c98a', trap: '#7ad4f5', divert: '#c98ad4', spinout: '#ff5a5a', patrol: '#9fd8ff', intercept: '#ff9f43' };
 function drawMinimap() {
   const cv = $('minimap'), g = cv.getContext('2d');
-  const W = cv.width, R = 4200; // world half-range shown
+  const W = cv.width, R = MAP_HALF; // world half-range shown (v1.7.2: 8400, was 4200)
   const px = x => (x / R * 0.5 + 0.5) * W;
   const pz = z => (z / R * 0.5 + 0.5) * W;
   g.fillStyle = '#0d2839'; g.fillRect(0, 0, W, W);
-  // Range rings with labels (1 km / 2 km / 3 km / 4 km).
+  // Range rings with labels (2 km / 4 km / 6 km / 8 km).
   g.strokeStyle = 'rgba(140,200,230,.15)';
   g.fillStyle = 'rgba(157,184,204,.8)';
   g.font = '11px system-ui, sans-serif';
-  for (let i = 1; i < 4; i++) {
+  for (let i = 1; i <= 4; i++) {
     g.beginPath(); g.arc(W / 2, W / 2, W / 2 * i / 4, 0, Math.PI * 2); g.stroke();
-    g.fillText((i) + ' km', W / 2 + 3, W / 2 - W / 2 * i / 4 + 12);
+    g.fillText((i * 2) + ' km', W / 2 + 3, W / 2 - W / 2 * i / 4 + 12);
   }
   // Rotating sweep (one revolution per ~6 s of game time).
   const sweepA = (G.time * Math.PI * 2 / 6) % (Math.PI * 2);
@@ -2116,7 +2116,7 @@ function bindInput() {
     let best = null, bd = 1e18;
     for (const c of G.enemyFleet) {
       if (!c.alive) continue;
-      const d = Math.hypot((c.x / 4200 * 0.5 + 0.5) * 380 - ix, (c.z / 4200 * 0.5 + 0.5) * 380 - iy);
+      const d = Math.hypot((c.x / MAP_HALF * 0.5 + 0.5) * 380 - ix, (c.z / MAP_HALF * 0.5 + 0.5) * 380 - iy);
       if (d < bd) { bd = d; best = c; }
     }
     if (best && bd < 60) { // v1.4.0 (item 7, touch spec §4.2/§6): designation radius 30 -> 60 canvas units ≈ 23 display px ≈ 6 mm — the old 3 mm radius was smaller than a fingertip, so taps on an enemy triangle missed and dropped a waypoint instead. Waypoint taps (open ocean) use the else-branch and are unaffected.
@@ -2125,8 +2125,8 @@ function bindInput() {
       msg('Target designated: ' + best.name);
       return;
     }
-    const wx = (ix / 380 * 2 - 1) * 4200;
-    const wz = (iy / 380 * 2 - 1) * 4200;
+    const wx = (ix / 380 * 2 - 1) * MAP_HALF;
+    const wz = (iy / 380 * 2 - 1) * MAP_HALF;
     G.waypoint = { x: wx, z: wz };
     msg(`Waypoint set (${Math.round(wx)}, ${Math.round(wz)}) — fleet steering there`);
   });
@@ -2531,8 +2531,18 @@ async function startGame() {
   // v1.6.5: bake the wreckage fragment library from the carrier
   // template (idempotent — setTemplate bakes once).
   if (G.wreckage) G.wreckage.setTemplate(G.models.heli);
-  G.playerFleet = spawnFleet('player', G.playerN, 1500, 0);
-  G.enemyFleet = spawnFleet('enemy', G.enemyN, -1500, Math.PI);
+  // v1.7.2: a fresh seabed every round — new seed for the mesh and the
+  // physics alike (?floorseed= pins it for probes). Set before spawning
+  // so the round's wrecks rest on this round's floor.
+  const fsParam = params.get('floorseed');
+  G.floorSeed = fsParam !== null ? (parseInt(fsParam, 10) | 0) : ((Math.random() * 2 ** 31) | 0);
+  if (G.sea) G.sea.setFloorSeed(G.floorSeed);
+  // v1.7.2: fleets start 5000 m apart (was 3000 m) — beyond railgun
+  // range (3500 m), so the opening salvo cannot fire at t=0 and the
+  // fleets must close first while the jets get airborne. Spawn offsets
+  // within each fleet are unchanged (450 m slots, up to 1800 m back).
+  G.playerFleet = spawnFleet('player', G.playerN, 2500, 0);
+  G.enemyFleet = spawnFleet('enemy', G.enemyN, -2500, Math.PI);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
   // v1.7.0: one fire-control system per carrier (player and AI alike).
   // NOT in spawnFleet — the menu-demo 2v2 fleets stay gunless.

@@ -5,6 +5,12 @@
 // firing button. Railgun slugs are fast direct fire vs enemy carriers
 // only (never jets); heavy rockets are slow lofted area-effect strikes,
 // interceptable ordnance in G.missiles (same AD path as ASMs).
+// v1.7.2: the guns are careful now — fire control holds a shot whose
+// line from the muzzle is blocked by a teammate (an alternate clear
+// target is taken instead, else the guns wait), and a slug that is
+// already away hits the FIRST ship on its path, friend or foe, as a
+// backstop for a teammate crossing the line after firing. Friendly
+// railgun kills should stay rare, not routine.
 // RailgunSystem imports THREE only — carrier.js importing this module is
 // cycle-safe. The system is constructed per carrier in game.js startGame
 // and updated from stepSim with (dt, ctx, G).
@@ -14,7 +20,7 @@ import * as THREE from 'three';
 export const RAILGUN_RANGE = 3500;      // m
 export const RAILGUN_MUZZLE_V = 1800;   // m/s, straight-line (no drop)
 export const RAILGUN_DMG = 40;          // per hit (D1: SAM-equivalent)
-export const RAILGUN_RELOAD = 8;        // s per gun, alternating
+export const RAILGUN_RELOAD = 90;       // s per gun, alternating — v1.7.2 rebalance (was 8): the opening salvo decided 8v8 battles in ~21 game-s (4 kills, 81 shots/72 hits). The steady-rate model (enemy fleet lands ~9.5 hits on the focus in the first 60 s vs ~36, below the ~12-18-hit kill cost) does NOT cover the synchronised t=0 volley: all 8 guns start ready, and a volley can cluster 5 of 8 hits into the reactor zone and detonate it in ~3 s (measured on reload-only code). The opening is made survivable by the COMBINED v1.7.2 changes — spawn separation (only the nearest ships in range at t=0), hold-fire on blocked lines, and +20% zone health (reactor now needs 5 hits) — and the combined salvo probe measured it: first kill t=52.5, 1 kill in the first 60 s, jets airborne (max 26) while the fleets are nearly intact. Damage, range, aim unchanged.
 export const RAILGUN_PROX_FUSE = 15;    // m
 export const RAILGUN_ARC = 100;         // deg off the bow (half-angle)
 export const RAILGUN_ELEV_MIN = -75;    // deg
@@ -75,8 +81,48 @@ function angDiff(a, b) {
 }
 
 // ---- RailgunSlug: fast straight-line projectile, no mesh (tracer only) ----
+// v1.7.2: friendly fire + line-of-fire. A straight segment (a slug's
+// substep, or the muzzle -> target line) is blocked by the FIRST carrier
+// whose hull box it enters — friend or foe. The box is the one the slug
+// hit test always used (|lx| <= 34+15, |lz| <= 166+15, |dy| <= 20+15,
+// local coords via localFromWorld, so heading and list are honoured).
+// Samples every <= 15 m so the test cannot tunnel through the 68 m
+// beam; a cheap 2D pre-filter (ship centre within 200 m of the sample —
+// the half-diagonal is ~169 m + fuse) keeps the cost trivial, since
+// localFromWorld allocates and only runs when the line actually passes
+// near a hull. Only live ships (state 'alive') block — the same
+// predicate the old target-only hit test used; a sinking/falling wreck
+// is already out of the fight and falling away, and her damage path is
+// closed. Returns { ship, lx, lz, x, y, z } of the first blocking
+// sample, or null.
+function _shipHitAt(ship, x, y, z) {
+  const l = ship.localFromWorld(x, z);
+  const dy = y - ship.y;
+  if (Math.abs(l.lx) > 34 + RAILGUN_PROX_FUSE) return null;
+  if (Math.abs(l.lz) > 166 + RAILGUN_PROX_FUSE) return null;
+  if (Math.abs(dy) > 20 + RAILGUN_PROX_FUSE) return null;
+  return { ship, lx: clamp(l.lx, -34, 34), lz: clamp(l.lz, -166, 166) };
+}
+function _firstShipOnSegment(ax, ay, az, bx, by, bz, ships, exclude) {
+  if (!ships || !ships.length) return null;
+  const len = Math.hypot(bx - ax, by - ay, bz - az);
+  const n = Math.max(1, Math.ceil(len / 15));
+  for (let i = 1; i <= n; i++) {
+    const f = i / n;
+    const x = ax + (bx - ax) * f, y = ay + (by - ay) * f, z = az + (bz - az) * f;
+    for (const s of ships) {
+      if (s === exclude || !s.alive) continue;
+      const dx = s.x - x, dz = s.z - z;
+      if (dx * dx + dz * dz > 200 * 200) continue;
+      const hit = _shipHitAt(s, x, y, z);
+      if (hit) return { ship: hit.ship, lx: hit.lx, lz: hit.lz, x, y, z };
+    }
+  }
+  return null;
+}
+
 export class RailgunSlug {
-  constructor(from, dir, carrierVel, target, ctx) {
+  constructor(from, dir, carrierVel, target, ctx, ships, shooter) {
     this.x = from.x; this.y = from.y; this.z = from.z;
     this.px = from.x; this.py = from.y; this.pz = from.z;
     this.vx = dir.x * RAILGUN_MUZZLE_V + (carrierVel.x || 0);
@@ -84,22 +130,17 @@ export class RailgunSlug {
     this.vz = dir.z * RAILGUN_MUZZLE_V + (carrierVel.z || 0);
     this.target = target;
     this.ctx = ctx;
+    // v1.7.2: the slug hits the FIRST ship on its path, friend or foe,
+    // so it needs the live carrier list and the firing ship (excluded —
+    // the muzzle sits on her own bow, inside her own box). Falls back
+    // to the target alone if no list was supplied (target-only).
+    this.ships = (ships && ships.length) ? ships : [target];
+    this.shooter = shooter || null;
+    this.hitShip = null; // v1.7.2: the carrier actually struck
     this.alive = true;
     this.t = 0;
     this.hitPoint = null; // v1.7.1: resolved impact point (set on hit)
     this.minDist = Infinity; // closest approach to the target (miss distance)
-  }
-  // Hit test vs the target's local box (+ prox fuse margins), sampled
-  // along the step so a 90 m substep cannot tunnel through the 68 m beam.
-  _hitAt(x, y, z) {
-    const tgt = this.target;
-    if (!tgt || !tgt.alive) return false;
-    const l = tgt.localFromWorld(x, z);
-    const dy = y - tgt.y;
-    if (Math.abs(l.lx) > 34 + RAILGUN_PROX_FUSE) return false;
-    if (Math.abs(l.lz) > 166 + RAILGUN_PROX_FUSE) return false;
-    if (Math.abs(dy) > 20 + RAILGUN_PROX_FUSE) return false;
-    return { lx: clamp(l.lx, -34, 34), lz: clamp(l.lz, -166, 166) };
   }
   update(dt) {
     if (!this.alive) return;
@@ -111,44 +152,48 @@ export class RailgunSlug {
     // never hits — the spec §1.7 hit-rate gate's second number).
     const _d = Math.hypot(this.x - this.target.x, this.y - this.target.y, this.z - this.target.z);
     if (_d < this.minDist) this.minDist = _d;
-    const stepLen = Math.hypot(this.x - this.px, this.y - this.py, this.z - this.pz);
-    const n = Math.max(1, Math.ceil(stepLen / 15));
-    for (let i = 1; i <= n; i++) {
-      const f = i / n;
-      const hx = this.px + (this.x - this.px) * f;
-      const hy = this.py + (this.y - this.py) * f;
-      const hz = this.pz + (this.z - this.pz) * f;
-      const hit = this._hitAt(hx, hy, hz);
-      if (hit) {
-        // Same damage call bombs use (jets.js): resolves to a zone by
-        // deck position. fromAbove=false: a railgun slug is flat-
-        // trajectory direct fire, not plunging fire. (fromAbove=true
-        // forced 35% of hits onto the deck regardless of aim point and
-        // wrecked the flight deck in ~7 shots, silencing the guns AND
-        // the air wing — verified by v17-gundiag: deck 1.0→0.12 in
-        // 25 game-s.) The zone resolves from the AIM point
-        // (slug.aimLx/aimLz), not the entry point — _hitAt returns the
-        // bow face for a dead-ahead shot.
-        this._hit = true;
-        this.hitPoint = { x: hx, y: hy, z: hz };
-        this.target.damage(RAILGUN_DMG, this.aimLx ?? hit.lx, this.aimLz ?? hit.lz, false, this.ctx);
-        // v1.7.1: impact FX at the slug's RESOLVED hit point (the entry
-        // point on the hull), not the step-end position. damage() already
-        // fires hitFX at the deck point of the aim zone; this is the
-        // flash + fireball + debris + smoke AT the impact, scaled to a
-        // 40-damage hit — a burst, not a detonation. Pool-guarded like
-        // the other v1.5 emitters.
-        if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200 && this.ctx.vfx.liveSprites() < 300) {
-          const vfx = this.ctx.vfx;
-          vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
-          vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
-          vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
-          vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
-          vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
-        }
-        this.alive = false;
-        return;
+    // v1.7.2: the slug hits the FIRST ship on its path — the target, a
+    // teammate who crossed the line after the shot was away, or an enemy
+    // ship in the way — and that ship takes the 40 damage. The shooter
+    // is excluded (the muzzle sits on her own bow). The damage zone
+    // resolves from the AIM point for the intended target (the entry
+    // point is the bow face for a dead-ahead shot — see _fireGun), but
+    // for any other ship the slug was never aimed at her, so the zone
+    // resolves from where the slug actually entered her hull.
+    const hit = _firstShipOnSegment(this.px, this.py, this.pz, this.x, this.y, this.z, this.ships, this.shooter);
+    if (hit) {
+      const struck = hit.ship;
+      const hx = hit.x, hy = hit.y, hz = hit.z;
+      // Same damage call bombs use (jets.js): resolves to a zone by
+      // deck position. fromAbove=false: a railgun slug is flat-
+      // trajectory direct fire, not plunging fire. (fromAbove=true
+      // forced 35% of hits onto the deck regardless of aim point and
+      // wrecked the flight deck in ~7 shots, silencing the guns AND
+      // the air wing — verified by v17-gundiag: deck 1.0→0.12 in
+      // 25 game-s.)
+      this._hit = true;
+      this.hitShip = struck;
+      this.hitPoint = { x: hx, y: hy, z: hz };
+      const lx = struck === this.target ? (this.aimLx ?? hit.lx) : hit.lx;
+      const lz = struck === this.target ? (this.aimLz ?? hit.lz) : hit.lz;
+      struck.damage(RAILGUN_DMG, lx, lz, false, this.ctx);
+      // v1.7.1: impact FX at the slug's RESOLVED hit point (the entry
+      // point on the hull), not the step-end position. damage() already
+      // fires hitFX at the deck point of the aim zone; this is the
+      // flash + fireball + debris + smoke AT the impact, scaled to a
+      // 40-damage hit — a burst, not a detonation. Pool-guarded like
+      // the other v1.5 emitters. v1.7.2: the point is the ship actually
+      // struck, so the beam (which freezes at hitPoint) ends there too.
+      if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200 && this.ctx.vfx.liveSprites() < 300) {
+        const vfx = this.ctx.vfx;
+        vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
+        vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
+        vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
+        vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
+        vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
       }
+      this.alive = false;
+      return;
     }
     if (this.t > RAILGUN_RANGE / RAILGUN_MUZZLE_V + 0.5) this.alive = false;
   }
@@ -311,6 +356,11 @@ export class RailgunSystem {
     this.missDistances = []; // closest approach (m) of each slug that missed
     this.beams = [];     // v1.7.1: live tracer beams (see _spawnBeam)
     this.lastHit = null; // v1.7.1: {t, point, target, side} of latest slug hit (probe accounting)
+    this.friendlyHits = 0; // v1.7.2: slugs that struck a same-side ship (probe accounting)
+    this.holds = 0;        // v1.7.2: fire-control ticks where the best target was blocked by a teammate
+    this.fullHolds = 0;    // v1.7.2: ticks where every in-range foe was blocked, so no shot at all
+    this.lastHold = null;  // v1.7.2: {t, target, blocker} of the latest hold (probe accounting)
+    this._ships = null;    // v1.7.2: G.allCarriers, cached per update() for slugs
     this._scene = null;  // v1.7.1: set in update() from ctx.scene
   }
   get gunsLive() {
@@ -325,6 +375,13 @@ export class RailgunSystem {
       rocket: this.rocketT <= 0 ? 'READY' : Math.ceil(this.rocketT) + 's',
     };
   }
+  // v1.7.2: never shoot a falling ship — only 'alive' ships are valid
+  // targets (layer 1 of the rule; layer 2 is the aliveness re-check at
+  // the fire gates in update(), which catches a target that started
+  // falling after selection). The same list feeds the rocket picker,
+  // so the rule covers heavy rockets too. A falling ship that recovers
+  // becomes 'alive' again and re-enters the list — live per tick, not
+  // a blacklist.
   _candidates(G) {
     const foes = G.allCarriers.filter(c => c.side !== this.carrier.side && c.state === 'alive');
     return foes;
@@ -366,7 +423,7 @@ export class RailgunSystem {
     if (c.side === 'enemy' && G.enemyAI === 'passive') return;
     const focus = this._focusTarget(G);
     // Railgun target: score each live foe (spec §1.5).
-    let best = null, bestScore = -Infinity;
+    const scored = [];
     for (const t of foes) {
       const range = Math.hypot(t.x - c.x, t.y - c.y, t.z - c.z);
       if (range > RAILGUN_RANGE) continue;
@@ -381,11 +438,34 @@ export class RailgunSystem {
       const taken = G.allCarriers.some(o =>
         o !== c && o.side === c.side && o.guns && o.guns.target === t);
       if (taken) score -= 15;
-      if (score > bestScore) { bestScore = score; best = { t, range, inArc }; }
+      scored.push({ t, range, inArc, score });
     }
+    scored.sort((a, b) => b.score - a.score);
     // A target out of arc still scores (the ship may turn to bring the
     // guns to bear) — but fire only happens in arc (see update()).
-    if (best) this.target = best.t;
+    // v1.7.2: careful fire — walk the ranking best-first and take the
+    // first target whose line from the muzzle is clear of friendly
+    // hulls. A teammate in the way holds the shot for that target (an
+    // alternate with a clear line is taken instead; if none is clear
+    // the guns wait — the reload is not consumed and fire control
+    // re-evaluates in 0.5 s). The line is muzzle -> target centre; the
+    // slug's own dispersion (±25 m across) can still put a teammate in
+    // the way, and that is what the slug-blocking backstop is for.
+    if (scored.length) {
+      const muzzle = this._muzzleWorld(0, _v);
+      const friendlies = G.allCarriers.filter(o => o.side === c.side && o !== c && o.alive);
+      let bestBlocked = null;
+      for (const cand of scored) {
+        const block = _firstShipOnSegment(muzzle.x, muzzle.y, muzzle.z, cand.t.x, cand.t.y, cand.t.z, friendlies, null);
+        if (!block) { this.target = cand.t; break; }
+        if (!bestBlocked) bestBlocked = { target: cand.t, blocker: block.ship };
+      }
+      if (bestBlocked) {
+        this.holds++;
+        this.lastHold = { t: G.time, target: bestBlocked.target.name, blocker: bestBlocked.blocker.name };
+        if (!this.target) this.fullHolds++;
+      }
+    }
     // Rocket target: cluster preference — the two nearest foes within
     // 300 m of each other → the nearer of the pair (the blast is area
     // effect, so the nearer ship takes the centre and the other may
@@ -436,8 +516,8 @@ export class RailgunSystem {
     _v.set((Math.random() - 0.5) * 50, 0, (Math.random() - 0.5) * 240).applyQuaternion(tgt.group.quaternion);
     ax += _v.x; az += _v.z;
     // The damage zone resolves from the AIM point (the dispersed point
-    // on the hull), not the entry point: _hitAt returns the first sample
-    // inside the box, which for a dead-ahead shot is the bow face
+    // on the hull), not the entry point: the hit test returns the first
+    // sample inside the box, which for a dead-ahead shot is the bow face
     // (lz≈−166 → magazine), so resolving from it put every slug into
     // the magazine (120 HP) and killed a carrier in 3 hits — the
     // dispersion above changed nothing. The slug flies straight to the
@@ -452,7 +532,7 @@ export class RailgunSystem {
       { x: muzzle.x, y: muzzle.y, z: muzzle.z },
       { x: dir.x, y: dir.y, z: dir.z },
       { x: c.vx || 0, y: c.vy || 0, z: c.vz || 0 },
-      tgt, ctx);
+      tgt, ctx, this._ships, c);
     slug.aimLx = aimLx; slug.aimLz = aimLz; // damage zone (see above)
     this.slugs.push(slug);
     this._spawnBeam(slug, gunIdx, ctx);
@@ -567,6 +647,10 @@ export class RailgunSystem {
   update(dt, ctx, G) {
     const c = this.carrier;
     this._scene = ctx.scene || this._scene;
+    // v1.7.2: cache the live carrier list for slugs fired this frame
+    // (a slug tests the first ship on its whole path, not just its
+    // target, so it needs every hull, not only the target).
+    this._ships = G.allCarriers;
     // Slugs integrate first: a fired slug keeps flying even if its
     // carrier dies mid-flight (same rule as the rocket).
     for (const s of this.slugs) {
@@ -574,7 +658,9 @@ export class RailgunSystem {
       s.update(dt);
       if (wasAlive && !s.alive && s._hit) {
         this.hits++;
-        this.lastHit = { t: G.time, point: s.hitPoint ? { ...s.hitPoint } : null, target: s.target ? s.target.name : null, side: c.side };
+        this.lastHit = { t: G.time, point: s.hitPoint ? { ...s.hitPoint } : null, target: s.hitShip ? s.hitShip.name : (s.target ? s.target.name : null), side: c.side };
+        // v1.7.2: a slug that struck a same-side ship is a friendly-fire hit.
+        if (s.hitShip && s.hitShip.side === c.side) this.friendlyHits++;
       }
       // A slug that dies without hitting: record its closest approach
       // (miss distance) for the spec §1.7 hit-rate gate.
@@ -584,6 +670,14 @@ export class RailgunSystem {
     // v1.7.1: tracer beams update even when the carrier is dead — a
     // fired slug keeps flying, and so does its beam.
     this._updateBeams(dt);
+    // v1.7.2: a dead ship holds no target. A live shooter clears a
+    // stale target below (after _fireControl); a dead shooter never
+    // reaches that clear (update returns first), so her target pointer
+    // froze on the last foe she aimed at — which reads, in the logs,
+    // as "targeting a falling ship" even though she can never fire.
+    // Clear it here so the pointer is honest for every shooter.
+    if (this.target && !this.target.alive) this.target = null;
+    if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
     if (!c.alive) return;
     for (let i = 0; i < 2; i++) this.reloadT[i] -= dt;
     this.rocketT -= dt;
@@ -595,6 +689,17 @@ export class RailgunSystem {
       this.fcT = FC_TICK;
       this._fireControl(G);
     }
+    // v1.7.2: do not aim at — or shoot — a dying ship. A target picked
+    // while alive may have started falling since the last fire-control
+    // tick (the turret can take a second or more to train, and the
+    // reload is 90 s), and the old fire gate below fired on the stale
+    // target anyway. Drop her here so the turret trains back to the
+    // bow and _fireControl re-picks a live foe next tick; the fire
+    // gates below re-check aliveness at the moment of firing. A
+    // falling ship that recovers becomes 'alive' again and is
+    // targetable again — this is a live check, not a blacklist.
+    if (this.target && !this.target.alive) this.target = null;
+    if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
     // Train the turret toward the railgun target (or the bow when idle).
     let wantYaw = 0, wantElev = 0;
     if (this.target) {
@@ -617,21 +722,23 @@ export class RailgunSystem {
       if (c.turret.elev) c.turret.elev.rotation.x = this.elev;
     }
     if (!this.gunsLive) return; // deck wrecked — railguns silent (spec §1.2)
-    // Fire when the turret is actually on target, in arc, in range.
+    // Fire when the turret is actually on target, in arc, in range —
+    // and the target is still alive (v1.7.2: never shoot a falling ship).
     if (this.target) {
       const tgt = this.target;
       const range = Math.hypot(tgt.x - c.x, tgt.y - c.y, tgt.z - c.z);
       const { bearing, elev } = this._bearingElevTo(tgt.x, tgt.y, tgt.z);
       const onTarget = Math.abs(angDiff(wantYaw, this.trainYaw)) < TURRET_AIM_TOL
         && Math.abs(wantElev - this.elev) < TURRET_AIM_TOL;
-      if (range <= RAILGUN_RANGE && this._inArc(bearing, elev) && onTarget) {
+      if (tgt.alive && range <= RAILGUN_RANGE && this._inArc(bearing, elev) && onTarget) {
         for (let i = 0; i < 2; i++) {
           if (this.reloadT[i] <= 0) { this._fireGun(i, ctx); break; }
         }
       }
     }
-    // Rocket: same fire control, no arc (VLS fires over the stern), range only.
-    if (this.rocketT <= 0 && this.rocketTarget) {
+    // Rocket: same fire control, no arc (VLS fires over the stern), range only —
+    // and the same live-target rule (v1.7.2: never shoot a falling ship).
+    if (this.rocketT <= 0 && this.rocketTarget && this.rocketTarget.alive) {
       const rt = this.rocketTarget;
       const range = Math.hypot(rt.x - c.x, rt.y - c.y, rt.z - c.z);
       if (range <= ROCKET_RANGE) this._launchRocket(ctx, G);

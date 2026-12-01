@@ -20,33 +20,53 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { SEA_FLOOR_Y } from './sea.js'; // v1.6.0 Item 2: wrecks rest on the seabed, never despawn
+import { floorY, floorSlope } from './sea.js'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
 import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js';
 import { FA18_B64 } from '../assets/fa18.b64.js';
 
-// v1.7.1: the seabed moved from -90 m to -250 m (SEA_FLOOR_Y). Every sink
-// duration in the game was tuned against the -90 m floor, and every sink
-// curve is quadratic in normalised time — so an unchanged duration over a
-// ~3.6x deeper drop would sink the wreck ~3.6x FASTER. That is not what
-// was asked for: the sink SPEEDS stay exactly as designed and only the
-// time to the floor grows. sinkDurScale() is the whole fix: at the moment
-// a carrier or piece enters its deep sink, multiply its duration by
+// v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
+// in the game was tuned against the -90 m floor, and every sink curve
+// is quadratic in normalised time — so an unchanged duration over a
+// deeper drop would sink the wreck FASTER. That is not what was asked
+// for: the sink SPEEDS stay exactly as designed and only the time to
+// the floor grows. sinkDurScale() is the whole fix: at the moment a
+// carrier or piece enters its deep sink, multiply its duration by
 // dropNew/dropOld (both drops from the same live attitude, dropOld
 // recomputed against the legacy -90 m floor), which preserves the max
-// descent rate (2*drop/duration) exactly. LEGACY_FLOOR_Y is the reference
-// the old durations were tuned against — it is not a second floor and
-// nothing rests on it.
+// descent rate (2*drop/duration) exactly. LEGACY_FLOOR_Y is the
+// reference the old durations were tuned against — it is not a second
+// floor and nothing rests on it.
+// v1.7.2: the floor is uneven now, so the "old" drop is recomputed
+// against the LOCAL floor at the rest position (floorAtRest), not a
+// flat constant: restYOld = restY - (floorAtRest - LEGACY_FLOOR_Y).
+// A shallow shelf means a shorter sink at the same rate; a deep
+// means a longer one.
 const LEGACY_FLOOR_Y = -90;
-function sinkDurScale(startY, restY) {
+function sinkDurScale(startY, restY, floorAtRest) {
   const dropNew = Math.max(55, startY - restY + 5);
-  const restYOld = restY - (SEA_FLOOR_Y - LEGACY_FLOOR_Y);
+  const restYOld = restY - (floorAtRest - LEGACY_FLOOR_Y);
   const dropOld = Math.max(55, startY - restYOld + 5);
   return dropNew / dropOld;
 }
 
 export const CARRIER_LEN = 333;
 export const GRAV = 9.81;
-const ZONE_HP = { pod: 100, reactor: 150, magazine: 120, bridge: 100, deck: 120, engines: 150 };
+// v1.7.2: +20% zone health (Nicholas: carriers last slightly longer
+// and fragment slightly less). Before -> after: pod 100 -> 120,
+// reactor 150 -> 180, magazine 120 -> 150, bridge 100 -> 120,
+// deck 120 -> 150, engines 150 -> 180; maxHp 1040 -> 1260.
+// (Magazine and deck are +25%, not +20% — 150, not 144 — so the
+// total is 1260, not 1040*1.2=1248. The R11 gate threshold
+// (pod x 0.5 = 60 hp) is unaffected.)
+// Railgun hits to kill: reactor 4 -> 5 (4x40=160 < 180; the <45 hp
+// 20% early-detonation rule now bites on the 4th hit instead of the
+// 3rd), magazine 3 -> 4, engines 4 -> 5, pod 3 -> 3 (120 dmg = 120 hp
+// exactly — the pod's margin is in fires/bombs/collisions instead).
+// Weapon damage is UNCHANGED (railgun 40/hit, bombs 30, rockets as
+// before). All hpFrac gates (R11 0.35, structural fall 0.12, magazine
+// 0.5) are relative, so they are unaffected; the one absolute rule
+// (reactor < 45 hp) is noted above.
+const ZONE_HP = { pod: 120, reactor: 180, magazine: 150, bridge: 120, deck: 150, engines: 180 };
 // v1.4.0 (items 2+4): fire HP drain, HP/s at full intensity (a new fire
 // starts at intensity 0.5 and ramps 0.05/s to 1.0). Was 2.0 — at 2.0 a
 // reactor fire finished off what 2–4 centre-deck bomb hits started in
@@ -233,6 +253,108 @@ function deckHalfWidthAt(lz) {
     }
   }
   return 38;
+}
+
+// v1.7.2 (true sinking/rest): hull-bottom heightfield for the VISUAL
+// rest snap. The physics box (x ±42, keel -34, z ±166) is a
+// conservative prism whose corner sits in empty space — the hull bottom
+// curves up at the sides and tapers at bow/stern — so snapping the box
+// corner to the floor leaves the real hull floating +7..+13 m (measured
+// by the sinkrest probe: intact small-list +13.1 m, shelf +7..+9.5 m,
+// worst piece +33.2 m on a slope). The heightfield is the real hull
+// bottom, measured once from the template group's hull_* meshes by
+// upward raycast (the probe's method), on a local grid (x -42..42,
+// z -166..166, step 6 m). Only hull_* meshes (the main hull): lift
+// pods, rotors, ducts, fans and the side deck (deck_outer) are
+// excluded, so their burial when rolled is accepted as crushed
+// superstructure (per the sinkrest findings). The rest snap uses the
+// visual lowest point (min clearance over the heightfield, per-point
+// against the local floor, so slopes are handled), minus 1.5 m burial
+// into sediment (Nicholas: slight burial is acceptable; 1.5 m reads as
+// clean contact, 0 m risks a hairline gap). The box is kept for
+// collision (solidity/stack gate use the box as the envelope) — the
+// rest and the collision envelope are different references, and the
+// stack gate / snapshot use the visual offset too (see collisions.js).
+let _hullBottomField = null; // {x0, z0, dx, dz, nx, nz, data: Float32Array} | null
+let _hullBottomFieldFailed = false;
+function buildHullBottomField(templateGroup) {
+  if (_hullBottomField) return _hullBottomField;
+  if (_hullBottomFieldFailed) return null;
+  // No template (e.g. a BreakupPiece calling before any Carrier built
+  // the field): the field is built at Carrier construction, so by the
+  // time any piece rests it exists; until then fall back to the box.
+  if (!templateGroup) return null;
+  try {
+    const meshes = [];
+    templateGroup.traverse(o => { if (o.isMesh && o.name.startsWith('hull_')) meshes.push(o); });
+    if (!meshes.length) { _hullBottomFieldFailed = true; return null; }
+    templateGroup.updateMatrixWorld(true);
+    const invM = new THREE.Matrix4().copy(templateGroup.matrixWorld).invert();
+    const ray = new THREE.Raycaster();
+    ray.far = 300;
+    const x0 = -42, z0 = -166, dx = 6, dz = 6;
+    const nx = Math.round((42 - x0) / dx) + 1, nz = Math.round((166 - z0) / dz) + 1;
+    const data = new Float32Array(nx * nz);
+    data.fill(NaN);
+    const oW = new THREE.Vector3(), dW = new THREE.Vector3(), pW = new THREE.Vector3();
+    for (let iz = 0; iz < nz; iz++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const lx = x0 + ix * dx, lz = z0 + iz * dz;
+        // Ray in template-local space (up from below the keel); the
+        // Raycaster works in world space, so transform by the template
+        // matrix (identity for the loaded template, handled generally).
+        oW.set(lx, -60, lz).applyMatrix4(templateGroup.matrixWorld);
+        dW.set(0, 1, 0).transformDirection(templateGroup.matrixWorld);
+        ray.set(oW, dW);
+        const hits = ray.intersectObjects(meshes, false);
+        if (hits.length) {
+          pW.copy(hits[0].point).applyMatrix4(invM);
+          data[iz * nx + ix] = pW.y;
+        }
+      }
+    }
+    _hullBottomField = { x0, z0, dx, dz, nx, nz, data };
+  } catch (e) {
+    _hullBottomFieldFailed = true;
+    _hullBottomField = null;
+  }
+  return _hullBottomField;
+}
+
+// v1.7.2 (sinking solidity): height of the top face of a local box at a
+// world (x, z). A box has 6 faces; the top surface at a point is the face
+// whose outward normal has the largest +Y component, evaluated at (x, z)
+// on that face's plane. mw is the group's live matrixWorld (rotation +
+// translation); centre/half are the box in local space. Faces whose
+// normal has n.y < 0.25 do not face up enough to be a top surface and
+// are skipped. Returns the world Y of the top surface, or -Infinity if
+// no face faces up (near-vertical box — caller falls back to the box
+// top). The plane is evaluated without clamping the query into the
+// face's footprint: callers only query points inside/near the body's
+// footprint (the collision pass checks the XZ overlap first), and the
+// extrapolation over a few metres past an edge is the edge height to
+// first order.
+export function topFaceHeightAt(mw, centre, half, x, z) {
+  const e = mw.elements;
+  const ax = [e[0], e[1], e[2]], ay = [e[4], e[5], e[6]], az = [e[8], e[9], e[10]];
+  const px = e[12], py = e[13], pz = e[14];
+  const cx = px + ax[0] * centre.x + ay[0] * centre.y + az[0] * centre.z;
+  const cy = py + ax[1] * centre.x + ay[1] * centre.y + az[1] * centre.z;
+  const cz = pz + ax[2] * centre.x + ay[2] * centre.y + az[2] * centre.z;
+  const axes = [ax, ay, az], halves = [half.x, half.y, half.z];
+  let best = -Infinity;
+  for (let a = 0; a < 3; a++) {
+    for (const s of [1, -1]) {
+      const nx = axes[a][0] * s, ny = axes[a][1] * s, nz = axes[a][2] * s;
+      if (ny < 0.25) continue;
+      const fx = cx + axes[a][0] * s * halves[a];
+      const fy = cy + axes[a][1] * s * halves[a];
+      const fz = cz + axes[a][2] * s * halves[a];
+      const y = fy - (nx * (x - fx) + nz * (z - fz)) / ny;
+      if (y > best) best = y;
+    }
+  }
+  return best;
 }
 
 // v1.2.0 detail materials (shared across the template's clones).
@@ -1290,6 +1412,31 @@ export class BreakupPiece {
     this.group.updateWorldMatrix(true, false);
     return out.set(f.lx, f.ly, f.lz).applyMatrix4(this.group.matrixWorld);
   }
+  // v1.7.2 (sinking solidity): this piece's MAIN collision box in
+  // local space — the same box pieceBodies() in collisions.js builds
+  // (sub-box 0; diagonal wedges are end caps of the same section).
+  // {cx, cy, cz} is the box centre, {hx, hy, hz} its half-extents.
+  boxParams() {
+    const hb = this.halfBeamOverride || 42;
+    let cy, hy;
+    if (this.assembly) { cy = 0; hy = this.halfHOverride || 3; }
+    else if (this.segLo !== undefined && this.segLo <= -47 && this.segHi >= -98) { cy = -5; hy = 25; }
+    else { cy = -12; hy = 18; }
+    const hz = (this.segLen || 60) / 2;
+    const cx = (this.centreLocal && this.centreLocal.x) || 0;
+    const cz = -(this.segCentre || 0) + ((this.centreLocal && this.centreLocal.z) || 0);
+    return { cx, cy, cz, hx: hb, hy, hz };
+  }
+  // v1.7.2 (sinking solidity): world height of this piece's top
+  // surface at world (x, z) — the surface another wreck rests on when
+  // she lands on this piece. The piece's box top face (local y =
+  // cy+hy — the deck for a hull piece, the island top for an island
+  // segment) evaluated at (x, z) for the piece's live attitude.
+  topAt(x, z) {
+    this.group.updateWorldMatrix(true, false);
+    const b = this.boxParams();
+    return topFaceHeightAt(this.group.matrixWorld, { x: b.cx, y: b.cy, z: b.cz }, { x: b.hx, y: b.hy, z: b.hz }, x, z);
+  }
   // v1.6.0 B1: the piece's world-space box, from its own geometry —
   // never the carrier origin. Hull pieces span local x ±halfBeam
   // (centred on centreLocal.x), y keel -34 to deck +6 (+34 with an
@@ -1546,9 +1693,11 @@ export class BreakupPiece {
       this.group.position.y = this.y;
       this.group.rotation.set(this.pitch, -this.heading, this.roll);
       // Floor: a plunging piece that reaches the seabed rests there.
+      // v1.7.2: the LOCAL floor at her position, not a flat depth.
       const fbP = this.pieceBoxCorners(_bpBox);
-      if (fbP.minY <= SEA_FLOOR_Y) {
-        this.y += SEA_FLOOR_Y - fbP.minY; this.group.position.y = this.y;
+      const flP = this._floorY();
+      if (fbP.minY <= flP) {
+        this.y += flP - fbP.minY; this.group.position.y = this.y;
         this.state = 'rested'; this.vy = 0; this.vx = 0; this.vz = 0;
         this.rollRate = 0; this.pitchRate = 0; this.yawRate = 0;
       } else if (this.vy > -3 || this._plungeT > 6) {
@@ -1618,7 +1767,8 @@ export class BreakupPiece {
       // diagonal hull section). Clamp the corner to the floor here so
       // the handover to sinking is continuous.
       const fb = this.pieceBoxCorners(_bpBox);
-      if (fb.minY < SEA_FLOOR_Y) { this.y += SEA_FLOOR_Y - fb.minY; this.group.position.y = this.y; }
+      const flF = this._floorY();
+      if (fb.minY < flF) { this.y += flF - fb.minY; this.group.position.y = this.y; }
       // Bubbles while flooding (same cadence shape as the sinking
       // branch, driven by flood fraction instead of sink fraction).
       this.bubbleT -= dt;
@@ -1643,12 +1793,28 @@ export class BreakupPiece {
       const startY = this._deepStartY !== undefined ? this._deepStartY : this.impactY;
       // v1.6.0 Item 2: the deep curve ends on the seabed, not at -55 m +
       // hide. restY is the origin altitude at which this piece's lowest
-      // corner touches SEA_FLOOR_Y (from its own live box, so a rolled
-      // piece rests on its bilge, not through the floor or hovering).
+      // corner touches the LOCAL floor (v1.7.2: floorY at her position,
+      // from her own live box, so a rolled piece rests on its bilge,
+      // not through the floor or hovering).
       // The curve is clamped from below: once a corner touches the floor
       // the piece has arrived and becomes a resting wreck.
+      // v1.7.2 (sinking solidity): or on a support — a wreck below her
+      // holds her at its top surface, so she stacks instead of phasing
+      // through it. _supportTop is the support's world top height (set
+      // every frame by the collision pass); the rest altitude on it is
+      // the support top minus this piece's own lowest-corner offset.
+      // v1.7.2 (true sinking/rest): the VISUAL lowest hull point, not
+      // the box corner (the box corner is in empty space and left
+      // pieces floating up to +33 m / burying to -27 m). Falls back to
+      // the box when the heightfield is unavailable.
+      const _vFloor = this._visualFloorRestY();
+      const _vSupport = this._visualSupportRestY();
       const restBox = this.pieceBoxCorners(_bpBox);
-      const restY = SEA_FLOOR_Y - (restBox.minY - this.y);
+      const floorRestY = (_vFloor !== null && _vFloor !== undefined) ? _vFloor : this._floorY() - (restBox.minY - this.y);
+      const supportRestY = (_vSupport !== null && _vSupport !== undefined && _vSupport > -1e8) ? _vSupport
+        : ((this._supportTop !== undefined && this._supportTop > -1e8)
+          ? this._supportTop - (restBox.minY - this.y) : -Infinity);
+      const restY = Math.max(floorRestY, supportRestY);
       // Item 2 fix (27 Nov): the old fixed 55 m drop stranded thin
       // pieces — a level remnant rests at -87 m but the curve bottomed
       // at -55 m, so it hovered there until the sinkT>=4 safety snapped
@@ -1691,7 +1857,9 @@ export class BreakupPiece {
       // 25-100 m): below 25 m a sinking piece shows a late underwater
       // bubble/debris burst as an air pocket collapses — a second
       // explosion underwater, after the visible sinking. Fires once.
-      if (!this.imploded && this.group.position.y < -25) {
+      // v1.7.2: only when actually going deep — a piece settling onto
+      // a shallow shelf (local floor above -100 m) never implodes.
+      if (!this.imploded && this.group.position.y < -25 && this._floorY() < -100) {
         this.imploded = true;
         ctx.vfx.implosionBurst(this.group.position.x, this.group.position.y, this.group.position.z);
         if (ctx.audio) ctx.audio.boom(false);
@@ -1715,8 +1883,12 @@ export class BreakupPiece {
         this.state = 'rested';
         // Snap exactly onto the floor with the final attitude (a few
         // metres at most — the clamp already holds it there).
+        // v1.7.2 (sinking solidity): or onto the support she stacked
+        // on — the snap uses the higher of the floor and the support
+        // top, so she does not drop through the wreck below her.
         const rb = this.pieceBoxCorners(_bpBox);
-        this.y += SEA_FLOOR_Y - rb.minY; this.group.position.y = this.y;
+        const surfR = Math.max(this._floorY(), (this._supportTop !== undefined && this._supportTop > -1e8) ? this._supportTop : -Infinity);
+        this.y += surfR - rb.minY; this.group.position.y = this.y;
         this.rollRate = 0; this.pitchRate = 0; this.yawRate = 0;
         // v1.4.0 (item 6): the piece leaves floating wreckage where it
         // sank — 4 scorched chunks + an oil slick that persist for the
@@ -1742,17 +1914,177 @@ export class BreakupPiece {
       // sinking) and the origin is re-snapped every frame so the lowest
       // corner stays exactly on the floor as it rolls — no sinking
       // through it, no hovering above it. No bubbles, no drift: at rest.
-      const rollErr = this.impactRoll - this.roll;
+      // v1.7.2: slope tilt — the wreck also eases onto the local floor
+      // gradient, so she rests tilted on a slope instead of level
+      // through it (same 0.03 rad/s settle rate; the corner re-snap
+      // below follows the tilt, so she stays on the floor).
+      const sl = floorSlope(this.group.position.x, this.group.position.z);
+      const rollErr = (this.impactRoll + Math.atan(sl.gx)) - this.roll;
       this.roll += Math.max(-0.03 * dt, Math.min(0.03 * dt, rollErr));
+      const pitchErr = (-Math.atan(sl.gz)) - this.pitch;
+      this.pitch += Math.max(-0.03 * dt, Math.min(0.03 * dt, pitchErr));
       this.group.rotation.set(this.pitch, -this.heading, this.roll);
       const rb = this.pieceBoxCorners(_bpBox);
-      this.y += SEA_FLOOR_Y - rb.minY; this.group.position.y = this.y;
+      // v1.7.2 (sinking solidity): re-snap to the higher of the floor
+      // and the support top — a piece resting on a wreck stays on the
+      // wreck (following it down if the wreck below is still sinking),
+      // instead of being dragged through it to the floor every frame.
+      // _supportTop is refreshed every frame by the collision pass and
+      // is -Infinity with no support below.
+      // v1.7.2 (true sinking/rest): the VISUAL lowest hull point (see
+      // _visualFloorRestY/_visualSupportRestY); the box re-snap left
+      // pieces floating/burying by up to ±33 m. Falls back to the box.
+      const _vFloorR = this._visualFloorRestY();
+      const _vSupportR = this._visualSupportRestY();
+      if (_vFloorR !== null && _vFloorR !== undefined) {
+        this.y = Math.max(_vFloorR, (_vSupportR !== null && _vSupportR !== undefined) ? _vSupportR : -Infinity);
+        this.group.position.y = this.y;
+      } else {
+        const surfRested = Math.max(this._floorY(), (this._supportTop !== undefined && this._supportTop > -1e8) ? this._supportTop : -Infinity);
+        this.y += surfRested - rb.minY; this.group.position.y = this.y;
+      }
       this._fireCookoffs(dt, ctx);
     }
     // v1.3.2: re-aim the cut planes every frame (see refreshClipPlanes).
     // v1.6.0 Item 2: no piece state is 'gone' any more (wrecks rest on
     // the seabed instead of despawning), so this is unconditional.
     this.refreshClipPlanes();
+  }
+  // v1.7.2: the local seabed depth at this piece's current position
+  // (the same floorY() the visible mesh is displaced with).
+  _floorY() { return floorY(this.group.position.x, this.group.position.z); }
+  // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
+  // below the piece origin at the live attitude — min over the
+  // hull-bottom heightfield RESTRICTED to this piece's segment
+  // (local z in [-segHi, -segLo], x within the piece's half-beam),
+  // of the rotated bottom height. Same 1.5 m burial / 0 m support-gap
+  // rule as the whole carrier (see Carrier._visualLowOff). Cached by
+  // attitude; null when the heightfield is unavailable (the field is
+  // built at Carrier construction, so it exists by the time any piece
+  // rests; until then the box fallback applies).
+  _visualLowOff() {
+    // v1.7.2 fix (assembly rest): pod/island/strip assemblies are NOT
+    // hull sections — their meshes are a duct ring (19 m radius),
+    // the island block, or a thin deck plate, all far smaller than
+    // the hull bottom the heightfield returns (~34 m below the
+    // origin). Resting them at the hull-derived offset floats them
+    // 7-30 m above the seabed (measured: a pod rested at vFloor
+    // -219.83 over floor -247.79, its duct ring 9.3 m and its box
+    // 7.5 m above the bed). For these three kinds the collision box
+    // (halfBeamOverride/halfHOverride, set from the assembly's real
+    // extents at spawn) IS the visual extent, so the lowest offset
+    // is the box's lowest corner. 'deck' (real hull slices,
+    // including pulverised remnants) keeps the heightfield — its
+    // box is bigger than its hull bottom, the §13a box problem.
+    if (this.assembly === 'pod' || this.assembly === 'island' || this.assembly === 'strip') {
+      const rb = this.pieceBoxCorners(_bpBox);
+      const lo = rb.minY - this.y;
+      this._visCache = this._visCache || {};
+      this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+      this._visCache.lowOff = lo;
+      return lo;
+    }
+    const f = buildHullBottomField();
+    if (!f) return null;
+    const c = this._visCache;
+    if (c && c.lowOff !== undefined
+      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
+      && Math.abs(this.heading - c.heading) < 0.017) return c.lowOff;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const zLo = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segHi : -(this.segCentre || 0) - (this.segLen || 60) / 2;
+    const zHi = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segLo : -(this.segCentre || 0) + (this.segLen || 60) / 2;
+    const cx = (this.centreLocal && this.centreLocal.x) || 0;
+    const hb = this.halfBeamOverride || 42;
+    let minOff = Infinity;
+    for (let iz = 0; iz < f.nz; iz++) {
+      const lz = f.z0 + iz * f.dz;
+      if (lz < zLo - 3 || lz > zHi + 3) continue;
+      for (let ix = 0; ix < f.nx; ix++) {
+        const lx = f.x0 + ix * f.dx;
+        if (lx < cx - hb - 3 || lx > cx + hb + 3) continue;
+        const by = f.data[iz * f.nx + ix];
+        if (!isFinite(by)) continue;
+        const off = m[1] * lx + m[5] * by + m[9] * lz;
+        if (off < minOff) minOff = off;
+      }
+    }
+    if (!isFinite(minOff)) return null;
+    this._visCache = this._visCache || {};
+    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+    this._visCache.lowOff = minOff;
+    return minOff;
+  }
+  // v1.7.2 (true sinking/rest): the piece origin altitude at which
+  // the VISUAL lowest hull point sits 1.5 m below the LOCAL floor —
+  // same min-clearance computation as the carrier, restricted to this
+  // piece's segment. Cached by attitude + (x, z); null when the
+  // heightfield is unavailable.
+  _visualFloorRestY() {
+    // v1.7.2 fix (assembly rest): same as _visualLowOff — a pod/
+    // island/strip rests on its own box, not on the hull bottom.
+    // The floor is sampled at the lowest corner's (x, z) (the box
+    // corner pieceBoxCorners reports), so a sloped bed is handled
+    // the same way the hull path handles it per heightfield point.
+    if (this.assembly === 'pod' || this.assembly === 'island' || this.assembly === 'strip') {
+      const lo = this._visualLowOff();
+      if (lo === null || lo === undefined) return null;
+      const rb = this.pieceBoxCorners(_bpBox);
+      const restY = floorY(rb.minX, rb.minZ) - lo - 1.5;
+      this._visCache = this._visCache || {};
+      this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+      this._visCache.x = this.group.position.x; this._visCache.z = this.group.position.z;
+      this._visCache.floorRestY = restY;
+      return restY;
+    }
+    const f = buildHullBottomField();
+    if (!f) return null;
+    const c = this._visCache;
+    if (c && c.floorRestY !== undefined
+      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
+      && Math.abs(this.heading - c.heading) < 0.017
+      && Math.abs(this.group.position.x - c.x) < 5 && Math.abs(this.group.position.z - c.z) < 5) return c.floorRestY;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const zLo = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segHi : -(this.segCentre || 0) - (this.segLen || 60) / 2;
+    const zHi = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segLo : -(this.segCentre || 0) + (this.segLen || 60) / 2;
+    const cx = (this.centreLocal && this.centreLocal.x) || 0;
+    const hb = this.halfBeamOverride || 42;
+    let minVal = Infinity;
+    for (let iz = 0; iz < f.nz; iz++) {
+      const lz = f.z0 + iz * f.dz;
+      if (lz < zLo - 3 || lz > zHi + 3) continue;
+      for (let ix = 0; ix < f.nx; ix++) {
+        const lx = f.x0 + ix * f.dx;
+        if (lx < cx - hb - 3 || lx > cx + hb + 3) continue;
+        const by = f.data[iz * f.nx + ix];
+        if (!isFinite(by)) continue;
+        const wx = m[0] * lx + m[4] * by + m[8] * lz + this.group.position.x;
+        const wy = m[1] * lx + m[5] * by + m[9] * lz;
+        const wz = m[2] * lx + m[6] * by + m[10] * lz + this.group.position.z;
+        const v = wy - floorY(wx, wz);
+        if (v < minVal) minVal = v;
+      }
+    }
+    if (!isFinite(minVal)) return null;
+    const restY = -1.5 - minVal;
+    this._visCache = this._visCache || {};
+    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+    this._visCache.x = this.group.position.x; this._visCache.z = this.group.position.z;
+    this._visCache.floorRestY = restY;
+    return restY;
+  }
+  // v1.7.2 (true sinking/rest): the piece origin altitude at which
+  // the VISUAL lowest hull point touches the support top (gap 0 on a
+  // hard deck/wreck top), or -Infinity with no support below.
+  _visualSupportRestY() {
+    if (this._supportTop === undefined || this._supportTop < -1e8) return -Infinity;
+    const lo = this._visualLowOff();
+    if (lo === null || lo === undefined) {
+      const rb = this.pieceBoxCorners(_bpBox);
+      return this._supportTop - (rb.minY - this.y);
+    }
+    return this._supportTop - lo;
   }
   // v1.7.1: scale the deep-sink duration by the drop ratio when the
   // piece enters its deep sink, so the descent RATE (vMaxPiece, set at
@@ -1762,8 +2094,11 @@ export class BreakupPiece {
   _scaleSinkDurForFloor() {
     if (this._sinkDurScaled) return;
     this._sinkDurScaled = true;
-    const restY = SEA_FLOOR_Y - (this.pieceBoxCorners(_bpBox).minY - this.y);
-    this.sinkDur *= sinkDurScale(this._deepStartY, restY);
+    // v1.7.2 (true sinking/rest): the VISUAL rest altitude (falls back
+    // to the box when the heightfield is unavailable).
+    const _vRest = this._visualFloorRestY();
+    const restY = (_vRest !== null && _vRest !== undefined) ? _vRest : this._floorY() - (this.pieceBoxCorners(_bpBox).minY - this.y);
+    this.sinkDur *= sinkDurScale(this._deepStartY, restY, this._floorY());
   }
   // v1.5.0 D11: fire any pending cook-offs whose clock has come due.
   // Each burst is visual/audio only. The clock is the compressed real
@@ -1814,6 +2149,10 @@ export class Helicarrier {
     this.side = opts.side;
     this.name = opts.name;
     this.template = opts.template;
+    // v1.7.2 (true sinking/rest): build the hull-bottom heightfield
+    // once from the template (cached module-level; no-op after the
+    // first carrier). Pieces use the same field via buildHullBottomField().
+    buildHullBottomField(opts.template.group);
     this.group = opts.template.group.clone(true);
     this._buildWeapons(); // v1.7.0: bow railgun turret + VLS hatch — after
     // the clone, BEFORE applyEnemyLivery, so the housing (named
@@ -2289,6 +2628,10 @@ export class Helicarrier {
     }
   }
   detonate(ctx, zoneKey) {
+    // v1.7.2: returns true iff the detonation actually changed the
+    // ship's fate (started a fall or a breakup). The fire loop relies
+    // on this — a no-op detonation must NOT skip the state dispatch
+    // (see the reactor-drain branch in update()).
     // v1.4.0: a carrier already coming apart cannot detonate again —
     // breakUp() below is a no-op in that case, but the FX/msg would
     // otherwise fire twice for one kill.
@@ -2299,7 +2642,7 @@ export class Helicarrier {
     // breaking her apart on the way down only converts a whole
     // sinking into a disintegration. (The D11 post-splashdown
     // cook-offs — visual pops — are untouched.)
-    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || this.state === 'sinking') return;
+    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || this.state === 'sinking') return false;
     // v1.2.0: explosions scale with what blew up — a reactor breach is
     // bigger and more violent than a magazine hit, which is bigger than
     // a deck hit. (Damage amounts and detonation gates are unchanged.)
@@ -2325,10 +2668,15 @@ export class Helicarrier {
     // does not shatter her: she falls whole and the water-impact
     // ladder decides her fate. The blast FX above still plays.
     if (this._breakEnergy('detonation', { zone: zoneKey }) < 1.8) {
+      // v1.7.2: startFall() is a no-op unless the ship is alive — a
+      // falling carrier's detonation changes nothing, so report that
+      // (the fire loop must not skip the state dispatch for it).
+      const wasAlive = this.state === 'alive';
       this.startFall(ctx, `${zoneKey === 'reactor' ? 'reactor' : 'magazine'} detonation — hull intact`);
-      return;
+      return wasAlive;
     }
     this.breakUp(ctx, 'detonation', { zone: zoneKey });
+    return this.breakState !== 'none';
   }
   startFall(ctx, reason, opts = {}) {
     if (this.state !== 'alive') return;
@@ -2474,7 +2822,7 @@ export class Helicarrier {
       // the drop ratio so the sink SPEED is unchanged (the 24–38 s was
       // tuned against the -90 m floor) and only the time to the floor
       // grows (~3.6x for a level hull).
-      this._sinkDur *= sinkDurScale(this.impactY, this._floorRestY());
+      this._sinkDur *= sinkDurScale(this.impactY, this._floorRestY(), floorY(this.x, this.z));
       // v1.4.0 mass (audit F10): the final list comes from the
       // damage state (impact roll + damage list), not a constant.
       this.sinkRollTarget = Math.max(-0.6, Math.min(0.6, this.roll + this.list));
@@ -4011,6 +4359,31 @@ export class Helicarrier {
       if (lo > -CARRIER_LEN / 2 + 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), -lo)); // keep z <= -lo
       if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), hi));    // keep z >= -hi
     }
+    // v1.7.2 fragmentation audit (§2/§8b): intersect the new cut with
+    // the first-stage core range. A crippled ship's core survives the
+    // first stage clipped to [_coreRange] (transverse planes at
+    // core.lo/core.hi, set in the crippled teardown); the second-stage
+    // plan re-segments ONLY that range, but the clip above replaced
+    // the core clip with only the new cut's planes — so a second-stage
+    // DIAGONAL end segment's slanted plane extended 34·|tan(angle)|
+    // past the core bound at one beam edge, and the piece over-claimed
+    // geometry past the first-stage cut (measured: 15–18 m overshoot,
+    // 17–19k m³ overlaps, 3/6 samples, every occurrence diagonal).
+    // Add the transverse core-bound planes for diagonal segments
+    // touching the core bounds (same constructions as the transverse
+    // cut above, so the wedge is truncated at the core bound).
+    // Transverse/longitudinal segments need none: their own planes
+    // already enforce the bound transversely. clipLo/clipHi are
+    // recorded in srcRegion below so the probe's wedge model accounts
+    // for the truncation. Interior cuts need none either: cut clamping
+    // keeps them ≥35 m inside the core bounds and the wedge overshoot
+    // is ≤28.6 m, so only a cut AT the core bound can pass it.
+    let clipLo = null, clipHi = null;
+    if (this._coreRange && diagAngle) {
+      const [rLo, rHi] = this._coreRange;
+      if (lo < rLo + 1) { locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), -rLo)); clipLo = rLo; }
+      if (hi > rHi - 1) { locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), rHi)); clipHi = rHi; }
+    }
     const clone = this.group.clone(true);
     // Crack ribbons + buckle overlays belong to the intact group, not
     // to a piece clone.
@@ -4128,7 +4501,7 @@ export class Helicarrier {
     // from midships; local z = -d). 'seg' = full cross-section over
     // [lo, hi]; 'wedge' = the same span cut by one diagonal plane;
     // 'half' = one side (x<=0 port / x>=0 starboard) over [lo, hi].
-    piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0 };
+    piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0, clipLo, clipHi }; // v1.7.2 audit §2: core-range truncation, null when not applied
     piece.carrierName = this.name;
     // v1.5.0: per-piece fall identity. A longitudinal half is half
     // the ship (massFrac/areaFrac 0.5) and only 42 m wide — its
@@ -4265,16 +4638,23 @@ export class Helicarrier {
     piece.group.visible = true; // v1.6.0 perf: a piece released before the first-release flip (or pre-built hidden) shows now
     this._breakReleased++;
   }
-  // v1.6.0 Item 2: the origin altitude at which this carrier's lowest
-  // corner touches the seabed (SEA_FLOOR_Y), from the group's live
-  // transform — exact for any pitch/roll. The local box is the game's own
-  // hull box (x ±42, keel -34, island top +34, z ±166) — the keel/top
-  // are the measured solid-mesh extents (hull_16 keel -33.9, island_6
-  // top +34.0 at level, probed 27 Nov), not the old -30/+20 guess, so
-  // the true keel rests on the floor instead of 4 m under it. Only the
-  // rotation row enters: the translation in the matrix is the group's
-  // position, which is stale by a frame when this is called mid-update.
-  _floorRestY() {
+  // v1.7.2: slope tilt — a wreck resting on a slope tilts to match the
+  // local floor gradient instead of sitting level. To first order the
+  // tilt that aligns the hull with the floor is pitch = -atan(gz),
+  // roll = +atan(gx) (world-frame: the ship's up aligns with the floor
+  // normal). Applied at the rest moment, before _floorRestY() snaps the
+  // lowest corner onto the floor. Signs verified by probe (rest corner
+  // heights vs floorY at the corners).
+  _applyFloorSlope() {
+    const s = floorSlope(this.x, this.z);
+    this.pitch += -Math.atan(s.gz);
+    this.roll += Math.atan(s.gx);
+  }
+  // v1.7.2 (sinking solidity): the lowest box-corner offset of this
+  // carrier's live attitude — how far below the origin the lowest
+  // corner of the hull box (x ±42, keel -34, island top +34, z ±166)
+  // sits. Negative. _floorRestY() and _restYOn() both derive from it.
+  boxMinOff() {
     this.group.updateWorldMatrix(true, false);
     const m = this.group.matrixWorld.elements;
     let minOff = Infinity;
@@ -4282,7 +4662,151 @@ export class Helicarrier {
       const off = m[1] * x + m[5] * y + m[9] * z;
       if (off < minOff) minOff = off;
     }
-    return SEA_FLOOR_Y - minOff;
+    return minOff;
+  }
+  // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
+  // below the origin at the live attitude — min over the hull-bottom
+  // heightfield of the rotated bottom height. Negative. Cached by
+  // attitude (recomputed when roll/pitch/heading move >1°); null when
+  // the heightfield is unavailable (falls back to the box). The box
+  // corner (boxMinOff) is ~13 m below the real hull at small list, so
+  // the visual offset is what the rest snap and the stack gate use.
+  _visualLowOff() {
+    const f = buildHullBottomField(this.template.group);
+    if (!f) return null;
+    const c = this._visCache;
+    if (c && c.lowOff !== undefined
+      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
+      && Math.abs(this.heading - c.heading) < 0.017) return c.lowOff;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    let minOff = Infinity;
+    for (let iz = 0; iz < f.nz; iz++) {
+      for (let ix = 0; ix < f.nx; ix++) {
+        const by = f.data[iz * f.nx + ix];
+        if (!isFinite(by)) continue;
+        const lx = f.x0 + ix * f.dx, lz = f.z0 + iz * f.dz;
+        const off = m[1] * lx + m[5] * by + m[9] * lz;
+        if (off < minOff) minOff = off;
+      }
+    }
+    if (!isFinite(minOff)) return null;
+    this._visCache = this._visCache || {};
+    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+    this._visCache.lowOff = minOff;
+    return minOff;
+  }
+  // v1.7.2 (true sinking/rest): the origin altitude at which the
+  // VISUAL lowest hull point sits 1.5 m below the LOCAL floor (burial
+  // into sediment) — min over the heightfield of (rotated bottom
+  // height − local floor at that world point), so a sloping floor
+  // under the ship is handled (the uphill end does not float).
+  // y-independent: restY = -1.5 − min(rotY − floorY). Cached by
+  // attitude + (x, z); null when the heightfield is unavailable.
+  _visualFloorRestY() {
+    const f = buildHullBottomField(this.template.group);
+    if (!f) return null;
+    const c = this._visCache;
+    if (c && c.floorRestY !== undefined
+      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
+      && Math.abs(this.heading - c.heading) < 0.017
+      && Math.abs(this.x - c.x) < 5 && Math.abs(this.z - c.z) < 5) return c.floorRestY;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    let minVal = Infinity;
+    for (let iz = 0; iz < f.nz; iz++) {
+      for (let ix = 0; ix < f.nx; ix++) {
+        const by = f.data[iz * f.nx + ix];
+        if (!isFinite(by)) continue;
+        const lx = f.x0 + ix * f.dx, lz = f.z0 + iz * f.dz;
+        // World X/Z from the rotation rows + the Carrier's own x/z
+        // (authoritative; the group's position is stale by a frame
+        // mid-update). wy is the height RELATIVE to the origin
+        // (translation excluded): restY is y-independent, so use the
+        // origin's own x/z for the floor lookup.
+        const wx = m[0] * lx + m[4] * by + m[8] * lz + this.x;
+        const wy = m[1] * lx + m[5] * by + m[9] * lz;
+        const wz = m[2] * lx + m[6] * by + m[10] * lz + this.z;
+        const v = wy - floorY(wx, wz);
+        if (v < minVal) minVal = v;
+      }
+    }
+    if (!isFinite(minVal)) return null;
+    const restY = -1.5 - minVal;
+    this._visCache = this._visCache || {};
+    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+    this._visCache.x = this.x; this._visCache.z = this.z;
+    this._visCache.floorRestY = restY;
+    // Keep lowOff in sync (same attitude): the min rotated bottom
+    // height is the min wy above (without the floor term).
+    return restY;
+  }
+  // v1.6.0 Item 2: the origin altitude at which this carrier's lowest
+  // VISUAL hull point sits 1.5 m below the LOCAL floor (v1.7.2: the
+  // visual rest, not the box corner — the box corner is in empty space
+  // and left the hull floating +7..+13 m). Falls back to the box
+  // version when the heightfield is unavailable.
+  _floorRestY() {
+    const v = this._visualFloorRestY();
+    if (v !== null && v !== undefined) return v;
+    return floorY(this.x, this.z) - this.boxMinOff();
+  }
+  // v1.7.2 (sinking solidity): the origin altitude at which this
+  // carrier's lowest VISUAL hull point touches a surface at world
+  // height surfaceY (a wreck's deck, not the seabed) — gap 0 on a
+  // hard deck (no burial into a deck; the 1.5 m burial is for the
+  // sediment floor only). Used with _supportTop, the support surface
+  // the collision pass found below her. Falls back to the box version.
+  _restYOn(surfaceY) {
+    const lo = this._visualLowOff();
+    if (lo !== null && lo !== undefined) return surfaceY - lo;
+    return surfaceY - this.boxMinOff();
+  }
+  // v1.7.2 (sinking solidity): the origin altitude at which this
+  // carrier rests on her current support (see _supportTop, set every
+  // frame by the collision pass), or -Infinity when she has no support
+  // below her and rests on the seabed instead.
+  _supportRestY() {
+    return (this._supportTop !== undefined && this._supportTop > -1e8)
+      ? this._restYOn(this._supportTop) : -Infinity;
+  }
+  // v1.7.2 (sinking solidity): world height of this carrier's deck at
+  // world (x, z) — the surface another wreck rests on when she lands
+  // on this one. The deck is SLOPED (bow -4.65 m, stern +0.86 m, see
+  // DECK_PROFILE), so the height is the sloped deck surface, not a
+  // flat plane: the local (lx, lz) of the query is recovered from the
+  // live matrix (two iterations — the deck slope couples y into the
+  // transform), the deck height is deckLocalYAt(lz) clamped into the
+  // deck's half-width at that station, and the local deck point is
+  // transformed back to world height. Only valid while the deck faces
+  // up (deck normal n.y > 0.7 — upright or moderately listed); for a
+  // ship on her side or inverted the top surface is the side shell or
+  // the keel, and the hull-box top face (topFaceHeightAt) is used
+  // instead. Known approximation: the island wedge (a ~5% footprint
+  // rising to +34) is NOT in this surface — a body landing exactly on
+  // the island rests at deck level. Measured in the v1.7.2 solidity
+  // probe and reported as a residual.
+  deckTopAt(x, z) {
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const ny = m[5]; // deck normal (local +Y) world Y component
+    if (ny <= 0.7) {
+      return topFaceHeightAt(this.group.matrixWorld, { x: 0, y: -16.5, z: 0 }, { x: 42, y: 17.5, z: 166 }, x, z);
+    }
+    // Inverse rotation (transpose — orthonormal) + translation.
+    let lx = 0, lz = 0;
+    let wy = this.y;
+    for (let it = 0; it < 2; it++) {
+      const dx = x - m[12], dy = wy - m[13], dz = z - m[14];
+      lx = m[0] * dx + m[1] * dy + m[2] * dz;
+      lz = m[8] * dx + m[9] * dy + m[10] * dz;
+      const lycl = Math.max(-166, Math.min(166, lz));
+      const wHalf = deckHalfWidthAt(lycl);
+      const lxC = Math.max(-wHalf, Math.min(wHalf, lx));
+      const deckY = deckLocalYAt(lycl);
+      wy = m[13] + m[1] * lxC + m[5] * deckY + m[9] * lycl;
+    }
+    return wy;
   }
   update(dt, ctx) {
     // Breakup pieces always update.
@@ -4398,7 +4922,22 @@ export class Helicarrier {
         if (pod && pod.alive) { pod.hp -= drain; if (pod.hp <= 0) { this._killPodVisual(pod); if (this.lift <= 0) this.startFall(ctx, 'last lift pod burned out'); } }
       } else {
         const z = this.zones[f.zone];
-        if (z) { z.hp = Math.max(0, z.hp - drain); if (z.hp <= 0 && f.zone === 'reactor') { this.detonate(ctx, 'reactor'); return; } }
+        if (z) {
+          z.hp = Math.max(0, z.hp - drain);
+          if (z.hp <= 0 && f.zone === 'reactor') {
+            // v1.7.2 freeze fix: detonate() is a no-op for a capsizing
+            // or sinking carrier by design (v1.5.0/v1.6.6), and
+            // startFall() is a no-op for a non-alive carrier — the old
+            // unconditional return froze the ship forever, re-entering
+            // the no-op detonation every frame and skipping the state
+            // dispatch below. Only skip the dispatch when the
+            // detonation actually fired; a spent fire (reactor at 0,
+            // no detonation possible) is dropped below so it cannot
+            // re-trigger.
+            if (this.detonate(ctx, 'reactor')) return;
+            f.spent = true;
+          }
+        }
       }
       if (this.fireT <= 0) {
         // v1.5.0: flames burn at the travelling front, not the origin.
@@ -4466,6 +5005,10 @@ export class Helicarrier {
         if (this.zones[k].hp < this.zones[k].max) this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1, ctx);
       }
     }
+    // v1.7.2: drop spent fires (see the reactor-drain branch above) —
+    // a fire whose zone is at 0 and whose detonation was refused must
+    // not keep calling detonate() every frame.
+    if (this.fires.some(f => f.spent)) this.fires = this.fires.filter(f => !f.spent);
     if (this.fireT <= 0) this.fireT = 0.15;
     // Hurt smoke (no fire): hp < 70% dark smoke, < 40% thicker + embers
     // (v1.3.0 H grading — was smoke-only at both thresholds).
@@ -4914,7 +5457,7 @@ export class Helicarrier {
         // the sink speed is unchanged and only the time grows.
         if (cap.stage === cap.stages.length - 1 && !cap._sinkScaled) {
           cap._sinkScaled = true;
-          cap.sinkDur *= sinkDurScale(cap.impactY, this._floorRestY());
+          cap.sinkDur *= sinkDurScale(cap.impactY, this._floorRestY(), floorY(this.x, this.z));
         }
       }
       const listErr = cap.listTarget - this.list;
@@ -4930,7 +5473,7 @@ export class Helicarrier {
         // v1.6.0 Item 2: the sink ends on the seabed — the curve is
         // clamped at the floor (see _floorRestY) and the wreck rests
         // there, visible, instead of going 'gone' at -55 m.
-        const capRestY = this._floorRestY();
+        const capRestY = Math.max(this._floorRestY(), this._supportRestY());
         // Item 2 fix (27 Nov): same floor-reach depth as the piece
         // branch — a level hull rests at -60 m, deeper than the old
         // fixed 55 m drop, so it would hover at -55 m and snap.
@@ -4941,9 +5484,15 @@ export class Helicarrier {
         if (this.bubbleT <= 0 && f < 0.9) { this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, cap.impactY, this.z, 6 + Math.floor(f * 8), 200); }
         if (capCurveY <= capRestY || cap.sinkT >= 1.5) {
           this.state = 'rested';
+          // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
+          this._applyFloorSlope();
           // Rotation first, so the rest snap uses this frame's attitude.
           this.group.rotation.set(this.pitch, -this.heading, this.roll);
-          this.y = this._floorRestY(); this.group.position.y = this.y;
+          // v1.7.2 (sinking solidity): rest on the support when one is
+          // below her (a wreck she capsized onto), not through it to
+          // the floor — _supportRestY() is -Infinity with no support,
+          // so the floor snap is unchanged in the open-water case.
+          this.y = Math.max(this._floorRestY(), this._supportRestY()); this.group.position.y = this.y;
           if (this.lastCapsize) { this.lastCapsize.rollDeg = +(this.roll * 180 / Math.PI).toFixed(1); this.lastCapsize.durationS = +cap.t.toFixed(1); }
           if (ctx.wreckage) ctx.wreckage.spawn(this.x, this.z, {
             name: this.name, heading: this.heading, side: this.side,
@@ -4972,7 +5521,10 @@ export class Helicarrier {
       // v1.6.0 Item 2: the sink ends on the seabed — clamp the curve at
       // the floor (see _floorRestY). She settles onto it as she rolls,
       // instead of sinking through to -55 m and vanishing.
-      const sinkRestY = this._floorRestY();
+      // v1.7.2 (sinking solidity): or on a support — a wreck below her
+      // holds her at its deck, so she stacks instead of phasing
+      // through it. _supportRestY() is -Infinity with no support.
+      const sinkRestY = Math.max(this._floorRestY(), this._supportRestY());
       // Item 2 fix (27 Nov): see the capsize branch — the drop must
       // reach the floor (level hull rests at -60 m).
       const sinkDrop = Math.max(55, this.impactY - sinkRestY + 5);
@@ -5019,7 +5571,9 @@ export class Helicarrier {
       // v1.5.0 D14 implosion at depth (Derbyshire: voids collapse at
       // 25-100 m): below 25 m a late underwater bubble/debris burst as
       // an air pocket collapses. Fires once.
-      if (!this._sinkImploded && this.y < -25) {
+      // v1.7.2: only when actually going deep — a ship settling onto a
+      // shallow shelf (local floor above -100 m) never implodes.
+      if (!this._sinkImploded && this.y < -25 && floorY(this.x, this.z) < -100) {
         this._sinkImploded = true;
         ctx.vfx.implosionBurst(this.x, this.y, this.z);
         if (ctx.audio) ctx.audio.boom(false);
@@ -5038,7 +5592,14 @@ export class Helicarrier {
       // above, so the rest snap uses this frame's attitude.
       if (sinkCurveY <= sinkRestY || this.sinkT >= 1.5) {
         this.state = 'rested';
-        this.y = this._floorRestY(); this.group.position.y = this.y;
+        // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
+        this._applyFloorSlope();
+        this.group.rotation.x = this.pitch;
+        this.group.rotation.y = -this.heading;
+        this.group.rotation.z = this.roll;
+        // v1.7.2 (sinking solidity): rest on the support when one is
+        // below her, not through it to the floor.
+        this.y = Math.max(this._floorRestY(), this._supportRestY()); this.group.position.y = this.y;
         ctx.vfx.burst(this.x, this.impactY, this.z, 30, [0.8, 0.9, 1], 4, 4);
         // v1.4.0 (item 6): instead of vanishing after ~30 s (the old
         // six life-30 dark sprites below), she leaves persistent
