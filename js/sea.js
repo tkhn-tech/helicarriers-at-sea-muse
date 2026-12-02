@@ -50,18 +50,28 @@ export const STAGES = [
 // its vertices with floorY(), and the sinking physics rests wrecks on
 // floorY() at their position, so the two can never disagree. Seeded
 // per round (setFloorSeed — game.js startGame, ?floorseed= for probes).
-// Shape: 3-octave value-noise fbm, base wavelength 3500 m (a few
-// shelves and deeps across the map), mapped -170 ± 260 m and clamped
-// to [-300, -40]. The scale is set by the fbm's measured distribution
-// (std ~0.28, so ±260 m puts ~10% of the map on shallow shelves and
-// ~7% in the deeps, varying by seed) — the naive ±160 m assumed the fbm
-// spans [-1, 1] uniformly, but it is concentrated near 0, so 160 m gave
-// a 90 m band around -240 m with no shelf and no deep at all (measured
-// on seed 12345 before this fix). The clamps make flat-topped shelves (a
-// noise maximum is flat by construction, so a beached wreck sits
-// near-level) and flat abyssal plains; the transitions between them are
-// the slopes a wreck tilts on (max ~0.23, typically ~0.12). Defined for
-// every (x, z) — no edge, no bounds.
+// Shape (v1.7.3): the v1.7.2 macro fbm alone read as flat in play —
+// 3.5 km wavelength, gentle slopes (median 0.07 over 100 m, only
+// ~16 m of relief inside a 200 m underwater view), so Nicholas
+// could not see the randomness he asked for. v1.7.3 adds two
+// shorter-wavelength terms on top of the same macro base (shelves
+// and deeps, and the [-300, -40] clamps, are unchanged):
+//   - a RIDGED term at 700 m wavelength (±110 m): 1-|noise| per
+//     octave, so it builds sharp crests and ridges — peaks and
+//     canyons — instead of rolling hills;
+//   - a FINE fbm at 220 m wavelength (±28 m): ravine-scale detail.
+// Measured (Node replica, seeds 12345/777/20261202): slope over
+// 100 m median 0.12-0.14 / p90 0.27-0.28 / p99 0.37-0.41 (was
+// 0.06/0.12/0.20), relief inside a 200 m window median 32-36 m /
+// p90 54-58 m / p99 73-83 m (was 15-16 / ~30 / 40-51). Shelf
+// (≥-60 m) 2.5-11.0% (was 0.4-5.3%), deeps (≤-280 m) 4.1-11.6%
+// (was 5-15%), and the implosion gate (local floor < -100 m) still
+// covers 77-86% of the map (was 80-93%) — so beached wrecks,
+// abyssal plains and the implosion rule all survive the reshape.
+// The mesh is 768 segments (31.25 m cells) so the 220-330 m
+// features are actually represented instead of aliased (see
+// buildFloorMesh).
+// Defined for every (x, z) — no edge, no bounds.
 let _floorSeed = 1;
 export function setFloorSeed(seed) { _floorSeed = (seed | 0) || 1; }
 export function getFloorSeed() { return _floorSeed; }
@@ -87,8 +97,24 @@ function _floorFbm(x, z) { // 3 octaves, roughly [-1, 1]
   for (let o = 0; o < 3; o++) { v += amp * (_floorNoise(x * f, z * f) * 2 - 1); norm += amp; amp *= 0.5; f *= 2.03; }
   return v / norm;
 }
+function _floorRidged(x, z) { // 2 octaves of 1-n^2, roughly [0, 1], mean ~0.667
+  // Rounded crests: n^2 folds the valleys into ridges, so the
+  // terrain reads as peaks/canyons rather than rolling hills — but
+  // the crest is SMOOTH (bounded curvature), unlike 1-|n|, whose
+  // cusp made the planar mesh triangles sag up to 8.5 m away from
+  // floorY() between vertices (measured off-grid at 384 segments).
+  // A smooth crest keeps the mesh within ~1-2 m of the physics
+  // floor at 768 segments, so a wreck resting on floorY() reads as
+  // resting on the rendered seabed.
+  let v = 0, amp = 0.5, f = 1, norm = 0;
+  for (let o = 0; o < 2; o++) { const n = _floorNoise(x * f, z * f) * 2 - 1; v += amp * (1 - n * n); norm += amp; amp *= 0.5; f *= 2.11; }
+  return v / norm;
+}
 export function floorY(x, z) {
-  const raw = -170 + 260 * _floorFbm(x / 3500, z / 3500);
+  const macro = _floorFbm(x / 3500, z / 3500);            // shelves/deeps, +/-260 m
+  const ridge = _floorRidged(x / 700, z / 700) - 0.667;   // mountain crests, +/-~37 m typical
+  const fine = _floorFbm(x / 220, z / 220);               // ravine detail, +/-28 m
+  const raw = -170 + 260 * macro + 110 * ridge + 28 * fine;
   return Math.max(SEA_FLOOR_Y, Math.min(SEA_FLOOR_SHALLOW, raw));
 }
 export function floorSlope(x, z) { // gradient by central differences, 25 m step
@@ -480,8 +506,13 @@ export class Sea {
     // whole playable area and beyond (±FLOOR_SPAN), not a disc following
     // the focus — the floor is uneven now, so the mesh must show the
     // same floorY() the physics rests wrecks on, everywhere. Rebuilt
-    // when the seed changes (setFloorSeed, per round); 192 segments
-    // (125 m cells) keep the rendered floor within ~1 m of floorY.
+    // when the seed changes (setFloorSeed, per round); v1.7.3: 768
+    // segments (31.25 m cells) — the v1.7.2 192 (125 m) aliased the new
+    // 220-330 m relief features, and even 384 (62.5 m) left the planar
+    // mesh up to 8.5 m away from floorY() between vertices on the
+    // ridge crests, which reads as the seabed disagreeing with where
+    // wrecks rest. 768 + the smooth-crest ridged term (see floorY)
+    // keeps the mesh within ~1-2 m of the physics floor.
     // MeshBasicMaterial (unlit, fogged) as before, so it reads through
     // the underwater murk.
     this._frame = 0;
@@ -497,7 +528,7 @@ export class Sea {
       this.floor.material.dispose();
       this.floor = null;
     }
-    const S = FLOOR_SPAN, SEG = 192;
+    const S = FLOOR_SPAN, SEG = 768;
     const g = new THREE.PlaneGeometry(S * 2, S * 2, SEG, SEG);
     g.rotateX(-Math.PI / 2);
     const pos = g.attributes.position;

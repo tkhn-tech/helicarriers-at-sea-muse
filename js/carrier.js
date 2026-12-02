@@ -292,8 +292,17 @@ function buildHullBottomField(templateGroup) {
     const invM = new THREE.Matrix4().copy(templateGroup.matrixWorld).invert();
     const ray = new THREE.Raycaster();
     ray.far = 300;
-    const x0 = -42, z0 = -166, dx = 6, dz = 6;
-    const nx = Math.round((42 - x0) / dx) + 1, nz = Math.round((166 - z0) / dz) + 1;
+    // v1.7.3: x spans ±96, not ±42. The carrier's outboard pylon
+    // structures (hull_2/hull_3, out to x=±94.3 and down to y=-31.5)
+    // are real hull geometry, and when a piece rolls they swing far
+    // below the box/hull bottom — the old ±42 grid never sampled
+    // them, so _visualLowOff missed the true lowest point by ~30 m
+    // and rolled hull sections buried their pylons 30 m into the
+    // seabed (upgap probe: rested hull min gap -31.9/-32.5 m, game
+    // gap -1.5). The grid step stays 6 m (33 x 56 = 1848 raycasts,
+    // once per page load).
+    const x0 = -96, z0 = -166, dx = 6, dz = 6;
+    const nx = Math.round((96 - x0) / dx) + 1, nz = Math.round((166 - z0) / dz) + 1;
     const data = new Float32Array(nx * nz);
     data.fill(NaN);
     const oW = new THREE.Vector3(), dW = new THREE.Vector3(), pW = new THREE.Vector3();
@@ -1394,6 +1403,7 @@ export class BreakupPiece {
     // its own and is not a collision body (see solidBodies).
     this.held = false;
     this.halfBeamOverride = null; this.halfHOverride = null;
+    this.fieldShift = null; // v1.7.3: carrier-local -> piece-local offset for the heightfield (deck slices are recentered; null = identity)
     this.centreLocal = null; // {x,y,z} centre offset in group-local space
     this._cookAcc = 0; this._trailT = 0; this._rockShedT = 0;
     scene.add(group);
@@ -1694,10 +1704,17 @@ export class BreakupPiece {
       this.group.rotation.set(this.pitch, -this.heading, this.roll);
       // Floor: a plunging piece that reaches the seabed rests there.
       // v1.7.2: the LOCAL floor at her position, not a flat depth.
+      // v1.7.3: rest on the VISUAL lowest point (keel fin / pylon
+      // tip), not the box corner — the box snap buried rolled pieces
+      // by ~30 m and left deck slices hovering. _visualFloorRestY
+      // puts the visual lowest point 1.5 m into the local floor.
+      const vRestP = this._visualFloorRestY();
       const fbP = this.pieceBoxCorners(_bpBox);
       const flP = this._floorY();
-      if (fbP.minY <= flP) {
-        this.y += flP - fbP.minY; this.group.position.y = this.y;
+      if ((vRestP !== null && vRestP !== undefined && this.y <= vRestP) || fbP.minY <= flP) {
+        if (vRestP !== null && vRestP !== undefined) { this.y = vRestP; }
+        else { this.y += flP - fbP.minY; }
+        this.group.position.y = this.y;
         this.state = 'rested'; this.vy = 0; this.vx = 0; this.vz = 0;
         this.rollRate = 0; this.pitchRate = 0; this.yawRate = 0;
       } else if (this.vy > -3 || this._plungeT > 6) {
@@ -1718,23 +1735,38 @@ export class BreakupPiece {
       // with the live sea and listing/trimming as it floods. It only
       // leaves the surface by sinking once fully flooded — never by
       // popping, never flat like a stone unless the physics says so.
-      // The waterline is controlled by the box CENTRE, not the lowest
-      // corner: a long tilted piece touches with one corner while its
-      // centre is still tens of metres up, and chasing the corner
-      // would hang it in the air. Centre target = sea + halfV − draft,
-      // so the lowest corner still sits exactly `draft` under at
-      // equilibrium, and the piece settles DOWN onto the water as it
-      // rights itself (halfV shrinks as it levels).
+      // v1.7.3: the waterline is controlled by the BROAD hull bottom
+      // (_visualBroadLowOff), not the box centre. The box chase put
+      // the box bottom (the keel fin, 21 m below the broad hull) at
+      // `draft` under the surface, so the broad hull — the part the
+      // eye reads as the ship — rode 12-21 m ABOVE the water
+      // (floatgap probe; Nicholas's screenshot). Chasing the broad
+      // bottom puts the hull at the waterline with the keel fin
+      // submerged below it, as a real floating section sits. The
+      // draft grows with flooding from b.draft to the visual height
+      // (top − broad bottom), so the piece is fully submerged just
+      // as it hands over to sinking. Falls back to the box chase
+      // when the visual reference is unavailable.
       const b = this._buoy || (this._buoy = this._buoyancy());
       this.floodF = Math.min(1, (this.floodF || 0) + dt / b.floodDur);
       const box = this.pieceBoxCorners(_bpBox);
       const seaH = ctx.sea.waveHeight(box.cx, box.cz, ctx.time);
-      const boxH = Math.max(1, box.maxY - box.minY);
-      const halfV = boxH / 2;
-      const draft = b.draft + this.floodF * (boxH - b.draft);
-      const err = (seaH + halfV - draft) - box.cy;
-      const dy = Math.max(-5 * dt, Math.min(5 * dt, err));
-      this.y += dy; this.group.position.y = this.y;
+      const broadLow = this._visualBroadLowOff();
+      if (broadLow !== null && broadLow !== undefined) {
+        const visTopOff = box.maxY - this.y;
+        const visH = Math.max(1, visTopOff - broadLow);
+        const draft = b.draft + this.floodF * (visH - b.draft);
+        const targetY = seaH - draft - broadLow;
+        const dy = Math.max(-5 * dt, Math.min(5 * dt, targetY - this.y));
+        this.y += dy; this.group.position.y = this.y;
+      } else {
+        const boxH = Math.max(1, box.maxY - box.minY);
+        const halfV = boxH / 2;
+        const draft = b.draft + this.floodF * (boxH - b.draft);
+        const err = (seaH + halfV - draft) - box.cy;
+        const dy = Math.max(-5 * dt, Math.min(5 * dt, err));
+        this.y += dy; this.group.position.y = this.y;
+      }
       // Horizontal drift decays in water; tumbling decays too.
       const drag = Math.exp(-dt * 0.6);
       this.vx *= drag; this.vz *= drag;
@@ -1766,9 +1798,18 @@ export class BreakupPiece {
       // UP to its rest altitude in one frame (popcheck: +21 m on a
       // diagonal hull section). Clamp the corner to the floor here so
       // the handover to sinking is continuous.
-      const fb = this.pieceBoxCorners(_bpBox);
+      // v1.7.3: clamp the TRUE lowest point (keel fin / pylon tip),
+      // not the box corner — a rolled piece's pylon hangs metres
+      // below its box corner and would clip through the seabed in
+      // shallow water while the box clamp thought it was clear.
+      const lowOffF = this._visualLowOff();
       const flF = this._floorY();
-      if (fb.minY < flF) { this.y += flF - fb.minY; this.group.position.y = this.y; }
+      if (lowOffF !== null && lowOffF !== undefined) {
+        if (this.y + lowOffF < flF) { this.y = flF - lowOffF; this.group.position.y = this.y; }
+      } else {
+        const fb = this.pieceBoxCorners(_bpBox);
+        if (fb.minY < flF) { this.y += flF - fb.minY; this.group.position.y = this.y; }
+      }
       // Bubbles while flooding (same cadence shape as the sinking
       // branch, driven by flood fraction instead of sink fraction).
       this.bubbleT -= dt;
@@ -1886,9 +1927,11 @@ export class BreakupPiece {
         // v1.7.2 (sinking solidity): or onto the support she stacked
         // on — the snap uses the higher of the floor and the support
         // top, so she does not drop through the wreck below her.
-        const rb = this.pieceBoxCorners(_bpBox);
-        const surfR = Math.max(this._floorY(), (this._supportTop !== undefined && this._supportTop > -1e8) ? this._supportTop : -Infinity);
-        this.y += surfR - rb.minY; this.group.position.y = this.y;
+        // v1.7.3: land on the rest altitude the clamp already
+        // computed (visual lowest point 1.5 m into the floor, or on
+        // the support top) — the old box snap moved the piece by the
+        // box-vs-visual difference (up to ~30 m) and fought the clamp.
+        this.y = restY; this.group.position.y = this.y;
         this.rollRate = 0; this.pitchRate = 0; this.yawRate = 0;
         // v1.4.0 (item 6): the piece leaves floating wreckage where it
         // sank — 4 scorched chunks + an oil slick that persist for the
@@ -1953,15 +1996,93 @@ export class BreakupPiece {
   // v1.7.2: the local seabed depth at this piece's current position
   // (the same floorY() the visible mesh is displaced with).
   _floorY() { return floorY(this.group.position.x, this.group.position.z); }
+  // v1.7.3: the carrier-local window of heightfield points that
+  // belong to this piece. Hull sections (_separatePiece) are straight
+  // clones — their local frame IS the carrier frame and their segment
+  // [lo, hi] is in d-units (local z = -d). Deck slices
+  // (_spawnAssemblyPiece 'deck') are RECENTERED on the piece origin
+  // (clone.position (0, -yC, C)) — their segLo/segHi are piece-local
+  // ±half, so the window must come from srcRegion (carrier d-units).
+  // The old code used segLo/segHi as carrier coords for deck pieces,
+  // so it sampled the midships keel (the deepest part of the hull)
+  // instead of the slice's own bottom, and placed deck slices 9-17 m
+  // above the seabed (upgap probe: deck min gap +7.3/+15 m, game gap
+  // -1.5). Longitudinal halves claim one side only (x<=0 port /
+  // x>=0 starboard, out to the pylon at ±96).
+  _fieldWindow() {
+    let zLo, zHi;
+    const sr = this.srcRegion;
+    if (sr && sr.lo !== undefined && sr.hi !== undefined) {
+      zLo = -sr.hi; zHi = -sr.lo; // d-units -> carrier-local z
+    } else if (this.segLo !== undefined && this.segHi !== undefined) {
+      zLo = -this.segHi; zHi = -this.segLo;
+    } else {
+      const c = -(this.segCentre || 0), h = (this.segLen || 60) / 2;
+      zLo = c - h; zHi = c + h;
+    }
+    let xLo = -96, xHi = 96;
+    if (sr && sr.type === 'half') {
+      if (sr.half === 'port') { xLo = -96; xHi = 0; }
+      else if (sr.half === 'stbd') { xLo = 0; xHi = 96; }
+    }
+    return { xLo, xHi, zLo, zHi };
+  }
+  // v1.7.3: min over the heightfield points in this piece's window,
+  // each converted from carrier-local to piece-local coords
+  // (fieldShift — the deck slice's recentering, 0 for hull sections)
+  // and rotated by the live matrix. Returns { minOff, minVal }:
+  // minOff is the lowest rotated offset below the origin, minVal the
+  // lowest (rotated offset − local floor at that world point).
+  // broadOnly restricts to the BROAD hull bottom (by >= -20 m): the
+  // deep keel fin (hull_16 to -33.9, hull_19 to -25.3) and the pylon
+  // tips (-31.5) are excluded, so the result is the waterline
+  // reference a floating piece rides on — the fin/pylon hang below
+  // it, as a keel should. Null when the heightfield is unavailable.
+  _fieldOffsets(broadOnly) {
+    const f = buildHullBottomField();
+    if (!f) return null;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const w = this._fieldWindow();
+    const sh = this.fieldShift || { x: 0, y: 0, z: 0 };
+    const gx = this.group.position.x, gz = this.group.position.z;
+    let minOff = Infinity, minVal = Infinity;
+    for (let iz = 0; iz < f.nz; iz++) {
+      const lz = f.z0 + iz * f.dz;
+      if (lz < w.zLo - 3 || lz > w.zHi + 3) continue;
+      for (let ix = 0; ix < f.nx; ix++) {
+        const lx = f.x0 + ix * f.dx;
+        if (lx < w.xLo - 3 || lx > w.xHi + 3) continue;
+        const by = f.data[iz * f.nx + ix];
+        if (!isFinite(by)) continue;
+        if (broadOnly && by < -20) continue;
+        // carrier-local -> piece-local, then rotate
+        const px = lx + sh.x, py = by + sh.y, pz = lz + sh.z;
+        const off = m[1] * px + m[5] * py + m[9] * pz;
+        if (off < minOff) minOff = off;
+        const wx = m[0] * px + m[4] * py + m[8] * pz + gx;
+        const wz = m[2] * px + m[6] * py + m[10] * pz + gz;
+        const v = off - floorY(wx, wz);
+        if (v < minVal) minVal = v;
+      }
+    }
+    if (!isFinite(minOff)) return null;
+    return { minOff, minVal };
+  }
   // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
   // below the piece origin at the live attitude — min over the
-  // hull-bottom heightfield RESTRICTED to this piece's segment
-  // (local z in [-segHi, -segLo], x within the piece's half-beam),
+  // hull-bottom heightfield RESTRICTED to this piece's segment,
   // of the rotated bottom height. Same 1.5 m burial / 0 m support-gap
   // rule as the whole carrier (see Carrier._visualLowOff). Cached by
   // attitude; null when the heightfield is unavailable (the field is
   // built at Carrier construction, so it exists by the time any piece
   // rests; until then the box fallback applies).
+  // v1.7.3: the field now spans ±96 in x (the pylons), the window
+  // comes from _fieldWindow (srcRegion for recentered deck slices),
+  // and field points are shifted into piece-local coords
+  // (fieldShift). The old ±42 field missed the pylons, so rolled
+  // hull sections buried them ~30 m into the seabed; the old window
+  // put deck slices 9-17 m above it.
   _visualLowOff() {
     // v1.7.2 fix (assembly rest): pod/island/strip assemblies are NOT
     // hull sections — their meshes are a duct ring (19 m radius),
@@ -1984,36 +2105,44 @@ export class BreakupPiece {
       this._visCache.lowOff = lo;
       return lo;
     }
-    const f = buildHullBottomField();
-    if (!f) return null;
     const c = this._visCache;
-    if (c && c.lowOff !== undefined
-      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
-      && Math.abs(this.heading - c.heading) < 0.017) return c.lowOff;
-    this.group.updateWorldMatrix(true, false);
-    const m = this.group.matrixWorld.elements;
-    const zLo = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segHi : -(this.segCentre || 0) - (this.segLen || 60) / 2;
-    const zHi = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segLo : -(this.segCentre || 0) + (this.segLen || 60) / 2;
-    const cx = (this.centreLocal && this.centreLocal.x) || 0;
-    const hb = this.halfBeamOverride || 42;
-    let minOff = Infinity;
-    for (let iz = 0; iz < f.nz; iz++) {
-      const lz = f.z0 + iz * f.dz;
-      if (lz < zLo - 3 || lz > zHi + 3) continue;
-      for (let ix = 0; ix < f.nx; ix++) {
-        const lx = f.x0 + ix * f.dx;
-        if (lx < cx - hb - 3 || lx > cx + hb + 3) continue;
-        const by = f.data[iz * f.nx + ix];
-        if (!isFinite(by)) continue;
-        const off = m[1] * lx + m[5] * by + m[9] * lz;
-        if (off < minOff) minOff = off;
-      }
-    }
-    if (!isFinite(minOff)) return null;
+    if (c && c.lowOff !== undefined && c.lowAtt
+      && Math.abs(this.roll - c.lowAtt.roll) < 0.017 && Math.abs(this.pitch - c.lowAtt.pitch) < 0.017
+      && Math.abs(this.heading - c.lowAtt.heading) < 0.017) return c.lowOff;
+    const r = this._fieldOffsets(false);
+    if (!r) return null;
     this._visCache = this._visCache || {};
-    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
-    this._visCache.lowOff = minOff;
-    return minOff;
+    // v1.7.3: per-value attitude (lowAtt) — the three visual helpers
+    // share _visCache, and a single shared attitude let one helper's
+    // recompute validate another's stale value (up to ~2 m of rest
+    // error as the attitude settles).
+    this._visCache.lowAtt = { roll: this.roll, pitch: this.pitch, heading: this.heading };
+    this._visCache.lowOff = r.minOff;
+    return r.minOff;
+  }
+  // v1.7.3: the BROAD hull bottom's offset below the origin — the
+  // waterline reference for the floating branch. The true lowest
+  // point (keel fin / pylon tip) is a keel: it hangs metres below
+  // the broad hull, and a piece floating on its keel with the broad
+  // hull 15-21 m above the water is what Nicholas photographed as
+  // hovering wreckage. Chasing the broad bottom instead puts the
+  // hull at the waterline with the keel submerged, as a real floating
+  // section sits. Pod/island/strip use the box (their visual extent),
+  // same as _visualLowOff. Cached by attitude like _visualLowOff.
+  _visualBroadLowOff() {
+    if (this.assembly === 'pod' || this.assembly === 'island' || this.assembly === 'strip') {
+      return this._visualLowOff();
+    }
+    const c = this._visCache;
+    if (c && c.broadLowOff !== undefined && c.broadAtt
+      && Math.abs(this.roll - c.broadAtt.roll) < 0.017 && Math.abs(this.pitch - c.broadAtt.pitch) < 0.017
+      && Math.abs(this.heading - c.broadAtt.heading) < 0.017) return c.broadLowOff;
+    const r = this._fieldOffsets(true);
+    if (!r) return null;
+    this._visCache = this._visCache || {};
+    this._visCache.broadAtt = { roll: this.roll, pitch: this.pitch, heading: this.heading };
+    this._visCache.broadLowOff = r.minOff;
+    return r.minOff;
   }
   // v1.7.2 (true sinking/rest): the piece origin altitude at which
   // the VISUAL lowest hull point sits 1.5 m below the LOCAL floor —
@@ -2037,40 +2166,21 @@ export class BreakupPiece {
       this._visCache.floorRestY = restY;
       return restY;
     }
-    const f = buildHullBottomField();
-    if (!f) return null;
     const c = this._visCache;
-    if (c && c.floorRestY !== undefined
-      && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
-      && Math.abs(this.heading - c.heading) < 0.017
-      && Math.abs(this.group.position.x - c.x) < 5 && Math.abs(this.group.position.z - c.z) < 5) return c.floorRestY;
-    this.group.updateWorldMatrix(true, false);
-    const m = this.group.matrixWorld.elements;
-    const zLo = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segHi : -(this.segCentre || 0) - (this.segLen || 60) / 2;
-    const zHi = (this.segLo !== undefined && this.segHi !== undefined) ? -this.segLo : -(this.segCentre || 0) + (this.segLen || 60) / 2;
-    const cx = (this.centreLocal && this.centreLocal.x) || 0;
-    const hb = this.halfBeamOverride || 42;
-    let minVal = Infinity;
-    for (let iz = 0; iz < f.nz; iz++) {
-      const lz = f.z0 + iz * f.dz;
-      if (lz < zLo - 3 || lz > zHi + 3) continue;
-      for (let ix = 0; ix < f.nx; ix++) {
-        const lx = f.x0 + ix * f.dx;
-        if (lx < cx - hb - 3 || lx > cx + hb + 3) continue;
-        const by = f.data[iz * f.nx + ix];
-        if (!isFinite(by)) continue;
-        const wx = m[0] * lx + m[4] * by + m[8] * lz + this.group.position.x;
-        const wy = m[1] * lx + m[5] * by + m[9] * lz;
-        const wz = m[2] * lx + m[6] * by + m[10] * lz + this.group.position.z;
-        const v = wy - floorY(wx, wz);
-        if (v < minVal) minVal = v;
-      }
-    }
-    if (!isFinite(minVal)) return null;
-    const restY = -1.5 - minVal;
+    if (c && c.floorRestY !== undefined && c.floorAtt
+      && Math.abs(this.roll - c.floorAtt.roll) < 0.017 && Math.abs(this.pitch - c.floorAtt.pitch) < 0.017
+      && Math.abs(this.heading - c.floorAtt.heading) < 0.017
+      && Math.abs(this.group.position.x - c.floorX) < 5 && Math.abs(this.group.position.z - c.floorZ) < 5) return c.floorRestY;
+    // v1.7.3: min clearance over the same window/shift as
+    // _visualLowOff (see _fieldOffsets) — the lowest hull point's
+    // height above the LOCAL floor at its own world position, so a
+    // sloping bed and a rolled piece are both handled.
+    const r = this._fieldOffsets(false);
+    if (!r) return null;
+    const restY = -1.5 - r.minVal;
     this._visCache = this._visCache || {};
-    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
-    this._visCache.x = this.group.position.x; this._visCache.z = this.group.position.z;
+    this._visCache.floorAtt = { roll: this.roll, pitch: this.pitch, heading: this.heading };
+    this._visCache.floorX = this.group.position.x; this._visCache.floorZ = this.group.position.z;
     this._visCache.floorRestY = restY;
     return restY;
   }
@@ -3485,6 +3595,7 @@ export class Helicarrier {
     let segLen = 30, massFrac = 0.01, areaFrac = 0.4, dragK = 1;
     let halfBeam = 12, halfH = 12, spinMesh = null, spinRate = 0;
     let sliceClipMats = null; // v1.6.5: the deck slice's clip materials (assigned to the piece below)
+    let fieldShift = null; // v1.7.3: the deck slice's recentering (clone.position) — carrier-local -> piece-local offset, for _fieldOffsets
     let srcRegion = null; // v1.6.7 partition audit: the carrier-local source region this piece claims (set per kind below)
     // v1.6.0 V11/D4: clone a mesh into the piece group from its
     // carrier-local transform (robust to nesting — the mesh's matrix
@@ -3656,6 +3767,12 @@ export class Helicarrier {
       const cyAt = (zc) => (deckLocalYAt(zc) + 0.3 + (hullSectionAt(zc).k - 1)) / 2;
       const yC = (cyAt(-lo) + cyAt(-hi)) / 2;
       clone.position.set(0, -yC, C);
+      // v1.7.3: the slice is recentered on the piece origin — record
+      // the carrier-local -> piece-local shift so _fieldOffsets can
+      // register the heightfield against this piece's own frame
+      // (without it the field sampled the midships keel and the slice
+      // rested 9-17 m above the seabed).
+      fieldShift = { x: 0, y: -yC, z: C };
       const locals = [];
       if (lo > -CARRIER_LEN / 2 + 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), half)); // keep g-local z <= +half
       if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), half));  // keep g-local z >= -half
@@ -3747,6 +3864,7 @@ export class Helicarrier {
     piece.reason = plan ? plan.reason : 'structural';
     piece.halfBeamOverride = halfBeam; piece.halfHOverride = halfH;
     piece.centreLocal = { x: 0, y: 0, z: 0 }; piece.segCentre = 0;
+    if (fieldShift) piece.fieldShift = fieldShift; // v1.7.3: deck slice recentering (see above)
     piece.segLo = -segLen / 2; piece.segHi = segLen / 2;
     piece.burning = piece.reason === 'fire' || piece.reason === 'detonation';
     piece.spinMesh = spinMesh; piece.spinRate = spinRate;
