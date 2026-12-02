@@ -509,9 +509,10 @@ function forceCollisionCourse(mode) {
 //     g*tan(10 deg)/max(|V|,6) — so turn rate FALLS with speed, the
 //     opposite of the old flat 6.9 deg/s. headingRate chases it with
 //     tau 6 s (yaw accel 0.0148 rad/s^2 from the measured 58.2 m lever).
-//     Bank is the RESULT: atan(headingRate*|V|/g), capped +-10 deg,
-//     lagged at tau 1.5 s; carrier.js renders roll = bank+list+heel.
-//     Astern turns the bow the opposite way at 25% (Hurricane rule).
+//     Bank is the RESULT: -atan(effectiveTurnRate*|V|/g), capped
+//     +-10 deg, lagged at tau 1.5 s; carrier.js renders roll =
+//     bank+list+heel. Astern turns the bow the opposite way at 25%
+//     (Hurricane rule).
 function driveCarrierPhysics(c, dt, rudderDeg, orderedSpeed) {
   if (!c.alive) return;
   // Rudder slew toward target.
@@ -533,7 +534,15 @@ function driveCarrierPhysics(c, dt, rudderDeg, orderedSpeed) {
   c.yawRate = c.headingRate;
   // Bank from the ACTUAL turn rate and speed (Pandora lesson: bank is
   // the result of turn rate, never an input), lagged at TAU_ROLL.
-  const bankTarget = clamp(Math.atan(c.headingRate * Math.abs(c.forwardSpeed) / GRAV), -PHYSICS.BANK_MAX, PHYSICS.BANK_MAX);
+  // v1.7.4: bank INTO the turn. Positive roll dips the PORT side
+  // (carrier.js rotation.z, probed on rendered frames), so a
+  // starboard turn (headingRate > 0) needs NEGATIVE bank — the old
+  // +atan(...) banked OUT of the turn. And the rate must be the
+  // EFFECTIVE turn rate: astern the heading reverses (x-0.25 above),
+  // so the old |V| form banked the right way astern only by accident,
+  // at 4x the coordinated value. Steering/turn dynamics untouched.
+  const turnRateEff = c.headingRate * (c.forwardSpeed >= 0 ? 1 : -0.25);
+  const bankTarget = clamp(-Math.atan(turnRateEff * Math.abs(c.forwardSpeed) / GRAV), -PHYSICS.BANK_MAX, PHYSICS.BANK_MAX);
   c.bank += (bankTarget - c.bank) * (1 - Math.exp(-dt / PHYSICS.TAU_ROLL));
   const fx = Math.sin(c.heading), fz = -Math.cos(c.heading);
   c.vx = fx * c.forwardSpeed; c.vz = fz * c.forwardSpeed;

@@ -470,6 +470,23 @@ export class VFX {
     const s = this.spawnSprite(x, y + 1, z, 3.0, size, size, 0.8, 0xd8ecf2, 0.5);
     s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2;
   }
+  // v1.7.4: the sinking signature at the surface above a descending
+  // wreck. The old boil alone read as thin: one 40 m patch, fading
+  // while it grew ~11x over its 3 s life. The boil is now scaled to
+  // the wreck's length (a 100 m section boils an 80 m patch), and a
+  // slow expanding foam ring marks where she went down. Sprites, not
+  // particles — one boil + one ring per call, both pool-guarded — so
+  // a full 8v8 sinking stays far inside the sprite pool (S_MAX 420,
+  // guards at 300). size = the wreck's length in metres.
+  sinkSurface(x, y, z, size) {
+    if (this.liveSprites() >= 300) return;
+    this.boil(x, y, z, Math.max(40, Math.min(160, size * 0.8)));
+  }
+  sinkRing(x, y, z) {
+    if (this.liveSprites() >= 300) return;
+    // Starts 30 m, grows ~25%/s for 4 s to ~80 m, pale, fading.
+    this.spawnSprite(x, y + 1, z, 4.0, 30, 30, 0.25, 0xd8ecf2, 0.45);
+  }
   addScorch(parent, lx, ly, lz, scale) {
     const m = new THREE.SpriteMaterial({ map: this.softTex, color: 0x050505, transparent: true, opacity: 0.9, depthWrite: false });
     const sp = new THREE.Sprite(m);

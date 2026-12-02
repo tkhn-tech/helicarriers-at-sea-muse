@@ -1353,6 +1353,8 @@ export function applyEnemyLivery(group) {
 }
 
 const _bpV = new THREE.Vector3(); // BreakupPiece cut-face scratch
+const _settleQA = new THREE.Quaternion(), _settleQB = new THREE.Quaternion(); // v1.7.4: rest-settling alignment scratch
+const _settleVA = new THREE.Vector3(), _settleVB = new THREE.Vector3(), _settleVC = new THREE.Vector3(); // v1.7.4: rest-settling axis scratch
 // v1.6.0 B1: piece world-box scratch (see BreakupPiece.pieceBoxCorners).
 const _bpBox = { minY: 0, maxY: 0, minX: 0, minZ: 0, cx: 0, cy: 0, cz: 0 };
 // v1.4.0 venting pool guards (research §5): cut-face venting stops
@@ -1908,10 +1910,25 @@ export class BreakupPiece {
       this.bubbleT -= dt;
       if (this.bubbleT <= 0 && f < 0.9) {
         this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7);
-        ctx.vfx.bubbles(this.group.position.x, this.impactY, this.group.position.z, 4, 60);
+        // v1.7.4: bubble count scales with piece size (a 100 m section
+        // fizzes harder than a 20 m remnant), and a trail also rises
+        // from the piece itself for the underwater view.
+        const nBub = 4 + Math.min(8, Math.round((this.segLen || 60) / 15));
+        ctx.vfx.bubbles(this.group.position.x, this.impactY, this.group.position.z, nBub, 60);
+        if (this.group.position.y < -5 && ctx.vfx.liveParticles() < 1200) {
+          ctx.vfx.bubbles(this.group.position.x, this.group.position.y, this.group.position.z, Math.max(2, nBub >> 1), 20);
+        }
       }
       this.boilT -= dt;
-      if (this.boilT <= 0 && f > 0.1 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.boil(this.group.position.x, this.impactY, this.group.position.z, 40); }
+      if (this.boilT <= 0 && f > 0.1 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.sinkSurface(this.group.position.x, this.impactY, this.group.position.z, this.segLen || 60); }
+      // v1.7.4: the expanding foam ring, on its own slow timer — the
+      // surface disturbance where she went down, readable from the
+      // normal play camera while she descends.
+      this._sinkRingT = (this._sinkRingT || 0) - dt;
+      if (this._sinkRingT <= 0 && f > 0.1 && f < 0.9) {
+        this._sinkRingT = 2;
+        ctx.vfx.sinkRing(this.group.position.x, this.impactY, this.group.position.z);
+      }
       // v1.5.0 D11: a burning wreck keeps cooking off on the surface
       // after the sinking starts (post-splashdown cook-offs).
       this._fireCookoffs(dt, ctx);
@@ -1952,21 +1969,17 @@ export class BreakupPiece {
       }
     } else if (this.state === 'rested') {
       // v1.6.0 Item 2: a wreck on the seabed. It never despawns — it stays
-      // visible and selectable for the rest of the round. The attitude
-      // keeps settling toward its impact list (≤0.03 rad/s, as while
-      // sinking) and the origin is re-snapped every frame so the lowest
-      // corner stays exactly on the floor as it rolls — no sinking
-      // through it, no hovering above it. No bubbles, no drift: at rest.
-      // v1.7.2: slope tilt — the wreck also eases onto the local floor
-      // gradient, so she rests tilted on a slope instead of level
-      // through it (same 0.03 rad/s settle rate; the corner re-snap
-      // below follows the tilt, so she stays on the floor).
-      const sl = floorSlope(this.group.position.x, this.group.position.z);
-      const rollErr = (this.impactRoll + Math.atan(sl.gx)) - this.roll;
-      this.roll += Math.max(-0.03 * dt, Math.min(0.03 * dt, rollErr));
-      const pitchErr = (-Math.atan(sl.gz)) - this.pitch;
-      this.pitch += Math.max(-0.03 * dt, Math.min(0.03 * dt, pitchErr));
-      this.group.rotation.set(this.pitch, -this.heading, this.roll);
+      // visible and selectable for the rest of the round. The origin is
+      // re-snapped every frame so the lowest point stays exactly on the
+      // floor as she settles — no sinking through it, no hovering above
+      // it. No bubbles, no drift: at rest.
+      // v1.7.4: the attitude settles onto the LARGEST face (see
+      // _settleRestAttitude), on the local floor slope — the old target
+      // kept the impact roll forever, so a piece that landed on its
+      // bilge/edge stayed there for the round. The y re-snap below
+      // follows the attitude, so she stays on the floor (or her
+      // support) while she settles.
+      this._settleRestAttitude(dt);
       const rb = this.pieceBoxCorners(_bpBox);
       // v1.7.2 (sinking solidity): re-snap to the higher of the floor
       // and the support top — a piece resting on a wreck stays on the
@@ -1996,6 +2009,60 @@ export class BreakupPiece {
   // v1.7.2: the local seabed depth at this piece's current position
   // (the same floorY() the visible mesh is displaced with).
   _floorY() { return floorY(this.group.position.x, this.group.position.z); }
+  // v1.7.4: this piece's local analytic extents (same inputs as
+  // pieceBoxCorners: the real visual height, not the collision
+  // proxy's half-heights). The largest face is the one normal to the
+  // SMALLEST extent — a hull section's keel/deck (84 x segLen) beats
+  // its flank (40 x segLen) and its cut end (84 x 40), unless the
+  // section is shorter than it is tall, when the cut end is largest.
+  _restExtents() {
+    const hb = this.halfBeamOverride || 42;
+    let ey;
+    if (this.assembly) ey = 2 * (this.halfHOverride || 3);
+    else if (this.segLo !== undefined && this.segLo <= -47 && this.segHi >= -98) ey = 68; // midships, island up
+    else ey = 40;
+    const ez = (this.segLo !== undefined && this.segHi !== undefined) ? (this.segHi - this.segLo) : (this.segLen || 60);
+    return { ex: 2 * hb, ey, ez };
+  }
+  // v1.7.4: settle onto the largest face. A wreck on the seabed must
+  // come to rest on its broadest side, never balanced on a narrow
+  // edge — the old rested branch kept the impact roll forever, so a
+  // piece that landed on its bilge stayed there for the round. The
+  // target is the smallest-extent local axis vertical, on the local
+  // floor slope: the shortest-arc rotation from the axis's current
+  // world direction to the slope-adjusted up, eased at <=0.05 rad/s
+  // (a 90 deg reorientation takes ~31 s worst case; a typical
+  // 20-40 deg settles in 7-14 s — slow and heavy, as a wreck should
+  // be). The NEAR pole is kept: a piece already flat upside-down
+  // (deck down) stays there — top and bottom faces are equally
+  // large, so flipping her 180 deg would be pure churn. The y
+  // re-snap in the caller follows the attitude, so she stays on the
+  // floor (or her support) while she settles. roll/pitch/heading
+  // are re-synced from the quaternion for readers of the fields.
+  _settleRestAttitude(dt) {
+    const e = this._restExtents();
+    const axis = (e.ex <= e.ey && e.ex <= e.ez) ? _settleVA.set(1, 0, 0)
+      : (e.ey <= e.ez) ? _settleVA.set(0, 1, 0) : _settleVA.set(0, 0, 1);
+    const sl = floorSlope(this.group.position.x, this.group.position.z);
+    const up = _settleVB.set(-sl.gx, 1, -sl.gz).normalize();
+    this.group.updateWorldMatrix(true, false);
+    const q = this.group.quaternion;
+    const aW = _settleVC.copy(axis).applyQuaternion(q);
+    const dot = aW.dot(up);
+    if (Math.abs(dot) > 0.999) return; // already on a broad face
+    // Align to the NEAR pole (+up or -up): the shortest arc. The
+    // antipodal case cannot arise — |dot| <= 0.999 here and the
+    // target is the nearer pole, so setFromUnitVectors is stable.
+    if (dot < 0) up.negate();
+    _settleQA.setFromUnitVectors(aW, up);
+    _settleQB.copy(_settleQA).multiply(q);
+    const angle = q.angleTo(_settleQB);
+    if (angle < 1e-6) return;
+    q.slerp(_settleQB, Math.min(1, (0.05 * dt) / angle));
+    this.roll = this.group.rotation.z;
+    this.pitch = this.group.rotation.x;
+    this.heading = -this.group.rotation.y;
+  }
   // v1.7.3: the carrier-local window of heightfield points that
   // belong to this piece. Hull sections (_separatePiece) are straight
   // clones — their local frame IS the carrier frame and their segment
@@ -2313,7 +2380,7 @@ export class Helicarrier {
     this.leverPitch = leverPitch; this.leverRoll = leverRoll;
     this.pitchAccel = 0.25 * PHYSICS.WEIGHT * leverPitch / PHYSICS.INERTIA_PITCH;
     this.yawAccel = 0.25 * PHYSICS.WEIGHT * leverRoll / PHYSICS.INERTIA_YAW;
-    this.roll = 0; this.pitch = 0; this.list = 0;
+    this.roll = 0; this.pitch = 0; this.list = 0; this._pitchTrim = 0; // v1.7.4: fore/aft damage trim (see alive branch)
     this.yawRate = 0;
     this.slot = { dx: 0, dz: 0, dy: 0 };
     this.avoidUntil = 0; this.avoidOther = null; // post-impact avoidance window (collisions.js NEW-1)
@@ -2632,8 +2699,12 @@ export class Helicarrier {
   // destroyed (flooding) +5° (0.087), deck destroyed (hatch fails) +8°
   // (0.14), each toward the side that took the damage. Capped at 0.35
   // rad (~20°) so the stepped list never swamps the breakup list.
+  // v1.7.4 sign (probed on rendered frames): positive roll dips the
+  // PORT side (rotation.z), so a hit on the starboard (+x) side steps
+  // the list NEGATIVE — toward the hit side. The old sign listed AWAY
+  // from the damage.
   _addListStep(rad, event, sideSign) {
-    const s = sideSign >= 0 ? 1 : -1;
+    const s = sideSign >= 0 ? -1 : 1;
     this._damageList = Math.max(-0.35, Math.min(0.35, this._damageList + s * rad));
     this._listSteps.push({ t: null, event, deg: +(s * rad * 180 / Math.PI).toFixed(1), totalDeg: +(this._damageList * 180 / Math.PI).toFixed(1) });
     if (this._listSteps.length > 12) this._listSteps.shift();
@@ -3347,8 +3418,11 @@ export class Helicarrier {
     // v1.4.1 pre-breakup list: the hull heels toward her dead side as
     // the cracks run, before anything separates — eased in during
     // updateBreakup and folded into the group rotation.
+    // v1.7.4 sign (probed): positive roll dips the PORT side, so dead
+    // pods on the starboard (+x) side heel her to starboard (negative).
+    // The old sign heeled her AWAY from the dead side.
     const deadX = this.pods.filter(p => !p.alive).reduce((a, p) => a + p.local.x, 0);
-    this._breakListTarget = (0.03 + rng() * 0.12) * (deadX >= 0 ? 1 : -1);
+    this._breakListTarget = (0.03 + rng() * 0.12) * (deadX >= 0 ? -1 : 1);
     this._breakList = 0;
     this._breakPlan = {
       reason, kind: killKind, mode, diagAngle, coreIdx, longCutD, energy, severity, speedF, cuts, cutOff, hit, islBox,
@@ -3992,7 +4066,12 @@ export class Helicarrier {
     this.state = 'capsizing';
     this._crippled = false;
     const deadX = this.pods.filter(p => !p.alive).reduce((a, p) => a + p.local.x, 0);
-    const side = deadX !== 0 ? Math.sign(deadX) : (this.lastHit ? Math.sign(this.lastHit.lx || 1) : 1);
+    // v1.7.4 sign (probed): positive roll dips the PORT side, so a
+    // dead starboard side (deadX > 0) capsizes her to starboard
+    // (negative). The old sign rolled her AWAY from the dead side.
+    // No side info (deadX 0, no last hit) keeps the old arbitrary
+    // +1 default — a coin flip either way, not damage-derived.
+    const side = deadX !== 0 ? -Math.sign(deadX) : (this.lastHit ? -Math.sign(this.lastHit.lx || 1) : 1);
     this._capsize = {
       t: 0, stage: 0, stageT: 0, side,
       stages: [
@@ -4183,14 +4262,20 @@ export class Helicarrier {
         if (assemblyReleased(-cz, cx)) continue;
         const wp = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
         this._spawnAssemblyPiece(ctx, 'island', undefined, wp);
-        this._breakListTarget += 0.03;
+        // v1.7.4 sign (probed): the island sits starboard (+x), so the
+        // list jumps toward her starboard side (negative roll). The
+        // old +0.03 jumped her AWAY from the torn-off side.
+        this._breakListTarget -= 0.03;
       } else {
         const pod = this.pods[tf.podIdx];
         if (pod) {
           if (assemblyReleased(-pod.local.z, pod.local.x)) continue;
           const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
           this._spawnAssemblyPiece(ctx, 'pod', tf.podIdx, wp);
-          this._breakListTarget += 0.05 * Math.sign(pod.local.x);
+          // v1.7.4 sign (probed): toward the torn-off pod's side —
+          // a starboard (+x) pod tears her list to starboard
+          // (negative roll). The old sign jumped her AWAY.
+          this._breakListTarget -= 0.05 * Math.sign(pod.local.x);
         }
       }
       if (this.lastBreakup) this.lastBreakup.tearoffsFired = (this.lastBreakup.tearoffsFired || 0) + 1;
@@ -4940,7 +5025,31 @@ export class Helicarrier {
     if (this.breakState !== 'none') {
       if (this.updateBreakup(dt, ctx)) return;
     }
-    if (this.state === 'gone' || this.state === 'rested') return;
+    if (this.state === 'gone') return;
+    if (this.state === 'rested') {
+      // v1.7.4: a wreck on the seabed keeps settling onto her broad
+      // faces instead of freezing at the sink list — a hull that came
+      // down listed 10-30 deg rolls off her bilge onto her keel/deck,
+      // on the local slope, at <=0.05 rad/s (same cap as the pieces).
+      // A CAPSIZED hull (on her flank, |roll| >= 60 deg) stays put:
+      // her low centre of gravity cannot lift itself back over the
+      // bilge with no energy input, and the flank IS a broad face
+      // (the flank becomes the contact face above ~63 deg for this
+      // hull form) — not a narrow edge. The y re-snap keeps her
+      // lowest point on the floor (or her support) while she settles.
+      // Rotors stay stopped: this returns before the spool loop below.
+      if (Math.abs(this.roll) < 1.05) {
+        const sl = floorSlope(this.x, this.z);
+        const rollErr = Math.atan(sl.gx) - this.roll;
+        this.roll += Math.max(-0.05 * dt, Math.min(0.05 * dt, rollErr));
+        const pitchErr = (-Math.atan(sl.gz)) - this.pitch;
+        this.pitch += Math.max(-0.05 * dt, Math.min(0.05 * dt, pitchErr));
+        this.group.rotation.set(this.pitch, -this.heading, this.roll);
+        this.y = Math.max(this._floorRestY(), this._supportRestY());
+        this.group.position.y = this.y;
+      }
+      return;
+    }
     // v1.4.0 rotor spool (spec §2.4): spin rate follows rotor demand —
     // throttle first (the lift fans hold the ship up), forward speed
     // second, a touch more while climbing — with a 6 s first-order lag,
@@ -5201,13 +5310,27 @@ export class Helicarrier {
       this.heelKick *= Math.exp(-dt * 1.2);
       // Lift layer (Pandora lift/list rules, adapted): list toward dead pods.
       // v1.7.0 graded lift: continuous asymmetric list proportional to
-      // (port lift - starboard lift); +x is starboard. A 100/0 split
-      // lists ~0.12 rad (~7 deg); a pod at 50% ~1.7 deg. _damageList
-      // steps still add on top; eases at dt*2 as before.
+      // the lift difference across the ship; +x is starboard. A 100/0
+      // split lists ~0.12 rad (~7 deg); a pod at 50% ~1.7 deg.
+      // _damageList steps still add on top; eases at dt*2 as before.
+      // v1.7.4 sign (probed on rendered frames): positive roll dips
+      // the PORT side (rotation.z), so a dead starboard pod must give
+      // a NEGATIVE list — the old (portLift - stbdLift) listed AWAY
+      // from the dead pod.
       const portLift = this.pods.reduce((a, p) => a + (p.local.x < 0 ? this._podFrac(p) : 0), 0);
       const stbdLift = this.pods.reduce((a, p) => a + (p.local.x >= 0 ? this._podFrac(p) : 0), 0);
-      const listTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (portLift - stbdLift) + this._damageList));
+      const listTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (stbdLift - portLift) + this._damageList));
       this.list += (listTarget - this.list) * Math.min(1, dt * 2);
+      // v1.7.4 fore/aft trim: the same thrust-loss physics along the
+      // ship — a dead bow pod drops the bow, a dead stern pod drops
+      // the stern. Positive pitch is bow up (rotation.x, probed), so
+      // the trim is 0.06 * (bowLift - sternLift), the same coefficient
+      // as the roll term. It is the fly-by-wire's neutral: with no
+      // pitch input the spring below returns to the trim, not to level.
+      const bowLift = this.pods.reduce((a, p) => a + (p.local.z < 0 ? this._podFrac(p) : 0), 0);
+      const sternLift = this.pods.reduce((a, p) => a + (p.local.z >= 0 ? this._podFrac(p) : 0), 0);
+      const pitchTrimTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (bowLift - sternLift)));
+      this._pitchTrim += (pitchTrimTarget - this._pitchTrim) * Math.min(1, dt * 2);
       // v1.4.0 roll: bank (coordinated-turn result, lagged at TAU_ROLL
       // in game.js) + damage list + blast heel. Bank is never eased
       // here — it arrives already lagged.
@@ -5228,12 +5351,15 @@ export class Helicarrier {
       // rate target is proportional to the attitude error instead,
       // capped at the same max rate — the return is as mass-limited as
       // the deflection (~5-6 s from 12 deg), not a snap.
+      // v1.7.4: the spring's neutral is the damage trim (_pitchTrim),
+      // not 0 — a ship with a dead bow pod rests bow-down, and the
+      // pilot trims against it with pitch input like any trim.
       const auth = 0.5 + 0.5 * this.liftFrac;
       let pitchRateTarget;
       if (Math.abs(this.pitchInput) > 0.05) {
         pitchRateTarget = Math.max(-1, Math.min(1, this.pitchInput)) * PHYSICS.PITCH_RATE_MAX * auth;
       } else {
-        pitchRateTarget = Math.max(-PHYSICS.PITCH_RATE_MAX * auth, Math.min(PHYSICS.PITCH_RATE_MAX * auth, -this.pitch * 1.0));
+        pitchRateTarget = Math.max(-PHYSICS.PITCH_RATE_MAX * auth, Math.min(PHYSICS.PITCH_RATE_MAX * auth, -(this.pitch - this._pitchTrim) * 1.0));
       }
       this.pitchRate += Math.max(-this.pitchAccel * dt, Math.min(this.pitchAccel * dt, pitchRateTarget - this.pitchRate));
       this.pitch += this.pitchRate * dt;
@@ -5700,9 +5826,24 @@ export class Helicarrier {
       // v1.5.0 §4.2: bubbles/boil INCREASE as trapped air is forced
       // out, then stop when the hull is full (interval 0.12 -> 0.04 s
       // to f = 0.7, silent past f = 0.9).
-      if (this.bubbleT <= 0 && f < 0.9) { this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, this.impactY, this.z, 6 + Math.floor(f * 8), 200); }
+      if (this.bubbleT <= 0 && f < 0.9) {
+        this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7);
+        ctx.vfx.bubbles(this.x, this.impactY, this.z, 6 + Math.floor(f * 8), 200);
+        // v1.7.4: a bubble trail rises from the hull itself for the
+        // underwater view (guarded — the surface bubbles above are not).
+        if (this.y < -5 && ctx.vfx.liveParticles() < 1200) {
+          ctx.vfx.bubbles(this.x, this.y, this.z, 4, 60);
+        }
+      }
       this.boilT = (this.boilT || 0) - dt;
-      if (this.boilT <= 0 && f > 0.15 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.boil(this.x, this.impactY, this.z, 60); }
+      if (this.boilT <= 0 && f > 0.15 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.sinkSurface(this.x, this.impactY, this.z, 333); }
+      // v1.7.4: the expanding foam ring, on its own slow timer (see the
+      // piece branch — same signature for a whole sinking hull).
+      this._sinkRingT = (this._sinkRingT || 0) - dt;
+      if (this._sinkRingT <= 0 && f > 0.15 && f < 0.9) {
+        this._sinkRingT = 2;
+        ctx.vfx.sinkRing(this.x, this.impactY, this.z);
+      }
       // v1.6.0 Item 2: she rests on the seabed when the curve reaches
       // the floor (or, as a safety, when the sink clock runs 50% past
       // its end) — visible and selectable for the rest of the round.
