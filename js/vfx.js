@@ -376,12 +376,45 @@ export class VFX {
     this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 6, 0xffe0a0, 0.7);
     this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4);
     this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3);
-    this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 1.5, 0x141414, 0.55);
+    // v1.7.5: dark-smoke growth 1.5 -> 0.15. At 1.5/s compounding the
+    // 79 m puff grew to ~2,500 m across over its 2.5 s life — a giant
+    // black ball wrapping the ship (measured 2,503.8 m on a mature
+    // magazine fire, and 2,570 m in the diagnostic run), contradicting
+    // the tracked smoke height item 5 now displays (<= 55 m). At 0.15
+    // it grows 79 -> ~115 m: a real puff, not a ball. Pre-existing
+    // defect, not a v1.7.5 regression — the v1.7.5 smoke state is what
+    // exposed it, by making the honest number visible in the roster.
+    this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 0.15, 0x141414, 0.55);
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 6 + Math.min(8, dmg * 0.4);
     // v1.6.0 mass discipline (27 Nov): a bomb hit on a 120,000 t ship
     // is a tremor, not a jolt (was +10).
     this.shake = Math.min(18, this.shake + 3);
+  }
+  // v1.7.5 TIER 2 — heavy blast (heavy-rocket impact, reactor
+  // detonation, non-magazine breakup flash). Distinct from tier 1
+  // (hitFX: small flash + two bursts, local damage only) and tier 3
+  // (magazineSecondary: the huge fireball + three bursts that ends a
+  // ship): a white-orange core flash, a mid fireball with a TALL dark
+  // smoke column that keeps rising, and a longer light — bigger than
+  // a hit, smaller than a magazine. Its consequences live with the
+  // callers: a rocket blast is area damage across zones with one
+  // shared neighbour shove; a reactor detonation breaks the ship.
+  // Pool-guarded like the v1.5 emitters.
+  heavyBlast(x, y, z, szF) {
+    if (this.liveParticles() > 1200 || this.liveSprites() > 300) return;
+    this.spawnSprite(x, y, z, 0.4, 10 * szF, 10 * szF, 2, 0xffffff, 1);
+    const fb = this.spawnSprite(x, y, z, 0.8, 14 * szF, 14 * szF, 2.5, 0xff7a1e, 0.95); fb.vy = 5;
+    this.spawnSprite(x, y, z, 1.0, 6 * szF, 6 * szF, 4, 0xffd27a, 0.8);
+    // The tall column: dark smoke that rises clear of the fireball
+    // (vy 6, 3 s life) — the tier-2 signature at a glance.
+    const col = this.spawnSprite(x, y, z, 3.0, 9 * szF, 16 * szF, 0.6, 0x1a1a1a, 0.6); col.vy = 6;
+    this.burst(x, y, z, Math.min(70, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6);
+    this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7);
+    this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3);
+    this.boomLight.position.set(x, y, z);
+    this.boomLight.intensity = 10;
+    this.shake = Math.min(18, this.shake + 4);
   }
   splash(x, y, z, speed) {
     // Velocity-scaled impact splash: plume height and count grow with |vy|.

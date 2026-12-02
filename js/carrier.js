@@ -76,6 +76,22 @@ const ZONE_HP = { pod: 120, reactor: 180, magazine: 150, bridge: 120, deck: 150,
 // the first flight, so carriers take ~1.5 flights to kill and rounds
 // run longer without touching bomb damage (30) or any zone HP.
 const FIRE_DRAIN_RATE = 1.2;
+// v1.7.5: fire height (flame-column height, metres) by zone — a
+// reactor fire stands taller than a pod fire, and the column grows as
+// the fire matures (intensity x burn fraction). Own numbers, measured
+// in probes; the heights are the visible column, not the damage.
+// v1.7.5: fire adjacency — which zones a fire can spread to. From the
+// ship's layout (zoneAt): magazine is the bow, engines the stern,
+// bridge the stern-starboard island, reactor the centre, deck the
+// spine touching everything. Pod adjacency is computed at runtime
+// from the pod's own position (bow pods -> magazine, stern pods ->
+// engines/bridge), so it never depends on template pod order.
+const FIRE_HEIGHT = { reactor: 26, magazine: 22, engines: 16, deck: 14, bridge: 12, pod: 10 };
+const FIRE_ADJ = {
+  magazine: ['reactor', 'deck'], reactor: ['magazine', 'engines', 'deck'],
+  engines: ['reactor', 'bridge', 'deck'], bridge: ['engines', 'deck'],
+  deck: ['magazine', 'reactor', 'engines', 'bridge'],
+};
 // v1.4.0 flight physics — mass-grounded, from
 // goals/helicarriers-at-sea-game/hidden_files/v14-physics-spec.md.
 // Design mass 120,000 t (Nimitz 97–104 kt + 15–25% for lift pods and
@@ -2502,8 +2518,19 @@ export class Helicarrier {
       deck: { hp: ZONE_HP.deck, max: ZONE_HP.deck },
       engines: { hp: ZONE_HP.engines, max: ZONE_HP.engines },
     };
-    this.fires = []; // {zone, lx, lz, intensity, t}
+    this.fires = []; // {zone, lx, lz, intensity, t, height, maxHeight, secondary}
     this.fireT = 0; this.hurtT = 0;
+    // v1.7.5: smoke as a tracked state (AF DeploySmoke grammar, own
+    // numbers): level 0..1 from damage + fires, height in metres, and
+    // a deployable smokescreen (25 s, 60 s cooldown). Emission stays
+    // behind the v1.6.4 orb gate — see the fire/hurt/screen sites.
+    this.smoke = { level: 0, height: 0, deployed: false, deployT: 0, coolT: 0 };
+    this._smokeEmitted = 0; // probe counter: smoke sprites emitted by this ship
+    // v1.7.5: sinking presentation state — flooding fraction at sink
+    // entry (drives the sink rate), max descent speed, capsize risk
+    // (0..1, ramps as hpFrac falls 0.5 -> 0.35, the D8 threshold).
+    this.floodFrac = 0; this.sinkRate = 0; this.capsizeRisk = 0;
+    this._capsizeWarned = false;
     this.group.position.set(this.x, this.y, this.z);
     this.group.rotation.set(0, -this.heading, 0);
     this.group.userData.carrier = this;
@@ -2800,13 +2827,46 @@ export class Helicarrier {
     // only the visual front moves (frontLz/frontLx); the zone logic
     // still reads the origin lx/lz.
     this.fires.push({ zone: zoneKey, lx, lz, intensity: 0.5, t: 0, sev: Math.max(0.5, Math.min(2, severity)), cookT: 2 + Math.random() * 2,
-      frontLx: lx, frontLz: lz, frontDir: Math.random() < 0.5 ? 1 : -1, frontSpeed: 5 + Math.random() * 5, scorchAcc: 0 });
+      frontLx: lx, frontLz: lz, frontDir: Math.random() < 0.5 ? 1 : -1, frontSpeed: 5 + Math.random() * 5, scorchAcc: 0,
+      height: (FIRE_HEIGHT[zoneKey.startsWith('pod:') ? 'pod' : zoneKey] || 12) * 0.5, maxHeight: 0, secondary: false });
     // v1.3.1: a new fire flares up visibly at the hit point.
     if (ctx && ctx.vfx) {
       const wp = this.deckPoint(lx, lz);
       ctx.vfx.burst(wp.x, wp.y + 3, wp.z, 12, [1, 0.6, 0.2], 7, 4);
       ctx.vfx.spawnSprite(wp.x, wp.y + 4, wp.z, 0.35, 10, 10, 3, 0xff8c2e, 0.85);
     }
+  }
+  // v1.7.5: zones a fire in `zoneKey` can spread to — the static map
+  // for hull zones, position-derived for pods (bow pods neighbour the
+  // magazine, stern pods the engines/bridge). Returns zone keys.
+  _adjZones(zoneKey) {
+    if (zoneKey.startsWith('pod:')) {
+      const pod = this.pods[+zoneKey.split(':')[1]];
+      if (!pod) return ['deck'];
+      if (pod.local.z < 0) return ['magazine', 'deck', 'reactor'];
+      return pod.local.x > 0 ? ['engines', 'deck', 'bridge'] : ['engines', 'deck', 'reactor'];
+    }
+    return FIRE_ADJ[zoneKey] || ['deck'];
+  }
+  // v1.7.5: estimated seconds until a burning zone's HP reaches zero
+  // at the current drain (roster display + probes). Infinity when the
+  // zone is not burning or the drain is zero.
+  fireEta(zoneKey) {
+    const f = this.fires.find(x => x.zone === zoneKey);
+    if (!f) return Infinity;
+    const hp = zoneKey.startsWith('pod:')
+      ? ((this.pods[+zoneKey.split(':')[1]] || { hp: 0 }).hp)
+      : (this.zones[zoneKey] ? this.zones[zoneKey].hp : 0);
+    const drain = f.intensity * FIRE_DRAIN_RATE;
+    return drain > 0 ? hp / drain : Infinity;
+  }
+  // v1.7.5: deploy the smokescreen (player button / enemy auto-deploy
+  // when badly hurt). Visual/state only — it does not block targeting
+  // (open item, see the build report). 25 s screen, 60 s cooldown.
+  deploySmoke() {
+    if (this.state !== 'alive' || this.smoke.coolT > 0 || this.smoke.deployed) return false;
+    this.smoke.deployed = true; this.smoke.deployT = 25; this.smoke.coolT = 60;
+    return true;
   }
   detonate(ctx, zoneKey) {
     // v1.7.2: returns true iff the detonation actually changed the
@@ -2824,16 +2884,17 @@ export class Helicarrier {
     // sinking into a disintegration. (The D11 post-splashdown
     // cook-offs — visual pops — are untouched.)
     if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || this.state === 'sinking') return false;
-    // v1.2.0: explosions scale with what blew up — a reactor breach is
-    // bigger and more violent than a magazine hit, which is bigger than
-    // a deck hit. (Damage amounts and detonation gates are unchanged.)
-    // v1.3.1: also scaled by the killing blow's severity. (v1.6.2: the
-    // debris smoke ring is gone — six black sprites thrown outward
-    // from the blast read as a ring of black orbs. The fireball,
-    // flash and particle bursts below are the explosion now.)
+    // v1.7.5 explosion tiers (AF Fireball1 / Blastzone / AtomicBlast
+    // grammar, own VFX): a MAGAZINE detonation is tier 3
+    // (magazineSecondary — the huge fireball that ends a ship); any
+    // other detonation (reactor, deck) is tier 2 (heavyBlast — big,
+    // with a tall smoke column and a fire at the hit zone, but it
+    // never breaks a ship by itself). Fate consequences are
+    // unchanged — only which tier renders.
     const scale = zoneKey === 'reactor' ? 1.35 : zoneKey === 'magazine' ? 1.2 : 1;
     const sev = Math.max(0.6, Math.min(2, (this.lastHit ? this.lastHit.amount : 30) / 40));
-    ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev));
+    if (zoneKey === 'magazine') ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev));
+    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev));
     ctx.vfx.burst(this.x, this.y, this.z, Math.round(40 * scale), [0.9, 0.9, 0.9], 12, 8);
     if (ctx.audio) ctx.audio.boom(true);
     if (ctx.noteDetonation) ctx.noteDetonation(this.x, this.y, this.z, 'detonation');
@@ -3004,6 +3065,26 @@ export class Helicarrier {
       // tuned against the -90 m floor) and only the time to the floor
       // grows (~3.6x for a level hull).
       this._sinkDur *= sinkDurScale(this.impactY, this._floorRestY(), floorY(this.x, this.z));
+      // v1.7.5: FLOODING-DRIVEN sink rate — the sink is not a fixed
+      // timer. floodFrac is the share of the ship's compartments
+      // already destroyed (zones + pods, by HP); a holed ship sinks
+      // faster than a healthy one that fell intact. Duration scales
+      // down up to 35% at full flooding; the max descent speed
+      // (2*drop/duration on the quadratic curve) is recorded for the
+      // roster and probes.
+      {
+        let hpSum = 0, maxSum = 0;
+        for (const k of Object.keys(this.zones)) { hpSum += this.zones[k].hp; maxSum += this.zones[k].max; }
+        this.pods.forEach(p => { hpSum += Math.max(0, p.hp); maxSum += ZONE_HP.pod; });
+        this.floodFrac = maxSum > 0 ? Math.max(0, Math.min(1, 1 - hpSum / maxSum)) : 0;
+        this._sinkDur *= (1 - 0.35 * this.floodFrac);
+        const sinkDrop = Math.max(55, this.impactY - this._floorRestY() + 5);
+        this.sinkRate = 2 * sinkDrop / this._sinkDur;
+      }
+      // v1.7.5: the sink is ANNOUNCED (AF sinknotice) — the loss is
+      // never silent. Toasts are gone (v1.4.2); the notice goes on
+      // the event feed (see game.js noteEvent).
+      if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} is sinking — flooding, ${Math.round(this.floodFrac * 100)}% compartments lost, ~${this.sinkRate.toFixed(1)} m/s down`);
       // v1.4.0 mass (audit F10): the final list comes from the
       // damage state (impact roll + damage list), not a constant.
       this.sinkRollTarget = Math.max(-0.6, Math.min(0.6, this.roll + this.list));
@@ -3318,9 +3399,13 @@ export class Helicarrier {
     // (This must happen in beginBreakup, not in _separatePiece — the
     // clone is what throws.)
     this.group.userData.carrier = undefined;
-    // Phase 0 — flash & shock (unchanged): magazineSecondary + burst +
-    // boom light + shake, at t=0.
-    ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)));
+    // Phase 0 — flash & shock (unchanged): tiered by kill kind —
+    // a magazine detonation is tier 3 (magazineSecondary), every
+    // other breakup (reactor detonation, structural, fire, water)
+    // is tier 2 (heavyBlast) — plus burst + boom light + shake.
+    const _tier3 = reason === 'detonation' && killKind === 'magazine';
+    if (_tier3) ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)));
+    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)));
     ctx.vfx.burst(this.x, this.y, this.z, Math.round(30 * severity), [0.25, 0.25, 0.25], 11, 7);
     if (ctx.audio) ctx.audio.boom(true);
     // v1.4.0 F8: the neighbour blast uses the same event key as the
@@ -4087,6 +4172,7 @@ export class Helicarrier {
     if (this.wing) this.wing.handleCarrierFalling(ctx);
     if (ctx.onCarrierLost) ctx.onCarrierLost(this);
     ctx.msg(`${this.name} is capsizing — flooding, listing, rolling over`);
+    if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} is capsizing — flooding, listing, rolling over`);
   }
   // Drive phases 1–3 on the intact group; called from update() while
   // breakState !== 'none'. Returns true once the breakup is complete
@@ -5101,11 +5187,34 @@ export class Helicarrier {
           pod.smokeT = 0.5;
           const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y + 2, pod.local.z));
           ctx.vfx.spawnSprite(wp.x, wp.y, wp.z, 1.2, 6, 6, 0, 0x9a9a9a, 0.22);
+          this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
         }
       }
     }
     // Island radar bar sweeps while the carrier lives.
     if (this.radar && this.state === 'alive') this.radar.rotation.y += dt * 1.5;
+    // v1.7.5: smoke STATE + capsize risk, tracked every frame for a
+    // live ship (emission stays at the gated sites below — this block
+    // only tracks the state). Smoke level: 0 while healthy (hp >=
+    // 70%), ramping to 1 as the hull falls toward 25%, +0.12 per
+    // fire; a deployed screen holds level >= 0.8. Height in metres.
+    // Capsize risk: 0 above hp 0.5, ramping to 1 at the D8 threshold
+    // (0.35), where the capsize diversion arms — one warning on
+    // crossing, reset if she recovers past 0.4.
+    if (this.state === 'alive') {
+      const sm = this.smoke;
+      sm.coolT = Math.max(0, sm.coolT - dt);
+      if (sm.deployed) { sm.deployT -= dt; if (sm.deployT <= 0) sm.deployed = false; }
+      const dmgLevel = Math.max(0, Math.min(1, (0.7 - this.hpFrac) / 0.45));
+      sm.level = Math.max(sm.deployed ? 0.8 : 0, Math.min(1, dmgLevel + 0.12 * this.fires.length));
+      sm.height = sm.level <= 0 ? 0 : Math.min(55, 10 + sm.level * 30 + this.fires.length * 3);
+      if (this.side === 'enemy' && this.hpFrac < 0.4 && sm.coolT <= 0) this.deploySmoke();
+      this.capsizeRisk = this.hpFrac <= 0.35 ? 1 : this.hpFrac >= 0.5 ? 0 : (0.5 - this.hpFrac) / 0.15;
+      if (this.capsizeRisk >= 1 && !this._capsizeWarned) {
+        this._capsizeWarned = true;
+        if (ctx.noteEvent) ctx.noteEvent(`${this.name} is listing badly — capsize risk`);
+      } else if (this.hpFrac > 0.4) this._capsizeWarned = false;
+    }
     // Fires: drain zone HP, spawn flame/smoke, spread.
     // v1.2.0 visuals are tied to the zone and the hit severity — a
     // reactor fire is bigger, hotter and smokier than a pod fire, and
@@ -5143,6 +5252,14 @@ export class Helicarrier {
         : (this.zones[f.zone] ? this.zones[f.zone].hp / this.zones[f.zone].max : 0);
       const burnFrac = 1 - Math.max(0, Math.min(1, zoneHpFrac));
       const visScale = zoneScale * sevScale * (0.8 + 0.6 * burnFrac);
+      // v1.7.5: fire HEIGHT — the flame column grows as the fire
+      // matures (intensity x burn fraction), from half its base
+      // height at ignition toward the full height. Tracked per fire
+      // (f.height / f.maxHeight) for probes and the roster; the
+      // column sprite below renders it.
+      const baseH = FIRE_HEIGHT[f.zone.startsWith('pod:') ? 'pod' : f.zone] || 12;
+      f.height = baseH * (0.6 + 0.4 * f.intensity) * (0.8 + 0.4 * burnFrac);
+      f.maxHeight = Math.max(f.maxHeight || 0, f.height);
       const drain = f.intensity * FIRE_DRAIN_RATE * dt;
       if (f.zone.startsWith('pod:')) {
         const pod = this.pods[+f.zone.split(':')[1]];
@@ -5180,8 +5297,17 @@ export class Helicarrier {
         const fc = f.zone === 'magazine' ? [1, 0.4, 0.15] : [1, 0.65, 0.2];
         for (let i = 0; i < nFl; i++) {
           const col = f.zone === 'reactor' && i % 3 === 0 ? [0.75, 0.85, 1] : fc; // reactor core burns white-blue
-          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2, wp.z + (Math.random() - 0.5) * 6,
+          // v1.7.5: flame particles are distributed up the tracked
+          // column instead of all spawning at deck level, so a tall
+          // fire reads tall. Same count per tick — no pool impact.
+          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2 + Math.random() * f.height * 0.6, wp.z + (Math.random() - 0.5) * 6,
             (Math.random() - 0.5) * 2, (2 + Math.random() * 2.5) * visScale, (Math.random() - 0.5) * 2, 0.8 * visScale, col[0], col[1], col[2], -0.5);
+        }
+        // v1.7.5: the flame column itself — one tall sprite per tick,
+        // sized to the tracked height (pool-guarded, 0.35 s life).
+        if (ctx.vfx.liveSprites() < 300) {
+          const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(6, f.height * 0.35), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.7);
+          colSpr.vy = 2;
         }
         // Hot fires throw embers; reactor/magazine fires throw more.
         if (f.intensity > 0.7) {
@@ -5208,6 +5334,7 @@ export class Helicarrier {
             smokeCol, 0.6);
           sm.vy = 3;
           sm.vx = -this.vx * 0.3; sm.vz = -this.vz * 0.3; // trail behind the motion
+          this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
         }
       }
       // Cook-off: a hot magazine/reactor fire throws secondary bursts
@@ -5225,11 +5352,29 @@ export class Helicarrier {
           }
         }
       }
-      // Spread: every ~5 s, 8% chance to ignite another damaged zone.
+      // v1.7.5: spread goes to an ADJACENT zone — fire crawls along
+      // the ship instead of teleporting across it. Same ~5 s / 8%
+      // cadence as before, new targeting (see _adjZones). Secondary
+      // fires (AF FireSecondary): a HOT volatile-zone fire
+      // (intensity > 0.85, magazine/reactor/engines) can jump to an
+      // adjacent zone even at full HP — the fire makes its own fuel
+      // — at half the spread rate (4% effective). Both are announced.
       if (f.t > 5 && Math.random() < dt * 0.016) {
-        const keys = ['reactor', 'magazine', 'bridge', 'deck', 'engines'];
-        const k = keys[Math.floor(Math.random() * keys.length)];
-        if (this.zones[k].hp < this.zones[k].max) this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1, ctx);
+        const adj = this._adjZones(f.zone);
+        const k = adj[Math.floor(Math.random() * adj.length)];
+        const zk = this.zones[k];
+        if (zk && zk.hp < zk.max) {
+          const before = this.fires.length;
+          this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1, ctx);
+          if (this.fires.length > before && ctx.noteEvent) ctx.noteEvent(`${this.name}: fire spreads to ${k}`);
+        } else if (zk && f.intensity > 0.85 && (f.zone === 'magazine' || f.zone === 'reactor' || f.zone === 'engines') && Math.random() < 0.5) {
+          const before = this.fires.length;
+          this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1.2, ctx);
+          if (this.fires.length > before) {
+            this.fires[this.fires.length - 1].secondary = true;
+            if (ctx.noteEvent) ctx.noteEvent(`${this.name}: secondary fire in ${k}`);
+          }
+        }
       }
     }
     // v1.7.2: drop spent fires (see the reactor-drain branch above) —
@@ -5246,8 +5391,12 @@ export class Helicarrier {
     if (this.hurtT <= 0 && this.hpFrac < 0.7 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
       this.hurtT = this.hpFrac < 0.4 ? 0.3 : 0.45;
       const wp = this.deckPoint((Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200);
-      const sm = ctx.vfx.spawnSprite(wp.x, wp.y + 6, wp.z, 3.0, 10, 10, 0.4, 0x1a1a1a, 0.5);
+      // v1.7.5: the hurt-smoke puff is sized from the tracked smoke
+      // height, so a badly hurt ship's column reads taller.
+      const smSize = Math.max(10, Math.min(26, 8 + this.smoke.height * 0.35));
+      const sm = ctx.vfx.spawnSprite(wp.x, wp.y + 6, wp.z, 3.0, smSize, smSize, 0.4, 0x1a1a1a, 0.5);
       sm.vy = 2.5; sm.vx = -this.vx * 0.3; sm.vz = -this.vz * 0.3; // v1.5.0 §6: smoke trails behind the motion
+      this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
       if (this.hpFrac < 0.4) {
         // Thicker smoke + embers below 40%.
         const sm2 = ctx.vfx.spawnSprite(wp.x, wp.y + 10, wp.z, 3.5, 16, 16, 0.5, 0x141414, 0.65);
@@ -5265,6 +5414,21 @@ export class Helicarrier {
           ctx.vfx.spawnParticle(fp.x + (Math.random() - 0.5) * 4, fp.y + 2, fp.z + (Math.random() - 0.5) * 4,
             (Math.random() - 0.5) * 2, 2 + Math.random() * 2, (Math.random() - 0.5) * 2, 0.7, 1, 0.6, 0.2, -0.5);
         }
+      }
+    }
+    // v1.7.5: deployed smokescreen emission — the SAME orb gate as
+    // every other smoke source (controlled level flight only: alive,
+    // not breaking up, lift at/above hover). A descending or
+    // breaking-up ship lays nothing. A wide pale column at the ship,
+    // drifting behind her motion; pool-guarded, visual only.
+    if (this.smoke.deployed && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+      this._screenT = (this._screenT || 0) - dt;
+      if (this._screenT <= 0 && ctx.vfx.liveSprites() < 300) {
+        this._screenT = 0.5;
+        const swp = this.deckPoint((Math.random() - 0.5) * 60, (Math.random() - 0.5) * 240);
+        const sc = ctx.vfx.spawnSprite(swp.x, swp.y + 10, swp.z, 3.5, 26, 34, 0.3, 0xbfc8cc, 0.55);
+        sc.vy = 2; sc.vx = -this.vx * 0.3; sc.vz = -this.vz * 0.3;
+        this._smokeEmitted++;
       }
     }
 
@@ -5696,6 +5860,9 @@ export class Helicarrier {
         const ns = cap.stages[cap.stage];
         cap.listTarget = ns.listDeg * Math.PI / 180 * cap.side;
         if (this.lastCapsize) this.lastCapsize.stages.push({ t: +cap.t.toFixed(1), listDeg: ns.listDeg, event: ns.event });
+        // v1.7.5: the staged list is announced as it happens — the
+        // D8 flooding steps are events the player can follow.
+        if (ctx.noteEvent) ctx.noteEvent(`${this.name}: ${ns.event} — listing ${ns.listDeg}°`);
         // v1.7.1: the final stage is the sink to the seabed — scale its
         // duration by the drop ratio (same rule as the intact sink) so
         // the sink speed is unchanged and only the time grows.
@@ -5738,6 +5905,7 @@ export class Helicarrier {
           // so the floor snap is unchanged in the open-water case.
           this.y = Math.max(this._floorRestY(), this._supportRestY()); this.group.position.y = this.y;
           if (this.lastCapsize) { this.lastCapsize.rollDeg = +(this.roll * 180 / Math.PI).toFixed(1); this.lastCapsize.durationS = +cap.t.toFixed(1); }
+          if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} rests on the seabed, on her side`);
           if (ctx.wreckage) ctx.wreckage.spawn(this.x, this.z, {
             name: this.name, heading: this.heading, side: this.side,
             along: 120, across: 35, chunks: 10, slickR0: 55,
@@ -5875,6 +6043,7 @@ export class Helicarrier {
           const s = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 100, this.impactY + 1, this.z + (Math.random() - 0.5) * 100, 4, 12, 12, 0.1, 0x3a2a1a, 0.7);
           s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2;
         }
+        if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} rests on the seabed`);
         if (ctx.onCarrierLost) ctx.onCarrierLost(this);
       }
     }

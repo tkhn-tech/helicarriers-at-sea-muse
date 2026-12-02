@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.7.4</title>
+<title>Helicarriers at Sea — v1.7.5</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -74,6 +74,18 @@
   .zones{font-size:11px;line-height:1.5;color:#b8d4e2;}
   .zones b{color:#fff;}
   .fire{color:#ff9a3c;font-weight:700;}
+  /* v1.7.5: damage-roster extras — smoke state, capsize risk, sinking
+     line — same size/colour as the zones block, no new panel. */
+  .smk{color:#9db8cc;}
+  .risk{color:#ffd166;font-weight:700;}
+  .sink{color:#ff9a3c;font-weight:700;}
+  /* v1.7.5: event feed — the last few ship events (sinking, capsize,
+     secondary fires) above the fleet rows, so a loss is announced,
+     not silent. Toasts stay gone (v1.4.2); this is a persistent
+     roster line, not a popup. */
+  #eventFeed{font-size:10px;line-height:1.45;color:#9db8cc;padding:2px 2px 4px;border-bottom:1px solid rgba(140,200,230,.15);margin-bottom:4px;max-height:58px;overflow:hidden;}
+  #eventFeed div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  #eventFeed .evT{color:#5f7d92;}
   /* v11.16: minimap top-right corner, opposite the fleet panel. */
   #miniWrap{position:fixed;right:10px;top:calc(8px + env(safe-area-inset-top));z-index:5;pointer-events:auto;}
   #minimap{display:block;width:144px;height:144px;border:1px solid rgba(140,200,230,.35);border-radius:12px;
@@ -382,6 +394,7 @@
   </div>
   <div id="fleetPanel" class="panel">
     <div class="panelHead"><span>Your fleet</span><button id="fleetToggle" class="miniBtn" title="Collapse fleet list">▾</button></div>
+    <div id="eventFeed"></div>
     <div id="fleetRows"></div>
   </div>
   <div id="miniWrap">
@@ -396,6 +409,7 @@
         <button id="btnLaunchAsm" class="aoBtn go">🚀 ASM</button>
         <button id="btnCap" class="aoBtn">🛡 CAP</button>
         <button id="btnRecall" class="aoBtn">↩ Recall</button>
+        <button id="btnSmoke" class="aoBtn">💨 Smoke</button>
         <button id="btnTarget" class="aoBtn">🎯 Nearest</button>
         <button id="btnCam" class="aoBtn">📷 Fleet [C]</button>
         <div class="aoRow2">
@@ -453,7 +467,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.7.4 — command a fleet of flying SHIELD helicarriers. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.7.5 — command a fleet of flying SHIELD helicarriers. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>

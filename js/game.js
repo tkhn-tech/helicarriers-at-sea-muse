@@ -1086,11 +1086,39 @@ function podDot(p) {
 function zoneLine(c) {
   // v1.4.1: zones as single-letter codes + numbers (R reactor, M
   // magazine, B bridge, D deck, E engines) — same readouts, no words.
+  // v1.7.5 damage roster (AF DamageRosterObject grammar, own data):
+  // per-pod %, fire burn-out ETAs, smoke height, capsize risk, and a
+  // sinking line (flood %, sink rate, ETA to the seabed). No repair
+  // timers: the game has no repair mechanic (only the debug heal) —
+  // the timers shown are the ones the game actually has (fire burn
+  // time, flood/sink progress). See the v1.7.5 build report.
   const z = c.zones;
-  const podLine = 'Pods ' + c.pods.map(podDot).join('');
+  const podLine = 'Pods ' + c.pods.map(podDot).join('') + ' <span style="color:#5f7d92">' +
+    c.pods.map((p, i) => `P${i + 1} ${p.alive ? Math.round(p.hp / 120 * 100) + '%' : '✕'}`).join(' ') + '</span>';
   const f = (k, label) => `<b>${label}</b> ${Math.round(z[k].hp / z[k].max * 100)}%`;
-  const fires = c.fires.map(f => `<span class="fire">🔥${f.zone.replace('pod:', 'pod ')}</span>`).join(' ');
-  return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${fires ? '<br>' + fires : ''}`;
+  const fires = c.fires.map(fl => {
+    const eta = c.fireEta(fl.zone);
+    // v1.7.5: no ETA once the zone is consumed (eta 0) — the fire
+    // keeps burning on the husk, so "~0s" would read as if it were
+    // about to go out. A live ETA only while HP remains.
+    const etaTxt = Number.isFinite(eta) && eta > 0 ? ` ~${Math.round(eta)}s` : '';
+    return `<span class="fire">🔥${fl.zone.replace('pod:', 'pod ')}${fl.secondary ? '²' : ''}${etaTxt}</span>`;
+  }).join(' ');
+  let extra = '';
+  if (c.smoke && (c.smoke.level > 0 || c.smoke.deployed)) {
+    extra += `<br><span class="smk">💨 smoke ${Math.round(c.smoke.height)}m` +
+      (c.smoke.deployed ? ` · screen ${Math.ceil(c.smoke.deployT)}s` : c.smoke.coolT > 0 ? ` · ${Math.ceil(c.smoke.coolT)}s` : '') + '</span>';
+  }
+  if (c.state === 'alive' && c.capsizeRisk > 0) {
+    extra += `<br><span class="risk">⚠ CAPSIZE RISK ${Math.round(c.capsizeRisk * 100)}%</span>`;
+  }
+  if (c.state === 'sinking') {
+    const eta = Math.max(0, Math.ceil((1 - Math.min(1, c.sinkT)) * (c._sinkDur || 30)));
+    extra += `<br><span class="sink">💀 SINKING ${Math.round(c.floodFrac * 100)}% flooded · ${c.sinkRate.toFixed(1)} m/s · ~${eta}s to seabed</span>`;
+  } else if (c.state === 'capsizing') {
+    extra += `<br><span class="sink">💀 CAPSIZING — listing ${Math.round(Math.abs(c.list) * 57.3)}°</span>`;
+  }
+  return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${fires ? '<br>' + fires : ''}${extra}`;
 }
 function carrierRowHTML(c, selectable) {
   const cls = 'carrierRow' + (G.selected === c ? ' sel' : '') + (c.state === 'gone' || c.state === 'rested' || c.state === 'sinking' ? ' dead' : '') + (G.camSpectate === c ? ' watch' : '');
@@ -1117,6 +1145,32 @@ function carrierRowHTML(c, selectable) {
     <div class="bar${hpCls}"><i style="width:${pct}%"></i></div>
     <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
   </div>`;
+}
+// v1.7.5: the event feed — ship events (sinking, capsize, secondary
+// fires) announced in the fleet panel, last 4 shown. Toasts stay gone
+// (v1.4.2); this is a persistent roster line, not a popup. The carrier
+// code calls it through ctx.noteEvent; probes pass a stub.
+function noteEvent(text) {
+  if (!G.events) G.events = [];
+  G.events.push({ t: G.time || 0, text });
+  if (G.events.length > 6) G.events.shift();
+  renderEvents();
+}
+function renderEvents() {
+  const el = $('eventFeed');
+  if (!el) return;
+  const evs = (G.events || []).slice(-4);
+  el.innerHTML = evs.map(e => `<div><span class="evT">${Math.floor(e.t / 60)}:${String(Math.floor(e.t % 60)).padStart(2, '0')}</span> ${e.text}</div>`).join('');
+}
+// v1.7.5: Smoke button state — ON while the selected carrier's screen
+// is deployed, dimmed while cooling down.
+function syncSmokeBtn() {
+  const el = $('btnSmoke');
+  if (!el) return;
+  const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
+  if (!carrier) { el.classList.remove('on'); el.style.opacity = ''; return; }
+  el.classList.toggle('on', !!carrier.smoke.deployed);
+  el.style.opacity = carrier.smoke.coolT > 0 && !carrier.smoke.deployed ? '0.45' : '';
 }
 function renderFleetPanels() {
   // v1.1.0: Hurricane v11.16 — the enemy roster panel is gone; enemies are
@@ -1662,7 +1716,7 @@ function makeCtx() {
     // v1.3.0 (E): a detonation near the tactical-camera target holds
     // the camera on the blast (see noteDetonation below).
     noteDetonation: (x, y, z, kind) => noteDetonation(x, y, z, kind),
-    msg, onCarrierLost: (c) => {
+    msg, noteEvent: (text) => noteEvent(text), onCarrierLost: (c) => {
       // v1.4.0 (item 7, touch spec §5.2 H1/H2): a carrier loss queues
       // exactly one buzz per carrier (guarded by _hapticBuzzed at
       // flush time) — enemy kill [30,50,60], own loss [25,40,25], so
@@ -2205,6 +2259,15 @@ function bindInput() {
     syncCapBtn(); renderFleetPanels();
   });
   $('btnRecall').addEventListener('click', () => { for (const c of G.playerFleet) if (c.wing) c.wing.recallAll(); msg('Wings recalled'); });
+  // v1.7.5: deploy the selected carrier's smokescreen (25 s screen,
+  // 60 s cooldown — see carrier.deploySmoke). Visual/state only: it
+  // does not block targeting. Enemy ships lay their own automatically
+  // when badly hurt (carrier.js smoke-state update).
+  $('btnSmoke').addEventListener('click', () => {
+    const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
+    if (!carrier) { msg('No live carrier to lay smoke from'); return; }
+    if (carrier.deploySmoke()) { noteEvent(`💨 ${carrier.name} lays a smokescreen`); syncSmokeBtn(); renderFleetPanels(); }
+  });
   $('btnTarget').addEventListener('click', () => {
     if (G.targetMode === 'nearest') {
       const alive = G.enemyFleet.filter(c => c.alive);
@@ -2553,6 +2616,7 @@ async function startGame() {
   G.playerFleet = spawnFleet('player', G.playerN, 2500, 0);
   G.enemyFleet = spawnFleet('enemy', G.enemyN, -2500, Math.PI);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
+  G.events = []; renderEvents(); // v1.7.5: fresh event feed each round
   // v1.7.0: one fire-control system per carrier (player and AI alike).
   // NOT in spawnFleet — the menu-demo 2v2 fleets stay gunless.
   for (const c of G.allCarriers) c.guns = new RailgunSystem(c);
@@ -2591,7 +2655,7 @@ async function startGame() {
   if (params.get('autostart') === '1' && G.enemyAI === 'auto') { /* enemy director runs anyway */ }
   if (!G._loopStarted) { G._loopStarted = true; requestAnimationFrame(loop); }
   // HUD refresh
-  setInterval(() => { if (G.started) { renderFleetPanels(); updateStatus(); updateTeleBox(); syncCapBtn(); } }, 500);
+  setInterval(() => { if (G.started) { renderFleetPanels(); updateStatus(); updateTeleBox(); syncCapBtn(); syncSmokeBtn(); } }, 500);
 }
 
 let lastT = performance.now();

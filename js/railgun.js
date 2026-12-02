@@ -243,10 +243,11 @@ export class HeavyRocket {
   _detonate() {
     const tgt = this.target;
     const ctx = this.ctx;
-    if (ctx.vfx) {
-      ctx.vfx.burst(this.x, this.y, this.z, 40, [1, 0.6, 0.2], 10, 6);
-      ctx.vfx.spawnSprite(this.x, this.y, this.z, 0.8, 26, 26, 2, 0xff8c2e, 0.9);
-    }
+    // v1.7.5 tier 2: the heavy rocket lands as a HEAVY explosion
+    // (heavyBlast — bigger than a railgun slug's tier-1 hit, smaller
+    // than a magazine detonation), not the old burst + sprite.
+    // szF 3 puts the fireball at ~40 m across the 70 m blast.
+    if (ctx.vfx) ctx.vfx.heavyBlast(this.x, this.y, this.z, 3);
     if (ctx.audio) ctx.audio.boom(true);
     if (ctx.noteDetonation) ctx.noteDetonation(this.x, this.y, this.z, 'rocket');
     if (!tgt || !tgt.alive) { this.alive = false; return; }
@@ -281,6 +282,11 @@ export class HeavyRocket {
       tgt.damage(dmg, bx, bz, true, ctx, { zone: 'deck', quiet: true, blastKey });
     }
     this.lastBlast = { target: tgt.name, bx: +bx.toFixed(1), bz: +bz.toFixed(1), hits };
+    // v1.7.5 tier-2 consequence: the blast is AREA damage (every zone
+    // in the 70 m radius takes falloff damage — the hits above) with
+    // ONE shared neighbour shove (blastKey), vs a railgun slug's
+    // tier-1 single-zone hit. The fires come from damage() itself
+    // (any zone hit >= 8 ignites), so no extra ignite is needed here.
     // Report the blast back to the owning system (probe accounting:
     // interception rate = intercepted / rocketsFired, blast rate =
     // blasts / rocketsFired). The rocket is filtered out of G.missiles
