@@ -3037,7 +3037,7 @@ export class Helicarrier {
         if (outcome === 'shatter') {
           if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, bowCrumple: true });
           else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, midshipCut: true }); // v1.6.6: flat shatter 3 cuts -> 2 (3 sections, consistent with the nose-down shatter's 2 cuts + bow crumple)
-          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, mode: 'diagonal' });
+          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, mode: 'diagonal' }); // v1.7.6: side shatter 3 sections max like the other two branches — the diagonal branch re-applied the detonation energy ladder (E = 2.2 + frag*0.5 crossed 3.8) and cut a 4th section from the same impact; the impact energy is already spent in the intact/partial/shatter decision
         }
         else this.breakUp(ctx, 'water impact', { cuts: 1, energy: 1.4, impactVx: ivx, impactVz: ivz });
         return;
@@ -3243,16 +3243,38 @@ export class Helicarrier {
     // v1.6.6 rebalance: a normal battle-speed detonation (energy
     // ~2.8-3.2) splits the hull into 3 big sections (2 cuts), not 4-5;
     // 4 sections only above 3.8, 5 only above 5.0, 6 only above 6.5.
-    // Piece count and pulverisation now escalate together (see D7
-    // below), so the most violent kills — and only those — get both
-    // many pieces and a debris cloud.
+    // v1.7.6 ladder move: the wild-detonation band measured in live
+    // combat (E 4.12-4.77, ordinary 40-dmg hits at 13 m/s and 438-550 m)
+    // sat ABOVE the old 3.8 step, so ordinary wild detonations cut 4
+    // solid sections even with pulverisation gated off (E < 6.0). The
+    // whole ladder shifts up so the ordinary wild band stays at 2 cuts
+    // (3 sections): 4 sections only above 5.0, 5 only above 6.5, 6 only
+    // above 8.0. Head-on collision detonations (E 7.71-9.06) still cut
+    // 4-5 (5-6 sections) and pulverise (gate 6.0, unchanged). A wild
+    // kill violent enough to cross 5.0 still cuts 4 — the ladder is
+    // energy-driven, not capped; the 5.0 step sits 0.23 above the
+    // measured ordinary-wild max (4.77), and the E 9.13 wild outlier
+    // still reaches the top step. Piece count and pulverisation now
+    // escalate together (see D7 below), so the most violent kills —
+    // and only those — get both many pieces and a debris cloud.
     let nCuts = 1;
     if (energy > 1.8) nCuts = 2;
-    if (energy > 3.8) nCuts = 3;
-    if (energy > 5.0) nCuts = 4;
-    if (energy > 6.5) nCuts = 5;
+    if (energy > 5.0) nCuts = 3;
+    if (energy > 6.5) nCuts = 4;
+    if (energy > 8.0) nCuts = 5;
     if (opts.cuts) nCuts = opts.cuts;
     nCuts = Math.max(1, Math.min(5, nCuts));
+    // v1.7.6: an assembly already shed in this fall/descent counts as
+    // one of the breakup's pieces, so the remaining hull breaks into
+    // one fewer section (min 1 cut — a breakup still breaks apart).
+    // Without this, the routine path was 3 shatter sections + 1 pod
+    // already torn off in the descent = 4 pieces for ordinary battle
+    // damage (baseline: 8 of 37 kills). The shed assembly is still a
+    // real, separate fracture event (R11/D9 gates untouched); the
+    // breakup just does not cut a fresh section for it as well. Read
+    // here, inside breakUp(), before the update loop can re-arm
+    // _descentTearDone once breakState is set.
+    if (this._fallTearDone || this._descentTearDone) nCuts = Math.max(1, nCuts - 1);
     const hitAlong = Math.max(-1, Math.min(1, -hit.lz / (CARRIER_LEN / 2))); // +1 = bow
     // First cut: through the hit for a detonation; for a slow kill
     // (structural/fire) half the time the tear starts at the WEAKEST
@@ -3361,6 +3383,19 @@ export class Helicarrier {
     // centre segment (probes). A pulverised segment is not a piece
     // at all: it becomes a debris burst + a few large remnants at
     // its release time (see _separatePiece).
+    // v1.7.6 gate raise (Nicholas, 2026-12-03): both thresholds to
+    // 6.0. Measured bands — protocol detonations 2.9-3.43, wild
+    // detonations at combat speed/altitude up to 4.65, head-on
+    // collision detonations 7.71-9.06. At 6.0 the wild regime never
+    // pulverises (1.35 headroom above the wild max) while collisions
+    // still pulverise hit + centre (1.71 headroom below the
+    // collision min). Both gates move together: a centre gate left
+    // v1.7.6 ladder move (Nicholas, 2026-12-03): the cut ladder moved
+    // with the gate — 3 cuts above 5.0 (was 3.8), 4 above 6.5 (was
+    // 5.0), 5 above 8.0 (was 6.5) — so an ordinary wild detonation
+    // (E 4.12-4.77) now cuts 2 (3 solid sections) instead of 3 (4
+    // sections). A wild kill violent enough to cross 5.0 still cuts
+    // 4; the ladder stays energy-driven, not capped.
     let hitSeg = 0;
     for (let i = 1; i < segments.length; i++) {
       if (Math.abs(segments[i].centre - cutOff) < Math.abs(segments[hitSeg].centre - cutOff)) hitSeg = i;
@@ -3370,7 +3405,7 @@ export class Helicarrier {
       const containsHit = seg.lo <= cutOff && seg.hi >= cutOff;
       const isCentre = Math.abs(seg.centre) < 60;
       if (mode === 'pulverised') seg.pulverised = isCentre || containsHit;
-      else if (reason === 'detonation') seg.pulverised = (i === hitSeg && energy >= 3.8) || (isCentre && energy >= 5.0);
+      else if (reason === 'detonation') seg.pulverised = (i === hitSeg && energy >= 6.0) || (isCentre && energy >= 6.0);
       else seg.pulverised = false;
     }
     // v1.5.0 D2 longitudinal deck split: the deck unzips along the
@@ -3480,15 +3515,23 @@ export class Helicarrier {
     // tumbling rigid body (see _spawnAssemblyPiece). Island: when the
     // hit is near the island (lz 47..98) or the bridge is dead. Pod:
     // the most-damaged dead pod on the hit side, if any.
+    // v1.7.6: plan tear-offs (island shear / pod rip during the
+    // breakup) are blast-driven — only a detonation's blast shears
+    // assemblies off the breaking hull. In water/fire/structural
+    // breakups the assemblies stay with their sections: the sections
+    // ARE the pieces, and a second assembly on top of them was
+    // stacking two fractures from one impact (baseline: up to 2 extra
+    // pieces on a 3-section shatter). Detonation breakups keep the
+    // tear-offs — the blast is a separate energy source from the fall.
     const tearoffs = [];
     const islHit = hit.lz >= 40 && hit.lz <= 105;
-    if (islHit || this.zones.bridge.hp <= 0) {
+    if (reason === 'detonation' && (islHit || this.zones.bridge.hp <= 0)) {
       if (killKind === 'reactor' || killKind === 'magazine' || rng() < 0.5) {
         tearoffs.push({ at: releaseStart + 0.3 + rng() * 0.5, kind: 'island', fired: false });
       }
     }
     const deadPods = this.pods.map((p, i) => ({ p, i })).filter(o => !o.p.alive);
-    if (deadPods.length && rng() < 0.6) {
+    if (reason === 'detonation' && deadPods.length && rng() < 0.6) {
       const dp = deadPods[Math.floor(rng() * deadPods.length)];
       tearoffs.push({ at: releaseStart + 0.1 + rng() * 0.4, kind: 'pod', podIdx: dp.i, fired: false });
     }
