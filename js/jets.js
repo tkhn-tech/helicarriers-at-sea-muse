@@ -438,18 +438,44 @@ export class FighterJet {
   // v1.3.0 (J) deck coupling: a jet sitting on the deck rides it. Called
   // from update() for deck/taxi/rearm jets — the carrier's climb/descent
   // and motion carry the jet, so it never clips through a moving deck.
+  // v1.7.7: a deck jet rides the carrier while she is alive OR FALLING
+  // (freefall — the jet is a solid object on a falling solid object, so
+  // it follows the deck's list, tilt, descent and freefall; in the
+  // ship's frame the effective gravity is near zero, so it stays put
+  // instead of sliding). Once she breaks up, deck jets transfer to
+  // their piece (handleCarrierBreakup); once she is sinking/gone, the
+  // slide-off path (handleCarrierSinking) has already taken them.
   rideDeck() {
     const d = this.deckLocal;
-    if (!d || !d.carrier || !d.carrier.alive) return;
-    const p = d.carrier.deckPoint(d.lx, d.lz);
+    if (!d || !d.carrier) return;
+    const c = d.carrier;
+    if (c.state !== 'alive' && c.state !== 'falling') return;
+    const p = c.deckPoint(d.lx, d.lz);
     this.x = p.x; this.y = p.y + 2.4; this.z = p.z;
-    this.heading = d.carrier.heading; this.pitch = d.carrier.pitch; this.roll = d.carrier.roll;
-    this.vx = d.carrier.vx; this.vy = d.carrier.vy || 0; this.vz = d.carrier.vz;
+    this.heading = c.heading; this.pitch = c.pitch; this.roll = c.roll;
+    this.vx = c.vx; this.vy = c.vy || 0; this.vz = c.vz;
+  }
+  // v1.7.7: transfer a deck jet to the breakup piece carrying its deck
+  // position. The jet becomes a solid object on a falling solid piece:
+  // its position/orientation follow the piece's group every frame
+  // (pieceRide branch in update), and when the piece leaves 'falling'
+  // (hits the water) the jet goes down with it. `wreck` marks a jet
+  // that was already counted lost (a trap flight that crashed into the
+  // deck) — it sinks with the piece instead of crashing again.
+  transferToPiece(piece, ctx) {
+    if (!piece || !piece.group) return false;
+    piece.group.updateMatrixWorld(true);
+    const local = piece.group.worldToLocal(new THREE.Vector3(this.x, this.y, this.z));
+    this.pieceRide = { piece, lx: local.x, ly: local.y, lz: local.z, wreck: this.state === 'carrierCrash' };
+    this.deckLocal = null;
+    this.carrierCrashCarrier = null; this.carrierCrashLocal = null;
+    this.state = 'pieceRide';
+    return true;
   }
   // v1.3.0 (B): apply damage to one jet zone. Returns 'lost' (zone just
   // destroyed), 'spinout' (dying rule met), 'fire' (fuel ignited) or null.
   damageZone(amount, zoneKey, source, ctx) {
-    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(this.state)) return null;
+    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(this.state)) return null; // v1.7.7: a jet riding a piece takes no further damage — it goes down with the piece
     const z = this.zones[zoneKey] || this.zones.fuselage;
     const key = this.zones[zoneKey] ? zoneKey : 'fuselage';
     const mult = this.zoneMult[key] || 1;
@@ -499,7 +525,7 @@ export class FighterJet {
   // nose-down bias, lift scale ~0.15 — the jet tumbles down and only
   // becomes a crash when it reaches the sea (update()).
   startSpinOut(ctx, reason) {
-    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(this.state)) return;
+    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(this.state)) return; // v1.7.7: pieceRide jets neither spin out, slide off, nor crash into a carrier
     this.state = 'spinout';
     this.spinOut = true;
     this.spinT = 0;
@@ -643,7 +669,7 @@ export class FighterJet {
   // the slide, the fall and the sinking that follow are the visible
   // loss, not further losses.
   startSlideOff(carrier, ctx) {
-    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(this.state)) return;
+    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(this.state)) return; // v1.7.7: pieceRide jets neither spin out, slide off, nor crash into a carrier
     this.state = 'slideoff'; this.slideT = 0; this.slideCarrier = carrier;
     this.vx = 0; this.vy = 0; this.vz = 0;
     if (this.wing) this.wing.onJetLost(this);
@@ -654,7 +680,7 @@ export class FighterJet {
   // impact point and rides the wreck down. Loss counted once here.
   // Cost: 50 particles + 1 sprite, both pool-guarded.
   crashIntoCarrier(carrier, ctx) {
-    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(this.state)) return;
+    if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(this.state)) return; // v1.7.7: pieceRide jets neither spin out, slide off, nor crash into a carrier
     this.state = 'carrierCrash'; this.carrierCrashT = 0;
     this.carrierCrashCarrier = carrier;
     const l = carrier.localFromWorld(this.x, this.z);
@@ -834,6 +860,37 @@ export class FighterJet {
     if (this.state === 'sinking' || this.state === 'deck' || this.state === 'rearm') {
       // v1.3.0 (J): parked / rearming jets ride the deck.
       if (this.state !== 'sinking') this.rideDeck();
+      this.syncModel(); return;
+    }
+    // v1.7.7: a deck jet riding a breakup piece — a solid object on a
+    // falling solid piece. Position/orientation follow the piece's live
+    // group (not the carrier, which no longer exists as a whole); the
+    // piece's own velocity carries the jet, so it falls WITH the deck
+    // instead of hovering where the deck used to be. When the piece
+    // leaves 'falling' (hits the water), the jet goes down with it: a
+    // live jet crashes (counted, then sinks as wreckage); a jet that
+    // was already a wreck sinks with the piece.
+    if (this.state === 'pieceRide') {
+      const pr = this.pieceRide;
+      if (!pr || !pr.piece || !pr.piece.group) {
+        this.state = 'crashed'; this.crashT = 0; this.crashReason = 'deck piece gone';
+        this.vy = Math.min(this.vy || 0, -2);
+        this.syncModel(); return;
+      }
+      const piece = pr.piece;
+      piece.group.updateMatrixWorld(true);
+      const p = piece.group.localToWorld(new THREE.Vector3(pr.lx, pr.ly, pr.lz));
+      this.x = p.x; this.y = p.y; this.z = p.z;
+      this.heading = piece.heading; this.pitch = piece.pitch; this.roll = piece.roll;
+      this.vx = piece.vx || 0; this.vy = piece.vy || 0; this.vz = piece.vz || 0;
+      if (piece.state !== 'falling') {
+        this.pieceRide = null;
+        if (pr.wreck) {
+          this.state = 'sinking'; this.sinkT = 0; this.bubT = 0;
+        } else {
+          this.crash('went down with the deck piece', ctx);
+        }
+      }
       this.syncModel(); return;
     }
     // v1.5.0 R5: slide down the tilting deck (Hurricane updateSlideOff
@@ -1129,7 +1186,7 @@ export class AirSquadron {
       for (const sq of c.wing.squadrons) {
         if (!['ingress', 'attack'].includes(sq.state) || sq.loadout === 'cap') continue;
         for (const j of sq.jets) {
-          if (['crashed', 'sinking', 'spinout'].includes(j.state)) continue;
+          if (['crashed', 'sinking', 'spinout', 'pieceRide'].includes(j.state)) continue; // v1.7.7
           let dOwn = 1e18;
           for (const o of carriers) {
             if (o.side !== own || !o.alive) continue;
@@ -1155,7 +1212,7 @@ export class AirSquadron {
       if (c.side === this.wing.side || !c.wing) continue;
       for (const sq of c.wing.squadrons) {
         if (!['ingress', 'attack'].includes(sq.state) || sq.loadout === 'cap') continue;
-        for (const j of sq.jets) if (!['crashed', 'sinking', 'spinout'].includes(j.state)) foes.push({ j, sq });
+        for (const j of sq.jets) if (!['crashed', 'sinking', 'spinout', 'pieceRide'].includes(j.state)) foes.push({ j, sq }); // v1.7.7
       }
     }
     if (!foes.length) return;
@@ -1218,7 +1275,7 @@ export class AirSquadron {
     // v1.3.0 (B): a spinning-out jet is as dead as a crashed one for
     // sortie purposes — the wingman takes the lead, and a squadron with
     // no live jets aborts. Spin-out jets are never steered.
-    const _down = j => ['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(j.state);
+    const _down = j => ['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state); // v1.7.7
     if (_down(this.leader) &&
         ! _down(this.wingman)) {
       this.jets.reverse();
@@ -1815,30 +1872,143 @@ export class AirWing {
     this.squadrons = this.squadrons.filter(s => s !== sq);
     sq.state = 'rtb'; sq.t = 0; sq.patLeg = 0;
   }
+  // v1.7.7: the carrier is FALLING (freefall, intact). Deck jets RIDE
+  // her down — they are solid objects on a falling solid object, so
+  // they keep their deck position and follow the deck's list, tilt and
+  // descent via rideDeck (which now runs while the carrier is
+  // 'falling'). They do NOT slide off: in freefall the effective
+  // gravity in the ship's frame is near zero, so there is nothing to
+  // slide them. Parked jets that were never placed get put on the
+  // falling deck first (spread along the deck like a parked row —
+  // j.id, not the per-squadron index, so the four jets take four
+  // distinct spots) and ride from there. A flight on final still
+  // crashes INTO the deck and rides the wreck down (Hurricane
+  // crashIntoCarrier — the carrierCrash branch follows the falling
+  // deck via deckPoint). Squadron state still resets to deckReady so
+  // a recovered carrier can launch again.
   handleCarrierFalling(ctx) {
     for (const s of this.squadrons) {
       if (['deckReady', 'rearm', 'taxi', 'catapult', 'launchQueued'].includes(s.state)) {
-        // v1.5.0 R5 (Part 1 handoff): jets on the deck go down with the
-        // ship — but they SLIDE off the tilting deck (Hurricane
-        // startSlideOff) instead of crash()ing in place, when they
-        // actually have a deck position (deckLocal). Parked jets that
-        // were never placed (fresh deckReady at round start) have no
-        // deck position to slide from; they still crash() in place,
-        // counted and announced as before.
         s.jets.forEach(j => {
-          if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(j.state)) return;
+          if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) return;
+          if (!j.deckLocal) {
+            const slot = j.id % 4;
+            j.placeOnDeck(this.carrier, (slot - 1.5) * 14, -120 + slot * 80);
+          }
+        });
+        s.state = 'deckReady';
+        s.queuedLoadout = null; s.queuedTarget = null;
+      } else if (s.state === 'trap') {
+        // A flight on final to a falling deck does NOT trap — it
+        // crashes INTO the deck and rides the wreck down (Hurricane
+        // crashIntoCarrier).
+        s.jets.forEach(j => { if (!['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) j.crashIntoCarrier(this.carrier, ctx); });
+        s.state = 'lost'; s.t = 0; s.target = null;
+      } else if (s.state === 'rtb') {
+        s.state = 'divert'; s.t = 0;
+      }
+    }
+  }
+  // v1.7.7: the carrier is BREAKING UP (first release). Every deck jet
+  // goes with the deck piece it was on — it transfers to that piece
+  // (transferToPiece) and rides it down, crashing/sinking with it.
+  // The lookup is by d-units (d = -lz): the plan segments partition
+  // the hull in d, so the jet's segment is the one with lo <= -lz <=
+  // hi. Three exceptions: (a) the CRIPPLED CORE segment (plan.coreIdx)
+  // stays as the intact carrier group — jets on it keep riding the
+  // group via rideDeck, they do not transfer to a held piece that is
+  // about to be removed; (b) a PULVERISED segment has no piece — the
+  // deck under the jet is gone, so it crashes in place; (c) a jet over
+  // a destroyed gap (no segment covers its d) also crashes. A flight
+  // on final crashes into the deck and then transfers to the piece
+  // under its impact point, the same as a deck jet. Called from
+  // updateBreakup AFTER the held pieces are built and shown, so every
+  // segment has a _heldPiece to transfer to.
+  handleCarrierBreakup(ctx) {
+    const carrier = this.carrier;
+    const plan = carrier._breakPlan;
+    if (!plan) { this.handleCarrierFalling(ctx); return; }
+    const segFor = (lz) => {
+      const d = -lz;
+      return plan.segments.find(sg => !sg.pulverised && d >= sg.lo && d <= sg.hi) || null;
+    };
+    // v1.7.7 (item 2 fix): the piece carrying a segment is its HELD
+    // piece while it is still attached — but the segment that triggered
+    // the first release has ALREADY let go by the time this runs (its
+    // _heldPiece is null and its piece is a free piece in
+    // carrier.pieces). A jet over that segment must transfer to the
+    // released piece, not crash: the deck under it is not destroyed,
+    // it just already let go. Only a jet with genuinely no piece
+    // (no segment covers it) crashes. Assembly pieces (island/pod)
+    // carry an assembly tag; hull sections do not, so the lookup
+    // matches hull sections only.
+    const pieceFor = (seg) => {
+      if (!seg) return null;
+      if (seg._heldPiece) return seg._heldPiece;
+      return carrier.pieces.find(p => !p.assembly && p.segLo === seg.lo && p.segHi === seg.hi) || null;
+    };
+    const transferJet = (j) => {
+      if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) return;
+      if (!j.deckLocal) {
+        const slot = j.id % 4;
+        j.placeOnDeck(carrier, (slot - 1.5) * 14, -120 + slot * 80);
+      }
+      // The segment under the jet's CURRENT position (not its parked
+      // deckLocal — a catapulting jet has moved along the deck since
+      // it was parked, and its piece is the one under it now).
+      const cur = carrier.localFromWorld(j.x, j.z);
+      const seg = segFor(cur.lz);
+      if (!seg) {
+        j.crash('deck destroyed under ' + carrier.name, ctx);
+        return;
+      }
+      if (plan.segments.indexOf(seg) === plan.coreIdx) return; // core: keeps riding the group
+      const piece = pieceFor(seg);
+      if (!piece) {
+        j.crash('deck destroyed under ' + carrier.name, ctx);
+        return;
+      }
+      j.transferToPiece(piece, ctx);
+    };
+    for (const s of this.squadrons) {
+      if (['deckReady', 'rearm', 'taxi', 'catapult', 'launchQueued'].includes(s.state)) {
+        s.jets.forEach(j => transferJet(j));
+        s.state = 'deckReady';
+        s.queuedLoadout = null; s.queuedTarget = null;
+      } else if (s.state === 'trap') {
+        s.jets.forEach(j => {
+          if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) return;
+          j.crashIntoCarrier(carrier, ctx);
+          // The wreck anchors to the deck at the impact point — now
+          // transfer that anchor to the piece under the impact point
+          // (held or already released — see pieceFor above).
+          const seg = segFor(j.carrierCrashLocal ? j.carrierCrashLocal.lz : 0);
+          if (seg && plan.segments.indexOf(seg) !== plan.coreIdx) {
+            const piece = pieceFor(seg);
+            if (piece) j.transferToPiece(piece, ctx);
+          }
+        });
+        s.state = 'lost'; s.t = 0; s.target = null;
+      } else if (s.state === 'rtb') {
+        s.state = 'divert'; s.t = 0;
+      }
+    }
+  }
+  // v1.7.7: the carrier is SINKING or CAPSIZING (water). The old
+  // v1.5.0 R5 behaviour, unchanged — Hurricane parity: deck jets SLIDE
+  // off the tilting deck (startSlideOff) instead of crash()ing in
+  // place, when they have a deck position; never-placed parked jets
+  // are put on the deck first, then crash as before (the jet goes down
+  // with the ship and the slick lands at the wreck, not the origin).
+  // A flight on final crashes INTO the sinking deck and rides the
+  // wreck down.
+  handleCarrierSinking(ctx) {
+    for (const s of this.squadrons) {
+      if (['deckReady', 'rearm', 'taxi', 'catapult', 'launchQueued'].includes(s.state)) {
+        s.jets.forEach(j => {
+          if (['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) return;
           if (j.deckLocal) j.startSlideOff(this.carrier, ctx);
           else {
-            // v1.6.7: a never-placed parked jet has no deck position —
-            // its x/y/z are the (0,0,0) constructor defaults, so
-            // crash()ing in place sank it at the map origin and left
-            // its oil slick ~1,500 m from the wreck (16 slicks
-            // clustered at the origin in a 4v4 kill-all). Put it on
-            // the falling deck first (spread along the deck like a
-            // parked row — j.id, not the per-squadron index, so the
-            // four jets take four distinct spots), then crash as
-            // before — the jet goes down with the ship and the slick
-            // lands at the wreck.
             const slot = j.id % 4;
             const p = this.carrier.deckPoint((slot - 1.5) * 14, -120 + slot * 80);
             j.x = p.x; j.y = p.y + 2.4; j.z = p.z;
@@ -1848,17 +2018,13 @@ export class AirWing {
         s.state = 'deckReady';
         s.queuedLoadout = null; s.queuedTarget = null;
       } else if (s.state === 'trap') {
-        // v1.5.0 R5: a flight on final to a sinking deck does NOT trap
-        // — it crashes INTO the deck and rides the wreck down
-        // (Hurricane crashIntoCarrier).
-        s.jets.forEach(j => { if (!['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(j.state)) j.crashIntoCarrier(this.carrier, ctx); });
+        s.jets.forEach(j => { if (!['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash', 'pieceRide'].includes(j.state)) j.crashIntoCarrier(this.carrier, ctx); });
         s.state = 'lost'; s.t = 0; s.target = null;
       } else if (s.state === 'rtb') {
         s.state = 'divert'; s.t = 0;
       }
     }
   }
-  handleCarrierSinking(ctx) { this.handleCarrierFalling(ctx); }
   update(dt, ctx) {
     for (const s of this.squadrons.slice()) s.update(dt, ctx);
     // Fire queued launches once the catapult is clear. If the launch no

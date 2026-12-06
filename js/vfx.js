@@ -45,6 +45,25 @@ import * as THREE from 'three';
 
 export const P_MAX = 2400; // v1.6.8: raised from 1600 — the 8v8 demand probe pinned even a 6000 cap (unbounded: pre-existing detonation/fire/sinking smoke emitters spawn unguarded, vfx.js:28-35, and fill any pool during a 16-kill burst). 2400 is the 6v6-proven value (session-3 measured a 2277 peak there); saturation during a full 8v8 kill-all burst stays graceful by design (round-robin steal), sprites peak 123/420.
 export const S_MAX = 420;
+// v1.7.7: PRIORITY RESERVE. The audit's gap #5 is that the pool
+// saturates 2400/2400 at the biggest explosion — the exact moment the
+// player watches, the fireball's own particles get stolen by ambient
+// emitters. Raising the cap alone does not fix it (the v1.6.8 demand
+// probe pinned even a 6000 cap, because unguarded emitters fill any
+// pool). So the pool is now PRIORITISED: 400 particle slots and 40
+// sprite slots are RESERVED for priority effects (T2/T3, fire columns,
+// smokescreen, hit flashes). A non-priority spawn is DROPPED (not
+// written) once the live count reaches cap − reserve; a priority spawn
+// always writes and may use the whole pool. The reserve is a floor for
+// combat feedback, not a ceiling — two simultaneous T3s can still use
+// all 2400. Ambient emitters (downwash, bubbles, venting, shedding,
+// hurt/fire smoke, embers) are non-priority and yield first.
+export const P_RESERVE = 400;
+export const S_RESERVE = 40;
+// v1.7.7: a dropped sprite spawn returns this stub, not null — callers
+// that set .vy/.vx/.vz on the return value (fire smoke, hurt smoke)
+// keep working when their puff is dropped under pool pressure.
+const _dropStub = { vx: 0, vy: 0, vz: 0 };
 
 function makeSoftTexture() {
   const c = document.createElement('canvas'); c.width = c.height = 64;
@@ -238,7 +257,11 @@ export class VFX {
   // for threshold guards.
   liveParticles() { return this._pLive.length; }
   liveSprites() { return this._sLive.length; }
-  spawnParticle(x, y, z, vx, vy, vz, life, r, g, b, grav = 0) {
+  spawnParticle(x, y, z, vx, vy, vz, life, r, g, b, grav = 0, pri = false) {
+    // v1.7.7: non-priority spawns are dropped once the live count
+    // reaches the reserve boundary — ambient emitters yield to combat
+    // feedback. Priority spawns always write.
+    if (!pri && this._pLive.length >= P_MAX - P_RESERVE) return;
     const idx = this.pCursor;
     const p = this.parts[idx];
     this.pCursor = (idx + 1) % P_MAX;
@@ -247,15 +270,18 @@ export class VFX {
     p.vx = vx; p.vy = vy; p.vz = vz; p.r = r; p.g = g; p.b = b; p.grav = grav;
     if (!wasLive) { this._pPos[idx] = this._pLive.length; this._pLive.push(idx); }
   }
-  burst(x, y, z, n, col, spd, up) {
+  burst(x, y, z, n, col, spd, up, pri = false) {
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2, e = (Math.random() - 0.3) * Math.PI;
       const s = spd * (0.4 + Math.random() * 0.8);
       this.spawnParticle(x, y, z, Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + up, Math.sin(a) * Math.cos(e) * s,
-        0.6 + Math.random() * 0.7, col[0], col[1], col[2], -3);
+        0.6 + Math.random() * 0.7, col[0], col[1], col[2], -3, pri);
     }
   }
-  spawnSprite(x, y, z, life, sx, sy, grow, color, opacity) {
+  spawnSprite(x, y, z, life, sx, sy, grow, color, opacity, pri = false) {
+    // v1.7.7: same reserve rule as particles; a dropped spawn returns
+    // the stub (see _dropStub) so callers setting .vy keep working.
+    if (!pri && this._sLive.length >= S_MAX - S_RESERVE) return _dropStub;
     const idx = this.spCursor;
     const s = this.spritePool[idx];
     this.spCursor = (idx + 1) % S_MAX;
@@ -357,25 +383,38 @@ export class VFX {
     }
   }
   // Hurricane magazineSecondary (L3231) rescaled: szF = len/42 ≈ 7.9 for 333 m.
+  // v1.7.7: STRUCTURED fireball (audit gap #6 — T3 read as a whole-frame
+  // orange fog). The old T3 was one huge orange sprite + a boomLight at
+  // intensity 14, range 900, which tinted everything orange and left no
+  // readable shape. Now: a bright white-yellow CORE (the heart of the
+  // blast), a deeper-orange main fireball (slightly smaller, so the core
+  // reads), a wide faint RIM (the fireball's edge), and a debris burst —
+  // and the boomLight is tamed to 8, so it lights the ships instead of
+  // washing the frame. All priority (the reserve exists for this).
   magazineSecondary(x, y, z, szF) {
     this.boomLight.position.set(x, y, z);
-    this.boomLight.intensity = 14;
-    this.spawnSprite(x, y, z, 0.5, 14, 14, 0, 0xffffff, 1);
-    const fb = this.spawnSprite(x, y, z, 0.9, 20 * szF, 20 * szF, 2, 0xff7a1e, 0.95); fb.vy = 4;
-    this.spawnSprite(x, y, z, 0.6, 8 * szF, 8 * szF, 8, 0xffd27a, 0.8);
-    this.burst(x, y, z, Math.min(100, Math.round(80 * szF)), [1, 0.8, 0.4], 9, 6);
-    this.burst(x, y, z, Math.min(80, Math.round(50 * szF)), [1, 0.5, 0.1], 10, 7);
-    this.burst(x, y, z, Math.min(60, Math.round(30 * szF)), [0.2, 0.2, 0.2], 5, 3);
+    this.boomLight.intensity = 8;
+    this.spawnSprite(x, y, z, 0.5, 14, 14, 0, 0xffffff, 1, true);
+    const core = this.spawnSprite(x, y, z, 0.35, 10 * szF, 10 * szF, 4, 0xfff2c0, 1, true); core.vy = 3;
+    const fb = this.spawnSprite(x, y, z, 0.9, 18 * szF, 18 * szF, 2, 0xff5a10, 0.9, true); fb.vy = 4;
+    const rim = this.spawnSprite(x, y, z, 0.7, 24 * szF, 24 * szF, 1.5, 0xff3d00, 0.5, true); rim.vy = 2;
+    this.spawnSprite(x, y, z, 0.6, 8 * szF, 8 * szF, 8, 0xffd27a, 0.8, true);
+    this.burst(x, y, z, Math.min(100, Math.round(80 * szF)), [1, 0.8, 0.4], 9, 6, true);
+    this.burst(x, y, z, Math.min(80, Math.round(50 * szF)), [1, 0.5, 0.1], 10, 7, true);
+    this.burst(x, y, z, Math.min(80, Math.round(30 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
     // v1.6.0 mass discipline (27 Nov): a magazine detonation on a
     // 120,000 t ship is a tremor, not a jolt (was +14).
     this.shake = Math.min(18, this.shake + 5);
   }
+  // v1.7.7: hit flashes are priority — a hit the player watches must
+  // always render, even under pool pressure (the reserve exists for
+  // combat feedback, and a hit is the smallest unit of it).
   hitFX(x, y, z, dmg, szF, magHit) {
     const fbSize = Math.max((6 + dmg * 0.35) * szF, magHit ? 10 * szF : 0);
-    this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 3, 0xff8c2e, 0.9);
-    this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 6, 0xffe0a0, 0.7);
-    this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4);
-    this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3);
+    this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 3, 0xff8c2e, 0.9, true);
+    this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 6, 0xffe0a0, 0.7, true);
+    this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4, true);
+    this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3, true);
     // v1.7.5: dark-smoke growth 1.5 -> 0.15. At 1.5/s compounding the
     // 79 m puff grew to ~2,500 m across over its 2.5 s life — a giant
     // black ball wrapping the ship (measured 2,503.8 m on a mature
@@ -400,20 +439,28 @@ export class VFX {
   // a hit, smaller than a magazine. Its consequences live with the
   // callers: a rocket blast is area damage across zones with one
   // shared neighbour shove; a reactor detonation breaks the ship.
-  // Pool-guarded like the v1.5 emitters.
+  // v1.7.7: priority (the reserve protects it), not pool-guarded.
+  // v1.7.7: TIER 2 — more fire, less dark/muddy smoke (audit gap #6).
+  // The old T2 spawned its tall dark column at FULL size in the same
+  // frame as the fireball, so it read smoke-first (muddy). Now the
+  // fire leads: a bigger, brighter, longer fireball with a hot core,
+  // and the dark column starts SMALL and grows into itself over its
+  // life (fire first, smoke after). All priority; the old pool guard
+  // that skipped the whole blast under pressure is gone — the reserve
+  // is what protects it now.
   heavyBlast(x, y, z, szF) {
-    if (this.liveParticles() > 1200 || this.liveSprites() > 300) return;
-    this.spawnSprite(x, y, z, 0.4, 10 * szF, 10 * szF, 2, 0xffffff, 1);
-    const fb = this.spawnSprite(x, y, z, 0.8, 14 * szF, 14 * szF, 2.5, 0xff7a1e, 0.95); fb.vy = 5;
-    this.spawnSprite(x, y, z, 1.0, 6 * szF, 6 * szF, 4, 0xffd27a, 0.8);
+    this.spawnSprite(x, y, z, 0.4, 10 * szF, 10 * szF, 2, 0xffffff, 1, true);
+    const fb = this.spawnSprite(x, y, z, 1.0, 16 * szF, 16 * szF, 2.5, 0xff6a1e, 0.95, true); fb.vy = 5;
+    this.spawnSprite(x, y, z, 0.5, 8 * szF, 8 * szF, 4, 0xffe0a0, 0.95, true);
     // The tall column: dark smoke that rises clear of the fireball
-    // (vy 6, 3 s life) — the tier-2 signature at a glance.
-    const col = this.spawnSprite(x, y, z, 3.0, 9 * szF, 16 * szF, 0.6, 0x1a1a1a, 0.6); col.vy = 6;
-    this.burst(x, y, z, Math.min(70, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6);
-    this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7);
-    this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3);
+    // (vy 6, 3 s life) — the tier-2 signature at a glance. Starts
+    // small and grows (was full-size at birth, which read muddy).
+    const col = this.spawnSprite(x, y, z, 3.0, 5 * szF, 8 * szF, 1.2, 0x1a1a1a, 0.45, true); col.vy = 6;
+    this.burst(x, y, z, Math.min(80, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6, true);
+    this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7, true);
+    this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
     this.boomLight.position.set(x, y, z);
-    this.boomLight.intensity = 10;
+    this.boomLight.intensity = 7;
     this.shake = Math.min(18, this.shake + 4);
   }
   splash(x, y, z, speed) {

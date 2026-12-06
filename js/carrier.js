@@ -23,6 +23,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { floorY, floorSlope } from './sea.js'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
 import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js';
 import { FA18_B64 } from '../assets/fa18.b64.js';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE } from './railgun.js'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -688,7 +689,15 @@ function addSectionCap(group, zc, islBox, opts = {}) {
   const hotIdx = [];
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i);
-    pos.setZ(i, (Math.sin(x * 0.06 + ph1) + Math.sin(y * 0.09 + ph2)) * 1.5);
+    // v1.7.7 fix (triangle test, defect 2): the dish wobble used to
+    // bulge ±1.5 m either side of the cut plane, so the cap crossed
+    // into the neighbouring section by up to ~3 m. The outward half
+    // is now clamped flat (flush with the plane); the inward half
+    // keeps its relief, so the torn face still reads dished, just
+    // never past the plane. opts.zDir is +1 at a lo cut, -1 at a hi
+    // cut (outward in cap-local z); every call site passes it.
+    const wob = (Math.sin(x * 0.06 + ph1) + Math.sin(y * 0.09 + ph2)) * 1.5;
+    pos.setZ(i, (wob * (opts.zDir || 1)) > 0 ? 0 : wob);
     // Vertex colour: scorched near-black at the rim, streaked ±30%;
     // on a fresh detonation cut the vertices near the hit glow hot
     // orange-brown (fading over ~20 s, see BreakupPiece.update).
@@ -745,12 +754,20 @@ function addSectionCap(group, zc, islBox, opts = {}) {
 // v1.4.0 torn petals / bent flaps (research §2.3): the cap is only
 // visible face-on; from the side a piece still ends in a straight clip
 // line. A ring of 8–14 triangular flaps around the cut perimeter, 6–14 m
-// long, bent 20–60° outward on the tension side (detonation: outward,
-// away from the blast) and short/folded flat on the compression side.
-// One BufferGeometry per cut, double-sided, no clipping planes (same
-// rule as caps). Built in a group at (0,0,zc) so the piece can scale
-// them 0→1 over the 0.25 s hinge as the gap opens (they were hidden
-// inside the closed crack).
+// long, bent 20–60° on the tension side (detonation: longer, away from
+// the blast) and short/folded flat on the compression side.
+// v1.7.7 fix (triangle test, defect 2): the flaps used to peel FORWARD
+// past the cut plane (+zDir, up to ~16 m) — the triangle test found
+// breakPetals crossing the neighbouring section's slab by up to
+// 3.28 m. They now peel BACK over the piece's own exterior (-zDir):
+// the same curl and length, the same torn-edge look (the radial splay
+// is unchanged, so the flaps still stand proud of the torn edge), but
+// no vertex ever crosses the cut plane — the tip's outward component
+// -len*(0.55*cos(bend) + 0.45*cos(bend+curl)) is always <= 0 for
+// bend 20-60 deg, curl 0-40 deg. One BufferGeometry per cut,
+// double-sided, no clipping planes (same rule as caps). Built in a
+// group at (0,0,zc) so the piece can scale them 0→1 over the 0.25 s
+// hinge as the gap opens (they were hidden inside the closed crack).
 function addTornPetals(group, zc, zDir, opts = {}) {
   let pts = jaggedFracturePath((opts.seed || 1) + 31, zc, opts.hitLx || 0);
   // v1.6.0 V2: longitudinal halves get petals only over their own half.
@@ -784,12 +801,14 @@ function addTornPetals(group, zc, zDir, opts = {}) {
     const bend = (20 + rng() * 40) * Math.PI / 180; // 20–60°
     const len = (6 + rng() * 8) * (tension ? 1.2 : 0.5) * (opts.detonation ? 1.15 : 1);
     const outK = Math.sin(bend), zK = Math.cos(bend);
-    const midX = mx + ox * len * 0.55 * outK, midY = my + oy * len * 0.55 * outK, midZ = zDir * len * 0.55 * zK;
-    // Tip curled a further 20–40° outward.
+    const midX = mx + ox * len * 0.55 * outK, midY = my + oy * len * 0.55 * outK, midZ = -zDir * len * 0.55 * zK;
+    // Tip curled a further 20–40° — still back over the piece's own
+    // exterior (see the v1.7.7 note above the function), never past
+    // the cut plane.
     const curl = (20 + rng() * 20) * Math.PI / 180;
     const tipX = midX + ox * len * 0.45 * Math.sin(bend + curl);
     const tipY = midY + oy * len * 0.45 * Math.sin(bend + curl);
-    const tipZ = midZ + zDir * len * 0.45 * Math.cos(bend + curl);
+    const tipZ = midZ - zDir * len * 0.45 * Math.cos(bend + curl);
     const cBase = (opts.hot && Math.hypot(mx - (opts.hitLx || 0), my - (deckLocalYAt(zc) + 0.3)) < 20) ? hotCol : scorch;
     const cTip = steel.clone().multiplyScalar(0.7 + rng() * 0.5);
     // Quad as two triangles: (b0, b1, mid), (b1, tip, mid).
@@ -869,7 +888,12 @@ function addDiagonalCap(group, zc, angle, islBox, opts = {}) {
   const hotIdx = [];
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i);
-    pos.setZ(i, (Math.sin(x * 0.06 + ph1) + Math.sin(y * 0.09 + ph2)) * 1.5);
+    // v1.7.7 fix (triangle test, defect 2): same dish clamp as the
+    // transverse cap — the outward half of the wobble is flattened
+    // flush with the cut plane, so the cap never crosses into the
+    // neighbouring section. opts.zDir +1 at a lo cut, -1 at a hi cut.
+    const wob = (Math.sin(x * 0.06 + ph1) + Math.sin(y * 0.09 + ph2)) * 1.5;
+    pos.setZ(i, (wob * (opts.zDir || 1)) > 0 ? 0 : wob);
     const dHit = Math.hypot(x * cosA - (opts.hitLx || 0), y - (deckLocalYAt(zc) + 0.3));
     const c = new THREE.Color();
     if (hot && dHit < 20) { c.copy(hotCol); hotIdx.push(i); }
@@ -1382,6 +1406,26 @@ const _bpBox = { minY: 0, maxY: 0, minX: 0, minZ: 0, cx: 0, cy: 0, cz: 0 };
 // detonation; 1200 still leaves 25% headroom for fires elsewhere.
 const S_MAX_GUARD = 300, P_MAX_GUARD = 1200;
 
+// v1.7.7: the ventral railgun turret's local AABB (carrier frame).
+// It hangs below the bow keel (housing bottom -21.1 vs keel -17.2 at
+// z -140), so in a nose-down attitude it IS the lowest point — up to
+// ~8 m below the bow keel. The hull-bottom heightfield is built from
+// the pristine template (before _buildWeapons), so it never includes
+// the turret: the lowest-point helpers take the min of the field and
+// the turret's lowest rotated corner. Turret d-range [134, 158]
+// (local z -158..-134).
+const TURRET_AABB = { x: 3.4, yLo: -21.1, yHi: -17.1, zLo: -158, zHi: -134 };
+function turretLowOff(m) {
+  let min = Infinity;
+  for (const x of [-TURRET_AABB.x, TURRET_AABB.x])
+    for (const y of [TURRET_AABB.yLo, TURRET_AABB.yHi])
+      for (const z of [TURRET_AABB.zLo, TURRET_AABB.zHi]) {
+        const off = m[1] * x + m[5] * y + m[9] * z;
+        if (off < min) min = off;
+      }
+  return min;
+}
+
 export class BreakupPiece {
   constructor(scene, group, vy, rollRate, pitchRate, yawRate, vx = 0, vz = 0) {
     this.id = ++_pieceSeq;
@@ -1663,16 +1707,27 @@ export class BreakupPiece {
       // splash up to 151 m early or 31 m late, and the sink curve below
       // jumped the group origin to the sea in one frame. The splash
       // lands at the lowest corner's position on the water.
-      const box = this.pieceBoxCorners(_bpBox);
-      const seaH = ctx.sea.waveHeight(box.minX, box.minZ, ctx.time);
-      if (box.minY <= seaH) {
+      // v1.7.7: the TRUE lowest visual point (heightfield + ventral
+      // turret, at the live attitude), against the LOCAL wave height
+      // at that point — not the box corner, whose fixed -34 m keel
+      // overhangs the real hull by up to ~40 m on a tilted piece and
+      // fired the splash up to 12 m early, while the hull was still
+      // 12 m above the water (Nicholas's symptom (b)). Falls back to
+      // the box when the heightfield is unavailable.
+      const lowOffP = this._visualLowOff();
+      const lowY = this.y + (lowOffP !== null && lowOffP !== undefined ? lowOffP : (this.pieceBoxCorners(_bpBox).minY - this.y));
+      const vc = this._visCache;
+      const lowX = (vc && vc.lowX !== undefined) ? vc.lowX : this.x;
+      const lowZ = (vc && vc.lowZ !== undefined) ? vc.lowZ : this.z;
+      const seaH = ctx.sea.waveHeight(lowX, lowZ, ctx.time);
+      if (lowY <= seaH) {
         this.impactY = seaH;
         this.impactRoll = this.roll;
         // v1.4.0: a piece that hits nose-first gains a one-off pitch
         // kick toward its heavy end (research §4.2).
         if (Math.abs(this.pitch) > 0.15) this.pitchRate += Math.sign(this.pitch) * 0.15;
-        ctx.vfx.splash(box.minX, seaH, box.minZ, Math.abs(this.vy));
-        ctx.vfx.burst(box.minX, seaH + 2, box.minZ, 30, [0.9, 0.9, 0.9], 8, 6);
+        ctx.vfx.splash(lowX, seaH, lowZ, Math.abs(this.vy));
+        ctx.vfx.burst(lowX, seaH + 2, lowZ, 30, [0.9, 0.9, 0.9], 8, 6);
         // v1.6.3: the piece does NOT stop dead at the surface — it
         // PLUNGES. The impact velocity carries into the water (see the
         // 'plunging' branch below): water drag + buoyancy decelerate it
@@ -1743,7 +1798,7 @@ export class BreakupPiece {
           this.state = 'sinking'; this.sinkT = 0; this._deepStartY = this.y;
           this._scaleSinkDurForFloor(); // v1.7.1: keep the sink speed, stretch the time
         } else {
-          this.state = 'floating'; this.floodF = 0; this._buoy = bp;
+          this.state = 'floating'; this.floodF = 0; this._buoy = bp; this.vy = 0; // v1.7.7 §10: no stale fall velocity — bodyVel reads p.vy for pair-closing
           this._floodSide = Math.sign(this.rollRate) || (this.roll >= 0 ? 1 : -1);
         }
       }
@@ -2129,7 +2184,7 @@ export class BreakupPiece {
     const w = this._fieldWindow();
     const sh = this.fieldShift || { x: 0, y: 0, z: 0 };
     const gx = this.group.position.x, gz = this.group.position.z;
-    let minOff = Infinity, minVal = Infinity;
+    let minOff = Infinity, minVal = Infinity, minX = 0, minZ = 0;
     for (let iz = 0; iz < f.nz; iz++) {
       const lz = f.z0 + iz * f.dz;
       if (lz < w.zLo - 3 || lz > w.zHi + 3) continue;
@@ -2142,15 +2197,18 @@ export class BreakupPiece {
         // carrier-local -> piece-local, then rotate
         const px = lx + sh.x, py = by + sh.y, pz = lz + sh.z;
         const off = m[1] * px + m[5] * py + m[9] * pz;
-        if (off < minOff) minOff = off;
         const wx = m[0] * px + m[4] * py + m[8] * pz + gx;
         const wz = m[2] * px + m[6] * py + m[10] * pz + gz;
+        // v1.7.7: track the world (x, z) of the lowest point too — the
+        // water-entry test samples the LOCAL wave height there, not at
+        // the piece origin (the wave varies across a 333 m piece).
+        if (off < minOff) { minOff = off; minX = wx; minZ = wz; }
         const v = off - floorY(wx, wz);
         if (v < minVal) minVal = v;
       }
     }
     if (!isFinite(minOff)) return null;
-    return { minOff, minVal };
+    return { minOff, minVal, minX, minZ };
   }
   // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
   // below the piece origin at the live attitude — min over the
@@ -2186,6 +2244,9 @@ export class BreakupPiece {
       this._visCache = this._visCache || {};
       this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
       this._visCache.lowOff = lo;
+      // v1.7.7: the box's lowest corner is the lowest point — cache its
+      // world (x, z) too, for the water-entry wave sample.
+      this._visCache.lowX = rb.minX; this._visCache.lowZ = rb.minZ;
       return lo;
     }
     const c = this._visCache;
@@ -2201,7 +2262,24 @@ export class BreakupPiece {
     // error as the attitude settles).
     this._visCache.lowAtt = { roll: this.roll, pitch: this.pitch, heading: this.heading };
     this._visCache.lowOff = r.minOff;
-    return r.minOff;
+    this._visCache.lowX = r.minX; this._visCache.lowZ = r.minZ;
+    // v1.7.7: the ventral turret (not in the heightfield) — a hull
+    // section whose segment covers the turret's d-range [134, 158]
+    // takes the min of the field and the turret's lowest rotated
+    // corner. Recentered deck slices (fieldShift) never carry the
+    // turret; pod/island/strip use the box path above.
+    if (!this.fieldShift && this.segLo !== undefined && this.segHi !== undefined
+      && this.segLo <= 158 && this.segHi >= 134) {
+      const tOff = turretLowOff(this.group.matrixWorld.elements);
+      if (tOff < this._visCache.lowOff) {
+        this._visCache.lowOff = tOff;
+        // The turret's lowest corner is at local (x, y, z) = (±3.4,
+        // -21.1, -158..-134) — its world (x, z) is the bow's; the
+        // wave sample at the field min point is within a few metres
+        // of it, so keep lowX/lowZ from the field.
+      }
+    }
+    return this._visCache.lowOff;
   }
   // v1.7.3: the BROAD hull bottom's offset below the origin — the
   // waterline reference for the floating branch. The true lowest
@@ -2536,27 +2614,65 @@ export class Helicarrier {
     this.group.userData.carrier = this;
     this.wing = null; // set by game (AirWing)
   }
-  // v1.7.0 weapons: bow railgun turret + stern VLS hatch, built from the
-  // same DM materials as the hull so the turret reads as part of the
-  // carrier (fragment rule: the turret sits entirely inside the bow
-  // segment −166..−83 and the hatch inside the stern segment
-  // +83..+166, so breakup slicing never cuts through them — they ride
-  // intact on their hull piece). Local frame: +x starboard, +y up,
-  // −z bow. Called from the constructor AFTER the template clone and
-  // BEFORE applyEnemyLivery, so the housing (hull_turret*) is tinted
-  // crimson on the enemy side and the barrels (turretBarrel) are not.
+  // v1.7.7 weapons: VENTRAL railgun turret (moved from the bow deck) +
+  // stern VLS hatch, built from the same DM materials as the hull so the
+  // turret reads as part of the carrier. SAME SIZE as the v1.7.0–v1.7.6
+  // bow turret (housing 6×2.5×8, barrels r 0.55 × 16) — polish only, per
+  // Nicholas 2026-12-04: materials/finish, glowing rails, charge-up
+  // glow, muzzle flash, recoil, tracer. The mount hangs under the bow
+  // underside at z −140 (keel −17.2): a collar pylon ties it to the
+  // hull, a traverse ring sits under the housing, the housing hangs
+  // below the keel, and the barrels run forward under the bow — the
+  // barrel centreline (−21.1) stays below the keel along its whole
+  // length. Fragment rule: the turret sits entirely inside the bow
+  // segment −166..−83 (barrel tips −158), so breakup slicing never cuts
+  // through it — it rides intact on its hull piece. Local frame: +x
+  // starboard, +y up, −z bow. Called from the constructor AFTER the
+  // template clone and BEFORE applyEnemyLivery, so the housing
+  // (hull_turret*) is tinted crimson on the enemy side and the barrels
+  // (turretBarrel) are not. The glow rails / muzzle glow are coloured
+  // by side here (not via livery) so they stay BRIGHT on both sides.
   _buildWeapons() {
     const train = new THREE.Group();
-    train.position.set(0, deckLocalYAt(-150), -150); // bow deck, y −4.65
+    train.position.set(0, VENTRAL_TRAIN_Y, VENTRAL_MOUNT_Z); // underbelly, y −18.6
     this.group.add(train);
-    const housing = dbox(6, 2.5, 8, DM.lightGrey, 0, 1.25, 0);
+    // Mount collar — ties the turret to the hull bottom (top 0.1 m
+    // inside the keel so it reads as mounted, never floating).
+    const collar = dbox(4.5, 1.6, 6, DM.lightGrey, 0, 0.7, 0);
+    collar.name = 'hull_turretMount';
+    train.add(collar);
+    // Traverse ring — the train bearing, a flat disc under the housing.
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 3.4, 0.6, 20), DM.hubMetal);
+    ring.position.set(0, -0.1, 0);
+    ring.name = 'hull_turretRing';
+    train.add(ring);
+    const housing = dbox(6, 2.5, 8, DM.lightGrey, 0, -1.25, 0);
     housing.name = 'hull_turretHousing';
     train.add(housing);
+    // Base plate — a darker trim along the housing's lower edge.
+    const base = dbox(6.4, 0.3, 8.4, DM.darkMark, 0, -2.4, 0);
+    base.name = 'hull_turretBase';
+    train.add(base);
+    // Panel seams — thin dark strips on the housing flanks.
+    for (const sx of [-3.04, 3.04]) {
+      const seam = dbox(0.12, 1.4, 7, DM.darkMark, sx, -1.25, 0);
+      seam.name = 'hull_turretSeam';
+      train.add(seam);
+    }
     const elev = new THREE.Group();
-    elev.position.set(0, 2.5, -2);
+    elev.position.set(VENTRAL_PIVOT.x, VENTRAL_PIVOT.y - VENTRAL_TRAIN_Y, VENTRAL_PIVOT.z - VENTRAL_MOUNT_Z);
     train.add(elev);
     const slide = new THREE.Group();
     elev.add(slide);
+    // Glowing rails: the railgun's accelerating rails, one bright strip
+    // flanking each barrel (the pair the slug rides between). Unlit
+    // MeshBasicMaterial, side colour (player green / enemy red), so they
+    // read at any distance and in any light. Animated by the
+    // RailgunSystem charge-up (turret.rails) — per-turret materials,
+    // never shared DM.
+    const railCol = this.side === 'enemy' ? 0xff2a1a : 0x00ff44;
+    const rails = [];
+    const chargeGlow = [];
     const muzzles = [];
     for (const sx of [-1.6, 1.6]) {
       const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 16, 10), DM.hubMetal);
@@ -2564,15 +2680,78 @@ export class Helicarrier {
       barrel.position.set(sx, 0, -8);
       barrel.name = 'turretBarrel';
       slide.add(barrel);
+      for (const rx of [sx - 0.55, sx + 0.55]) {
+        const railMat = new THREE.MeshBasicMaterial({ color: railCol, transparent: true, opacity: 0.95 });
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 15), railMat);
+        rail.position.set(rx, 0, -8);
+        rail.name = 'turretRail';
+        slide.add(rail);
+        rails.push(railMat);
+      }
       const m = new THREE.Object3D();
       m.position.set(sx, 0, -16);
       slide.add(m);
       muzzles.push(m);
+      // Muzzle glow — a soft bright halo at each muzzle tip, faint at
+      // idle, swelling with the charge-up. Animated by the system
+      // (turret.chargeGlow); the firing flash itself is a VFX sprite.
+      const glowMat = new THREE.MeshBasicMaterial({ color: railCol, transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false });
+      const glow = new THREE.Mesh(new THREE.SphereGeometry(0.9, 10, 8), glowMat);
+      glow.position.set(sx, 0, -16);
+      glow.name = 'turretMuzzleGlow';
+      slide.add(glow);
+      chargeGlow.push(glowMat);
     }
     const hatch = dbox(10, 0.5, 12, DM.darkMark, 0, deckLocalYAt(150) + 0.25, 150);
     hatch.name = 'vlsHatch';
     this.group.add(hatch);
-    this.turret = { train, elev, slide, muzzles };
+    this.turret = { train, elev, slide, muzzles, rails, chargeGlow };
+  }
+  // v1.7.7: ventral railgun hull clearance. A ray from the ventral
+  // muzzle in the local firing direction (bearing off the bow, elevation)
+  // clears the own hull if neither the slug path nor the barrel sweep
+  // enters the hull volume. The hull at station z spans keel(z)..deck(z)
+  // within half-width w(z); the CENTRELINE keel is the underside (the
+  // real bottom is shallower at the sides, so a clear result is a true
+  // clear — the test is conservative by construction). A 2 m safety
+  // margin covers slug dispersion (±25 m across at range ≈ 0.7°) and the
+  // 4 m march step. The muzzle is below the keel everywhere along the
+  // barrel's forward line, so forward shots clear at high elevation;
+  // dead astern the deep midship keel (−29.8) sits ABOVE the muzzle
+  // height (−21.1), so level astern shots are blocked and only downward
+  // shots clear. Called from RailgunSystem._inArc.
+  _ventralClear(bearing, elev) {
+    const cb = Math.cos(bearing), sb = Math.sin(bearing);
+    const ce = Math.cos(elev), se = Math.sin(elev);
+    const dx = sb * ce, dy = se, dz = -cb * ce; // firing direction, carrier-local
+    // Barrel sweep: the 16 m barrel pivoting at VENTRAL_PIVOT must not
+    // clip the hull (the slug ray alone would allow elevations the
+    // barrel itself cannot reach — the barrel tip rises toward the bow
+    // underside as it elevates).
+    for (let f = 0; f <= 1.0001; f += 1 / 8) {
+      const x = VENTRAL_PIVOT.x + dx * 16 * f;
+      const y = VENTRAL_PIVOT.y + dy * 16 * f;
+      const z = VENTRAL_PIVOT.z + dz * 16 * f;
+      if (this._pointInHull(x, y, z, 2)) return false;
+    }
+    // Slug ray: from the muzzle, 4 m steps to 500 m. The ray moves
+    // monotonically away from the hull; any step inside the hull volume
+    // is a block, and passing the bow/stern tips (|z| > 166) is clear.
+    const mx = VENTRAL_MUZZLE.x, my = VENTRAL_MUZZLE.y, mz = VENTRAL_MUZZLE.z;
+    for (let r = 4; r <= 500; r += 4) {
+      const x = mx + dx * r, y = my + dy * r, z = mz + dz * r;
+      if (Math.abs(z) > 166) return true;
+      if (this._pointInHull(x, y, z, 2)) return false;
+    }
+    return true;
+  }
+  // v1.7.7: is the carrier-local point inside the hull volume (with a
+  // safety margin added to the keel)? The hull at station z spans
+  // keel(z)..deck(z) within half-width w(z).
+  _pointInHull(x, y, z, margin = 0) {
+    const s = hullSectionAt(z);
+    if (Math.abs(x) > s.w) return false;
+    return y > s.k - margin && y < deckLocalYAt(z);
   }
   _assignPodMeshes() {
     const podMeshes = [];
@@ -2917,6 +3096,19 @@ export class Helicarrier {
       this.startFall(ctx, `${zoneKey === 'reactor' ? 'reactor' : 'magazine'} detonation — hull intact`);
       return wasAlive;
     }
+    // v1.7.7: a high-energy detonation on a carrier already falling
+    // with less than ~3 s to the water does NOT start a breakup — the
+    // breakup's first release takes up to 2.83 s, so it would be
+    // swallowed by the water impact (the ship breaks up UNDER the
+    // surface, and the landing state is never rendered). The blast FX
+    // above still plays; she falls whole and the water-impact ladder
+    // decides her fate. Returns false (fate unchanged — the fire loop
+    // marks the fire spent, as in the low-energy case).
+    if (this.state === 'falling') {
+      const seaHg = ctx.sea ? ctx.sea.waveHeight(this.x, this.z, ctx.time) : 0;
+      const ttwD = (this.y - seaHg) / Math.max(1, Math.abs(this.vy));
+      if (ttwD < 3) return false;
+    }
     this.breakUp(ctx, 'detonation', { zone: zoneKey });
     return this.breakState !== 'none';
   }
@@ -2984,7 +3176,18 @@ export class Helicarrier {
   // unchanged.
   _waterImpact(ctx) {
     const seaH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
-    if (this.breakState === 'none' && this.y <= seaH + 2) {
+    // v1.7.7: contact fires when the TRUE lowest point (hull bottom /
+    // ventral turret, at the live attitude) reaches the LOCAL wave
+    // height — not the carrier origin, which sits ~34 m above the keel
+    // and fired the impact ~44 m late, with the hull already 44 m
+    // under (Nicholas's symptom (a) — the landing state was decided
+    // long after the hull was submerged). The +2 m is the splash's
+    // one-frame head start at impact speed, not a state lead. The wave
+    // is sampled at the origin (the lowest point's own (x, z) is not
+    // returned by _visualLowOff) — a ~1 m residual in heavy seas.
+    const lowOff = this._visualLowOff();
+    const lowestY = this.y + (lowOff !== null && lowOff !== undefined ? lowOff : this.boxMinOff());
+    if (this.breakState === 'none' && lowestY <= seaH + 2) {
       // v1.3.1 water-impact evaluation: the breakup decision is made
       // HERE, not only at the kill — a carrier can fall whole and
       // then fragment (or not) on how she hits the water. Level +
@@ -3060,6 +3263,13 @@ export class Helicarrier {
       // not a fixed 30 s — no two sinkings run the same clock.
       this._sinkDur = 24 + this._brkRng() * 14;
       this.impactY = seaH;
+      // v1.7.7 (item 4): the sink curve starts at the CONTACT altitude
+      // (this.y when the true lowest point touched the water — ~46 m
+      // above the sea for a level hull), NOT at impactY. _sinkPrevY is
+      // the anchor the sinking branch uses; it was recorded here but
+      // never read, so the first sinking frame teleported the ship
+      // 40+ m down to the waterline (one-frame vy spike ~−835 m/s).
+      this._sinkPrevY = this.y;
       // v1.7.1: the seabed moved to -250 m. Scale the sink duration by
       // the drop ratio so the sink SPEED is unchanged (the 24–38 s was
       // tuned against the -90 m floor) and only the time to the floor
@@ -3078,7 +3288,15 @@ export class Helicarrier {
         this.pods.forEach(p => { hpSum += Math.max(0, p.hp); maxSum += ZONE_HP.pod; });
         this.floodFrac = maxSum > 0 ? Math.max(0, Math.min(1, 1 - hpSum / maxSum)) : 0;
         this._sinkDur *= (1 - 0.35 * this.floodFrac);
-        const sinkDrop = Math.max(55, this.impactY - this._floorRestY() + 5);
+        // v1.7.7 (item 4): the drop is measured from the CONTACT
+        // altitude (_sinkPrevY), not the sea surface — the ship starts
+        // ~46 m higher than the old impactY-anchored curve assumed.
+        // The duration is scaled by the drop ratio so the sink SPEED
+        // (and the roster's sinkRate, 2*drop/duration) is unchanged —
+        // only the time to the seabed grows, because she starts higher.
+        const sinkDropImpact = Math.max(55, this.impactY - this._floorRestY() + 5);
+        const sinkDrop = Math.max(55, this._sinkPrevY - this._floorRestY() + 5);
+        this._sinkDur *= sinkDrop / sinkDropImpact;
         this.sinkRate = 2 * sinkDrop / this._sinkDur;
       }
       // v1.7.5: the sink is ANNOUNCED (AF sinknotice) — the loss is
@@ -3088,7 +3306,6 @@ export class Helicarrier {
       // v1.4.0 mass (audit F10): the final list comes from the
       // damage state (impact roll + damage list), not a constant.
       this.sinkRollTarget = Math.max(-0.6, Math.min(0.6, this.roll + this.list));
-      this._sinkPrevY = this.y;
       if (this.wing) this.wing.handleCarrierSinking(ctx);
     }
   }
@@ -3994,12 +4211,12 @@ export class Helicarrier {
       const tensionSide = plan && plan.hit && plan.hit.pitch >= 0 ? 'top' : 'bottom';
       const hotCut = plan ? plan.reason === 'detonation' : false;
       if (lo > -CARRIER_LEN / 2 + 1) {
-        addSectionCap(clone, -lo, null, { hot: hotCut, seed: capSeed, tensionSide, hitLx });
+        addSectionCap(clone, -lo, null, { hot: hotCut, seed: capSeed, tensionSide, hitLx, zDir: 1 });
         const pg = addTornPetals(clone, -lo, 1, { hot: hotCut, seed: capSeed, tensionSide, hitLx, detonation: hotCut });
         if (pg) pg.scale.setScalar(1); // no hinge reveal on an assembly piece
       }
       if (hi < CARRIER_LEN / 2 - 1) {
-        addSectionCap(clone, -hi, null, { hot: hotCut, seed: capSeed + 13, tensionSide, hitLx });
+        addSectionCap(clone, -hi, null, { hot: hotCut, seed: capSeed + 13, tensionSide, hitLx, zDir: -1 });
         const pg = addTornPetals(clone, -hi, -1, { hot: hotCut, seed: capSeed + 13, tensionSide, hitLx, detonation: hotCut });
         if (pg) pg.scale.setScalar(1);
       }
@@ -4056,7 +4273,13 @@ export class Helicarrier {
     } else {
       vx += (rng() - 0.5) * 10; vz += (rng() - 0.5) * 10;
     }
-    const piece = new BreakupPiece(ctx.scene, g, (plan ? plan.fallVy : -5) + 2 + rng() * 3,
+    // v1.7.7 item 6: same live-vy rule as _armPiece — an assembly torn
+    // off a falling ship (a breakup tear-off, or the R11 fall tear-off
+    // with no plan at all) must inherit the ship's live fall speed,
+    // not the captured fallVy / the −5 hover guess, or it hangs in
+    // mid-air while the ship plummets.
+    const liveVy = this.state === 'falling' ? this.vy : (plan ? plan.fallVy : -5);
+    const piece = new BreakupPiece(ctx.scene, g, liveVy + 2 + rng() * 3,
       (rng() - 0.5) * (kind === 'island' || kind === 'pod' ? 0.8 : 0.4),
       (rng() - 0.5) * 0.5, (rng() - 0.5) * 0.5, vx, vz);
     piece.segLen = segLen; piece.massFrac = massFrac; piece.areaFrac = areaFrac; piece.dragK = dragK;
@@ -4082,6 +4305,24 @@ export class Helicarrier {
   // per frame, see updateBreakup); shown at hingeStart, when the
   // original group hides and the two halves rotate ±hinge/2 about the
   // roll axis so the hull visibly bends before it tears.
+  // v1.7.7 item 6: the hinge contribution for ONE segment's rotation.
+  // The flex halves show the ship bent ±hinge/2 about the hinge cut
+  // (plan.cuts[0], the stern-most cut): the fore half (bow-ward of the
+  // cut) at +h/2, the aft half at -h/2. A piece must keep its own
+  // half's rotation at release — the old code gave every piece the
+  // FULL hinge, so the bend collapsed in one frame (B2 probe: fore
+  // snapped +1.9°, aft +4.5°, the 3.2° twist gone in a single frame).
+  // Non-flex kills show the whole ship at the full hinge, so their
+  // pieces keep it. A segment straddling the cut (the longitudinal
+  // port half) follows its longer side.
+  _breakHingeFor(seg) {
+    const plan = this._breakPlan;
+    if (!plan || !plan.flexProto || !plan.cuts || !plan.cuts.length) return this.breakHinge;
+    const cut = plan.cuts[0];
+    const foreLen = Math.max(0, seg.hi - Math.max(seg.lo, cut));
+    const aftLen = Math.max(0, Math.min(seg.hi, cut) - seg.lo);
+    return this.breakHinge / 2 * (foreLen >= aftLen ? 1 : -1);
+  }
   _buildFlexHalf(ctx, plan, which) {
     const cut = plan.cuts[0];
     const zc = -cut;
@@ -4212,7 +4453,9 @@ export class Helicarrier {
       impactY: ctx.sea ? ctx.sea.waveHeight(this.x, this.z, ctx.time) : 0,
     };
     this.lastCapsize = { side, stages: [{ t: 0, listDeg: 10, event: 'compartment floods' }], rollDeg: 0, durationS: 0 };
-    if (this.wing) this.wing.handleCarrierFalling(ctx);
+    // v1.7.7: a capsizing ship rolls over in the water — her deck tilts
+    // and the jets SLIDE off (Hurricane parity), they do not ride.
+    if (this.wing) this.wing.handleCarrierSinking(ctx);
     if (ctx.onCarrierLost) ctx.onCarrierLost(this);
     ctx.msg(`${this.name} is capsizing — flooding, listing, rolling over`);
     if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} is capsizing — flooding, listing, rolling over`);
@@ -4418,7 +4661,12 @@ export class Helicarrier {
     let seaRelease = false;
     if (this.state === 'falling') {
       const seaH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
-      if (this.y <= seaH + 1) seaRelease = true;
+      // v1.7.7: the TRUE lowest point (was the origin test — the
+      // pieces released 33–65 m under, so a breakup started in the
+      // air was swallowed by the water before it could land).
+      const seaLowOff = this._visualLowOff();
+      const seaLowestY = this.y + (seaLowOff !== null && seaLowOff !== undefined ? seaLowOff : this.boxMinOff());
+      if (seaLowestY <= seaH + 1) seaRelease = true;
     }
     // v1.5.0 D10 fix: a water-impact breakup used to sea-release on
     // the first frame, so the hinge (and the ±0.04 rad flat-slam
@@ -4441,7 +4689,6 @@ export class Helicarrier {
       this._breakFirstReleased = true;
       // The ship is lost when it STARTS coming apart, not when the
       // last piece lets go.
-      if (this.wing) this.wing.handleCarrierFalling(ctx);
       if (ctx.onCarrierLost) ctx.onCarrierLost(this);
       ctx.msg(`${this.name} broke up (${plan.reason}) — ${plan.segments.length} pieces falling`);
       // v1.6.7 partition fix (F4): the peel strip NO LONGER becomes a
@@ -4480,6 +4727,24 @@ export class Helicarrier {
       // once (released pieces + held pieces).
       for (const s of plan.segments) if (s._heldPiece) s._heldPiece.group.visible = true;
       this.group.visible = false;
+      // v1.7.7 item 6: the fragmentation moment carries its own
+      // explosion beat — a flash + burst at the hinge cut in the same
+      // frame the pieces take over. The Phase-0 fireball (T3 life
+      // 0.9 s) expires right at the 0.8–1.1 s first release, so without
+      // this the ship silently became pieces. Priority: it must render
+      // at the exact moment the player watches, not yield to the pool.
+      {
+        const cutD = (plan.cuts && plan.cuts.length) ? plan.cuts[0] : 0;
+        const wp = this.group.localToWorld(new THREE.Vector3(0, deckLocalYAt(-cutD) + 2, -cutD));
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 24, [1, 0.55, 0.15], 9, 5, true);
+        ctx.vfx.spawnSprite(wp.x, wp.y, wp.z, 0.35, 16, 16, 3, 0xffc06a, 0.95, true);
+        if (ctx.audio) ctx.audio.boom(false);
+      }
+      // v1.7.7: deck jets transfer to their piece NOW — after every
+      // segment has a _heldPiece to transfer to (see
+      // AirWing.handleCarrierBreakup). Before this line the jets rode
+      // the intact group; from this frame they ride their piece.
+      if (this.wing) this.wing.handleCarrierBreakup(ctx);
     }
     // v1.5.0 D9: all non-core segments are gone — clip the intact
     // group to the core range and let the remainder fall (it is still
@@ -4573,7 +4838,11 @@ export class Helicarrier {
       const hp = s._heldPiece;
       if (!hp) continue;
       hp.group.position.set(this.x, this.y, this.z);
-      hp.group.rotation.set(this.pitch + (this.breakFlex || 0), -this.heading, this.roll + this.breakHinge + (this._breakList || 0));
+      // v1.7.7 item 6: held pieces ride at their own flex half's
+      // rotation (±hinge/2, see _breakHingeFor), matching the flex
+      // halves they replace at the first release — the old full hinge
+      // snapped them the frame they became visible.
+      hp.group.rotation.set(this.pitch + (this.breakFlex || 0), -this.heading, this.roll + this._breakHingeFor(s) + (this._breakList || 0));
       // v1.6.0 perf: a pre-built held piece is hidden until the first
       // release — its clip planes are re-aimed on the flip frame by
       // this same loop, so skip the per-material re-aim while hidden.
@@ -4764,7 +5033,7 @@ export class Helicarrier {
         if (Math.abs(bound) < 166.5) {
           const zc = -bound;
           const xRange = seg.half === 'port' ? [null, 0] : [0, null];
-          const cap = addSectionCap(clone, zc, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, xRange });
+          const cap = addSectionCap(clone, zc, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, xRange, zDir: seg.lo > -166 ? +1 : -1 });
           if (cap) capMeshes.push(cap);
           petalGroups.push(addTornPetals(clone, zc, seg.lo > -166 ? +1 : -1, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, xRange }));
           cutFaces.push({ lx: 0, ly: deckLocalYAt(zc), lz: zc });
@@ -4773,7 +5042,7 @@ export class Helicarrier {
     } else if (diagAngle) {
       const stretchX = 1 / (Math.cos(diagAngle) || 1);
       if (lo > -CARRIER_LEN / 2 + 1) {
-        const cap = addDiagonalCap(clone, -lo, diagAngle, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx });
+        const cap = addDiagonalCap(clone, -lo, diagAngle, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: 1 });
         if (cap) capMeshes.push(cap);
         const pg = addTornPetals(clone, -lo, +1, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX });
         pg.rotation.y = -diagAngle;
@@ -4781,7 +5050,7 @@ export class Helicarrier {
         cutFaces.push({ lx: 0, ly: deckLocalYAt(-lo), lz: -lo });
       }
       if (hi < CARRIER_LEN / 2 - 1) {
-        const cap = addDiagonalCap(clone, -hi, diagAngle, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx });
+        const cap = addDiagonalCap(clone, -hi, diagAngle, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: -1 });
         if (cap) capMeshes.push(cap);
         const pg = addTornPetals(clone, -hi, -1, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX });
         pg.rotation.y = -diagAngle;
@@ -4790,20 +5059,23 @@ export class Helicarrier {
       }
     } else {
       if (lo > -CARRIER_LEN / 2 + 1) {
-        const cap = addSectionCap(clone, -lo, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx });
+        const cap = addSectionCap(clone, -lo, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: 1 });
         if (cap) capMeshes.push(cap);
         petalGroups.push(addTornPetals(clone, -lo, +1, { seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut }));
         cutFaces.push({ lx: 0, ly: deckLocalYAt(-lo), lz: -lo });
       }
       if (hi < CARRIER_LEN / 2 - 1) {
-        const cap = addSectionCap(clone, -hi, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx });
+        const cap = addSectionCap(clone, -hi, islBox, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: -1 });
         if (cap) capMeshes.push(cap);
         petalGroups.push(addTornPetals(clone, -hi, -1, { seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut }));
         cutFaces.push({ lx: 0, ly: deckLocalYAt(-hi), lz: -hi });
       }
     }
     clone.position.set(this.x, this.y, this.z);
-    clone.rotation.set(this.pitch + (this.breakFlex || 0), -this.heading, this.roll + this.breakHinge + (this._breakList || 0));
+    // v1.7.7 item 6: the piece keeps its own flex half's rotation
+    // (±hinge/2, see _breakHingeFor) so the bend survives the
+    // transition — the old full-hinge value snapped it on release.
+    clone.rotation.set(this.pitch + (this.breakFlex || 0), -this.heading, this.roll + this._breakHingeFor(seg) + (this._breakList || 0));
     // v1.4.0 mass (audit F4 + research §4.2): tumble comes from the
     // off-centre blast/hinge geometry, not coin flips — and is capped
     // by piece size: ω_roll ≤ 21/L rad/s (a 60 m piece ≤ 0.35 rad/s,
@@ -4836,10 +5108,18 @@ export class Helicarrier {
     piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0, clipLo, clipHi }; // v1.7.2 audit §2: core-range truncation, null when not applied
     piece.carrierName = this.name;
     // v1.5.0: per-piece fall identity. A longitudinal half is half
-    // the ship (massFrac/areaFrac 0.5) and only 42 m wide — its
-    // collision proxy is 21 m half-beam centred at ±21 m local x.
+    // the ship's width over its own length, so its mass/area fraction
+    // is 0.5 × (its length / the ship's length) — v1.7.7 item 5 (Gap 6):
+    // the old code gave every longitudinal piece 0.5, so the two
+    // starboard pieces each claimed half the ship (sum 1.5 with the
+    // port half) and each was ~2× too heavy in collision impulses.
+    // massFrac and areaFrac scale together, so the mass/area ratio —
+    // and hence the terminal velocity — was already right; only the
+    // absolute mass (collision deflection, buoyancy accounting) was
+    // wrong. The port half is full-length, so it still gets 0.5.
     if (seg.kind === 'longPort' || seg.kind === 'longStbd') {
-      piece.massFrac = 0.5; piece.areaFrac = 0.5;
+      const frac = 0.5 * (hi - lo) / CARRIER_LEN;
+      piece.massFrac = frac; piece.areaFrac = frac;
       piece.halfBeamOverride = 21;
       piece.centreLocal = { x: seg.half === 'port' ? -21 : 21, y: 0, z: 0 };
     }
@@ -4928,7 +5208,13 @@ export class Helicarrier {
     let vz = (this.vz || 0) + plan.impactVz + fwd.z * away * along + rz * lat;
     const hSpeed = Math.hypot(vx, vz);
     if (hSpeed > 25) { vx *= 25 / hSpeed; vz *= 25 / hSpeed; }
-    piece.vy = plan.fallVy + up;
+    // v1.7.7 item 6: arm with the LIVE vertical velocity at release,
+    // not the fallVy captured in breakUp() — the carrier keeps
+    // accelerating through the 0.8–2.6 s breakup, so the captured value
+    // was stale by 9–25 m/s (a piece could spawn moving UP while its
+    // ship fell at −12.75 m/s). A carrier that was alive at the kill
+    // keeps the captured value (it was not falling then).
+    piece.vy = (this.state === 'falling' ? this.vy : plan.fallVy) + up;
     piece.vx = vx; piece.vz = vz;
     piece.rollRate = rollRate; piece.pitchRate = pitchRate; piece.yawRate = yawRate;
     piece.y = piece.group.position.y;
@@ -5007,25 +5293,39 @@ export class Helicarrier {
     const f = buildHullBottomField(this.template.group);
     if (!f) return null;
     const c = this._visCache;
+    let minOff;
     if (c && c.lowOff !== undefined
       && Math.abs(this.roll - c.roll) < 0.017 && Math.abs(this.pitch - c.pitch) < 0.017
-      && Math.abs(this.heading - c.heading) < 0.017) return c.lowOff;
-    this.group.updateWorldMatrix(true, false);
-    const m = this.group.matrixWorld.elements;
-    let minOff = Infinity;
-    for (let iz = 0; iz < f.nz; iz++) {
-      for (let ix = 0; ix < f.nx; ix++) {
-        const by = f.data[iz * f.nx + ix];
-        if (!isFinite(by)) continue;
-        const lx = f.x0 + ix * f.dx, lz = f.z0 + iz * f.dz;
-        const off = m[1] * lx + m[5] * by + m[9] * lz;
-        if (off < minOff) minOff = off;
+      && Math.abs(this.heading - c.heading) < 0.017) {
+      minOff = c.lowOff;
+    } else {
+      this.group.updateWorldMatrix(true, false);
+      const m = this.group.matrixWorld.elements;
+      minOff = Infinity;
+      for (let iz = 0; iz < f.nz; iz++) {
+        for (let ix = 0; ix < f.nx; ix++) {
+          const by = f.data[iz * f.nx + ix];
+          if (!isFinite(by)) continue;
+          const lx = f.x0 + ix * f.dx, lz = f.z0 + iz * f.dz;
+          const off = m[1] * lx + m[5] * by + m[9] * lz;
+          if (off < minOff) minOff = off;
+        }
       }
+      if (!isFinite(minOff)) return null;
+      this._visCache = this._visCache || {};
+      this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
+      this._visCache.lowOff = minOff;
     }
-    if (!isFinite(minOff)) return null;
-    this._visCache = this._visCache || {};
-    this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
-    this._visCache.lowOff = minOff;
+    // v1.7.7: the ventral turret (not in the heightfield) — applied on
+    // EVERY call, cached or not, because the core range can change
+    // under the same attitude (a crippled core clip). Included unless
+    // this is a clipped core that does not contain the turret (core
+    // range in d-units; turret d [134, 158]).
+    if (!this._coreRange || (this._coreRange[0] <= 158 && this._coreRange[1] >= 134)) {
+      this.group.updateWorldMatrix(true, false);
+      const tOff = turretLowOff(this.group.matrixWorld.elements);
+      if (tOff < minOff) minOff = tOff;
+    }
     return minOff;
   }
   // v1.7.2 (true sinking/rest): the origin altitude at which the
@@ -5336,22 +5636,43 @@ export class Helicarrier {
         const vent = Math.abs(this.list) > 0.08
           ? this.deckPoint((f.frontLx !== undefined ? f.frontLx : f.lx) + Math.sign(this.list) * 20, f.frontLz !== undefined ? f.frontLz : f.lz)
           : wp;
-        const nFl = 2 + Math.floor(f.intensity * 4);
+        const nFl = 3 + Math.floor(f.intensity * 6);
         const fc = f.zone === 'magazine' ? [1, 0.4, 0.15] : [1, 0.65, 0.2];
         for (let i = 0; i < nFl; i++) {
           const col = f.zone === 'reactor' && i % 3 === 0 ? [0.75, 0.85, 1] : fc; // reactor core burns white-blue
-          // v1.7.5: flame particles are distributed up the tracked
-          // column instead of all spawning at deck level, so a tall
-          // fire reads tall. Same count per tick — no pool impact.
-          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2 + Math.random() * f.height * 0.6, wp.z + (Math.random() - 0.5) * 6,
-            (Math.random() - 0.5) * 2, (2 + Math.random() * 2.5) * visScale, (Math.random() - 0.5) * 2, 0.8 * visScale, col[0], col[1], col[2], -0.5);
+          // v1.7.7: flame particles are distributed up the FULL tracked
+          // column (was 60%) and are ~50% denser, so a tall fire reads
+          // tall AND dense at play distance — WHERE and HOW BADLY, not
+          // just "something is burning". Priority: the fire itself must
+          // never be the thing the pool drops.
+          // v1.7.7 (verify fix): particles 0.8 -> 1.1 x visScale — at
+          // 0.8 they were sub-pixel at play distance and the flame
+          // read as a faint speckle, not a fire.
+          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2 + Math.random() * f.height * 0.9, wp.z + (Math.random() - 0.5) * 6,
+            (Math.random() - 0.5) * 2, (2 + Math.random() * 2.5) * visScale, (Math.random() - 0.5) * 2, 1.1 * visScale, col[0], col[1], col[2], -0.5, true);
         }
-        // v1.7.5: the flame column itself — one tall sprite per tick,
-        // sized to the tracked height (pool-guarded, 0.35 s life).
-        if (ctx.vfx.liveSprites() < 300) {
-          const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(6, f.height * 0.35), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.7);
-          colSpr.vy = 2;
+        // v1.7.7: a hot core particle near the column centre — the
+        // bright heart that makes the column read as FIRE, not a
+        // diffuse orange ball.
+        if (f.intensity > 0.5) {
+          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 2, wp.y + 2 + Math.random() * f.height * 0.5, wp.z + (Math.random() - 0.5) * 2,
+            (Math.random() - 0.5) * 1, (3 + Math.random() * 2) * visScale, (Math.random() - 0.5) * 1, 0.6 * visScale, 1, 0.9, 0.6, -0.5, true);
         }
+        // v1.7.7: the flame column itself — TWO sprites per tick, not
+        // one: a wide outer flame column and a narrower, brighter CORE
+        // column (half the width, three-quarters the height, near-white
+        // hot). The old single soft sprite was the "diffuse orange glow
+        // ball" the audit flagged. Both priority, 0.35 s life.
+        // v1.7.7 (verify fix): the first column (0.35 x height wide,
+        // opacity 0.55) read as a ~10 px sliver at play distance and
+        // vanished against the island and the reactor's steam plume.
+        // Widened to 0.5 x height (still a 2:1 column, not a blob) and
+        // opacity 0.55 -> 0.7, core 0.18 -> 0.28 x height, so the
+        // column reads at play distance.
+        const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(10, f.height * 0.5), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.7, true);
+        colSpr.vy = 2;
+        const coreSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.4, wp.z, 0.35, Math.max(6, f.height * 0.28), f.height * 0.75, 0.5, 0xffd27a, 0.85, true);
+        coreSpr.vy = 2.5;
         // Hot fires throw embers; reactor/magazine fires throw more.
         if (f.intensity > 0.7) {
           for (let i = 0; i < Math.round(2 * visScale); i++) {
@@ -5381,7 +5702,9 @@ export class Helicarrier {
         }
       }
       // Cook-off: a hot magazine/reactor fire throws secondary bursts
-      // as it matures — visual only, no extra damage.
+      // as it matures — visual only, no extra damage. Priority: a
+      // cook-off is a fire beat, and it must not be the thing the
+      // pool drops.
       if ((f.zone === 'magazine' || f.zone === 'reactor') && f.intensity > 0.85) {
         const z = this.zones[f.zone];
         if (z && z.hp < 45) {
@@ -5389,8 +5712,8 @@ export class Helicarrier {
           if (f.cookT <= 0) {
             f.cookT = 3 + Math.random() * 3;
             const wp2 = this.deckPoint(f.lx, f.lz);
-            ctx.vfx.burst(wp2.x, wp2.y + 4, wp2.z, 18, [1, 0.55, 0.15], 9, 5);
-            ctx.vfx.spawnSprite(wp2.x, wp2.y + 4, wp2.z, 0.4, 12 * (CARRIER_LEN / 42), 12 * (CARRIER_LEN / 42), 3, 0xff8c2e, 0.9);
+            ctx.vfx.burst(wp2.x, wp2.y + 4, wp2.z, 18, [1, 0.55, 0.15], 9, 5, true);
+            ctx.vfx.spawnSprite(wp2.x, wp2.y + 4, wp2.z, 0.4, 12 * (CARRIER_LEN / 42), 12 * (CARRIER_LEN / 42), 3, 0xff8c2e, 0.9, true);
             if (ctx.audio) ctx.audio.boom(false);
           }
         }
@@ -5459,18 +5782,33 @@ export class Helicarrier {
         }
       }
     }
-    // v1.7.5: deployed smokescreen emission — the SAME orb gate as
+    // v1.7.7: deployed smokescreen emission — the SAME orb gate as
     // every other smoke source (controlled level flight only: alive,
     // not breaking up, lift at/above hover). A descending or
-    // breaking-up ship lays nothing. A wide pale column at the ship,
-    // drifting behind her motion; pool-guarded, visual only.
+    // breaking-up ship lays nothing. A REAL COLUMN now (audit gap #4:
+    // the old screen was one 26×34 sprite every 0.5 s at a RANDOM deck
+    // point — scattered faint puffs by construction): three sprites
+    // stacked vertically at ONE fixed midship point, sized to the
+    // tracked smoke height, more opaque, slower (0.8 s cadence, 4 s
+    // life) — one coherent pale column that drifts behind the motion
+    // as a single leaning pillar. Priority: the screen is a deliberate
+    // player action and must read. Visual only; it still does not
+    // block targeting (v1.7.5 residual, unchanged).
     if (this.smoke.deployed && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
       this._screenT = (this._screenT || 0) - dt;
-      if (this._screenT <= 0 && ctx.vfx.liveSprites() < 300) {
-        this._screenT = 0.5;
-        const swp = this.deckPoint((Math.random() - 0.5) * 60, (Math.random() - 0.5) * 240);
-        const sc = ctx.vfx.spawnSprite(swp.x, swp.y + 10, swp.z, 3.5, 26, 34, 0.3, 0xbfc8cc, 0.55);
-        sc.vy = 2; sc.vx = -this.vx * 0.3; sc.vz = -this.vz * 0.3;
+      if (this._screenT <= 0) {
+        this._screenT = 0.8;
+        const swp = this.deckPoint(0, 0); // fixed midship point — the column stacks, it does not scatter
+        const h = Math.max(20, this.smoke.height);
+        const stack = [
+          { dy: 6, s: 30 },
+          { dy: h * 0.4, s: 38 },
+          { dy: h * 0.75, s: 46 },
+        ];
+        for (const st of stack) {
+          const sc = ctx.vfx.spawnSprite(swp.x, swp.y + st.dy, swp.z, 4.0, st.s, st.s * 1.3, 0.25, 0xbfc8cc, 0.75, true);
+          sc.vy = 2; sc.vx = -this.vx * 0.3; sc.vz = -this.vz * 0.3;
+        }
         this._smokeEmitted++;
       }
     }
@@ -5852,8 +6190,12 @@ export class Helicarrier {
       // damage already taken and the tumble — NOT from fall speed
       // alone. A lightly damaged ship (one pod lost, hp ~90%) mostly
       // rides the fall out intact; a wreck at 12% HP mostly comes
-      // apart on the way down. No breakup in the last 80 m — the
-      // water impact decides that. (v1.3.1: the old 0.35-per-check
+      // apart on the way down. No breakup in the last ~3 s to the
+      // water — the breakup's first release takes up to 2.83 s, so a
+      // breakup started closer than that is swallowed by the water
+      // impact (the ship breaks up UNDER the surface). The old "80 m"
+      // guard was distance, not time: at 100 m/s it allowed a breakup
+      // 0.8 s from the water. (v1.3.1: the old 0.35-per-check
       // rate broke up almost every fall in the air, so intact falls
       // never happened.)
       // v1.4.0: skipped while a breakup is already running — the
@@ -5867,7 +6209,11 @@ export class Helicarrier {
         // v1.4.1: the fall breakup reason follows the damage — a
         // burning ship tears as a fire kill (slow, smoky, cook-offs),
         // a cold wreck as a structural kill. Seeded per carrier.
-        if (speed > 25 && this.y > seaH0 + 80 && this._brkRng() < stress * 0.05) { this.breakUp(ctx, this.fires.length ? 'fire' : 'stressed in the fall'); return; }
+        // v1.7.7: time-to-water, not distance — (y - seaH) / |vy| is
+        // an upper bound (she is still accelerating), so 3 s of it
+        // guarantees the first release happens in the air.
+        const ttw = (this.y - seaH0) / Math.max(1, speed);
+        if (speed > 25 && ttw > 3 && this._brkRng() < stress * 0.05) { this.breakUp(ctx, this.fires.length ? 'fire' : 'stressed in the fall'); return; }
       }
       // v1.5.0 §3 freefall breakup: aerodynamic load grows with v²
       // and finishes already-weakened damage — a cracked deck, a
@@ -5912,6 +6258,20 @@ export class Helicarrier {
         if (cap.stage === cap.stages.length - 1 && !cap._sinkScaled) {
           cap._sinkScaled = true;
           cap.sinkDur *= sinkDurScale(cap.impactY, this._floorRestY(), floorY(this.x, this.z));
+          // v1.7.7 (item 4): the last-stage curve below is anchored at
+          // the y when the last stage STARTS, not at the sea level —
+          // the pre-last stages ease her down at 0.5 m/s from the
+          // contact altitude (~37 m up at stage entry), so a curve
+          // anchored at impactY teleports her ~37 m down in one frame
+          // at the stage boundary (the same snap the sinking branch
+          // had — measured 37.3 -> -0.3 in one sample interval).
+          // Scale the duration by the drop ratio so the sink SPEED
+          // is unchanged and only the time to the seabed grows.
+          cap._sinkStartY = this.y;
+          const capRestY0 = Math.max(this._floorRestY(), this._supportRestY());
+          const capDropStart = Math.max(55, cap._sinkStartY - capRestY0 + 5);
+          const capDropImpact = Math.max(55, cap.impactY - capRestY0 + 5);
+          cap.sinkDur *= capDropStart / capDropImpact;
         }
       }
       const listErr = cap.listTarget - this.list;
@@ -5931,8 +6291,13 @@ export class Helicarrier {
         // Item 2 fix (27 Nov): same floor-reach depth as the piece
         // branch — a level hull rests at -60 m, deeper than the old
         // fixed 55 m drop, so it would hover at -55 m and snap.
-        const capDrop = Math.max(55, cap.impactY - capRestY + 5);
-        const capCurveY = cap.impactY - f * f * capDrop + seaHc * (1 - f) * 0.8;
+        // v1.7.7 (item 4): anchor the curve at the last-stage-entry
+        // altitude (cap._sinkStartY, ~37 m), NOT at impactY — see the
+        // stage-advance block above. The bubbles still rise from the
+        // sea level (cap.impactY), which is where they belong.
+        const capStartY = (cap._sinkStartY !== undefined && cap._sinkStartY !== null) ? cap._sinkStartY : cap.impactY;
+        const capDrop = Math.max(55, capStartY - capRestY + 5);
+        const capCurveY = capStartY - f * f * capDrop + seaHc * (1 - f) * 0.8;
         this.y = Math.max(capCurveY, capRestY);
         this.bubbleT = (this.bubbleT || 0) - dt;
         if (this.bubbleT <= 0 && f < 0.9) { this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, cap.impactY, this.z, 6 + Math.floor(f * 8), 200); }
@@ -5982,8 +6347,16 @@ export class Helicarrier {
       const sinkRestY = Math.max(this._floorRestY(), this._supportRestY());
       // Item 2 fix (27 Nov): see the capsize branch — the drop must
       // reach the floor (level hull rests at -60 m).
-      const sinkDrop = Math.max(55, this.impactY - sinkRestY + 5);
-      const sinkCurveY = this.impactY - f * f * sinkDrop + waveH * (1 - f) * 0.8;
+      // v1.7.7 (item 4): the curve is anchored at the CONTACT altitude
+      // (_sinkPrevY — the carrier's y when the true lowest point
+      // touched the water), not at impactY (the sea surface). The old
+      // impactY anchoring teleported the ship ~46 m down in one frame
+      // at sinking entry (vy spike ~−835 m/s) — the "override" Nicholas
+      // reported. _sinkPrevY is set in _waterImpact; impactY is the
+      // fallback for any other entry into this branch.
+      const startY = (this._sinkPrevY !== undefined && this._sinkPrevY !== null) ? this._sinkPrevY : this.impactY;
+      const sinkDrop = Math.max(55, startY - sinkRestY + 5);
+      const sinkCurveY = startY - f * f * sinkDrop + waveH * (1 - f) * 0.8;
       this.y = Math.max(sinkCurveY, sinkRestY);
       this.vy = dt > 0 ? (this.y - prevY) / dt : 0;
       // v1.5.0 §4.2: flooding is a CASCADE, not a fill — the list

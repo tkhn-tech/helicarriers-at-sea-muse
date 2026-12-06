@@ -96,11 +96,17 @@ const GENTLE_CLOSING = 1.5;       // m/s — below this, contact is a nudge: sep
 const GRAZE_DEPTH = 0.5;          // m — shallower overlap is a brush-past: no damage (Hurricane v10.5)
 const CATASTROPHIC_CLOSING = 20;  // m/s — at/above this, a hit breaks the carrier up
 const AVOID_WINDOW = 30;      // s of game time a carrier steers clear after a collision (NEW-1 fix)
-const PIECE_HALF_BEAM = 42;   // hull half-beam for a piece OBB — the STL
-  // hull stations peak at 42 m mid-body, so 42 covers the real hull
-  // (35 would understate it and let hulls interpenetrate by up to 7 m
-  // a side before the shape even noticed). Bow/stern pieces are
-  // narrower in reality; the conservative max is the safe side.
+const PIECE_HALF_BEAM = 42;   // bare-hull half-beam (STL stations peak
+  // at 42 m mid-body) — the FALLBACK for pieces without segment bounds,
+  // and the whole-carrier body below. It is NOT the rendered section
+  // width: a hull section incl. rotor-pod fairings is up to 94.3 m
+  // half-width (measured on the live template, frag5-measure
+  // 2026-12-04). pieceBodies() uses the measured profile
+  // (HULL_PROFILE) instead; using 42 there let adjacent sections
+  // interpenetrate by up to ~55 m in rendered geometry while the
+  // collision snapshot reported clear (v1.7.7 item 5, fragment-audit
+  // Gap 1). Bow/stern pieces are narrower in reality; the banded
+  // profile is the safe side per station, not a single max.
 const PIECE_HALF_H_LEVEL = 20; // vertical half-extent of a level piece (keel -29..deck +5 about the centre, island aside)
 const GRID_CELL = 256;        // broadphase cell, m — a carrier spans ~2 cells, a piece ~1
 
@@ -214,13 +220,28 @@ function _pieceBoxBody(p, boxCx, boxCy, boxCz, hx, hy, hz, sub) {
   if (fl < 0.01) { // near-vertical piece: no horizontal forward — use heading
     fx = Math.sin(p.heading); fz = -Math.cos(p.heading);
   } else { fx /= fl; fz /= fl; }
-  // Horizontal projection of the tumbling box: a piece pitched up
-  // presents a shorter footprint and a taller vertical extent.
-  const cosP = Math.abs(Math.cos(p.pitch || 0));
-  const halfLen = Math.max(6, hz * cosP);
-  const halfH = Math.abs(Math.sin(p.pitch || 0)) * hz
-    + cosP * (Math.abs(Math.sin(p.roll || 0)) * hx + Math.abs(Math.cos(p.roll || 0)) * hy);
-  const halfBeam = hx;
+  // Horizontal footprint of the tumbling box: the 2-D SAT works on the
+  // box's projection onto the XZ plane, and the old formula
+  // (halfLen = hz·|cos pitch|, halfBeam = hx) under-covered it whenever
+  // the piece was ROLLED: a box rolled by ρ presents an across extent
+  // of |cos ρ|·hx + |sin ρ|·hy, and the along extent mixes pitch and
+  // roll the same way. At release the longitudinal halves are already
+  // ~0.6 rad apart, so the footprint under-covered by up to ~10 m and
+  // the resolver read "separated by 0.16 m" while rendered vertices
+  // crossed by 5–7 m (v1.7.7 item 5, Gap 3). The exact footprint is
+  // the projection of the box's 8 corners — cheap, and it uses only
+  // the group's matrixWorld (no pitch/roll properties to go stale).
+  // For a level piece it reduces to the old values exactly.
+  const rx = -fz, rz = fx;
+  let halfLen = 0, halfBeam = 0, halfH = 0;
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+    _v2.set(boxCx + sx * hx, boxCy + sy * hy, boxCz + sz * hz).applyMatrix4(g.matrixWorld);
+    const dx = _v2.x - cx, dy = _v2.y - cy, dz = _v2.z - cz;
+    halfLen = Math.max(halfLen, Math.abs(dx * fx + dz * fz));
+    halfBeam = Math.max(halfBeam, Math.abs(dx * rx + dz * rz));
+    halfH = Math.max(halfH, Math.abs(dy));
+  }
+  halfLen = Math.max(6, halfLen);
   // Sinking pieces sink at a fixed rate from sinkT (carrier.js derives y
   // from sinkT, it does not integrate a vy) — recover it analytically.
   // v1.4.0: sinkDur is size-scaled (audit F11), so the analytic vy uses
@@ -252,44 +273,233 @@ function _pieceBoxBody(p, boxCx, boxCy, boxCz, hx, hy, hz, sub) {
 // coordinates: for a lo cut the long side is +x when tanθ > 0, for a
 // hi cut it is −x. Local z = −d, so the segment [lo, hi] spans
 // z ∈ [−hi, −lo].
-function pieceBodies(p) {
-  const hb = p.halfBeamOverride || PIECE_HALF_BEAM;
-  let cy, hy;
-  if (p.assembly) { cy = 0; hy = p.halfHOverride || 3; }
-  else if (p.segLo !== undefined && p.segLo <= -47 && p.segHi >= -98) { cy = -5; hy = 25; }
-  else { cy = -12; hy = 18; }
-  const hz = (p.segLen || 60) / 2;
-  const cx = (p.centreLocal && p.centreLocal.x) || 0;
-  const cz = -(p.segCentre || 0) + ((p.centreLocal && p.centreLocal.z) || 0);
-  const diag = p.diagAngle || 0;
-  if (!diag || (!p.diagLo && !p.diagHi) || p.assembly) {
-    return [_pieceBoxBody(p, cx, cy, cz, hb, hy, hz, 0)];
-  }
-  const leg = hb * Math.abs(Math.tan(diag));
-  const legLo = p.diagLo ? leg : 0, legHi = p.diagHi ? leg : 0;
-  const zLoM = -p.segHi + legHi, zHiM = -p.segLo - legLo;
+// v1.7.7 item 5 (fragment-audit Gap 1): the boxes follow the MEASURED
+// rendered width profile, banded along the piece's span, instead of a
+// fixed 42 m half-beam. Measured on the live template (frag5-measure,
+// 2026-12-04): rendered half-width incl. rotor-pod fairings is 94.3 m
+// at the pod stations, 48 m amidships, ~25 m at bow/stern. The old
+// fixed 42 m left the pod fairings (|x| in (42, 94.3]) uncovered by
+// up to 52.5 m a side, and the diagonal leg (computed from 42) short
+// by up to 52·tanθ ≈ 36 m at the outer edges — so two adjacent
+// sections tilted 10–40° at release crossed by up to ~55 m in rendered
+// geometry (vertices at the neighbour's segment centre) while the
+// collision snapshot reported minGap +1.3…+6.6, zero violations.
+// Banding keeps the birth abutment exact: adjacent sections evaluate
+// the SAME profile at the SAME stations, so their boxes touch but do
+// not overlap at a shared cut; the diagonal leg is computed from the
+// profile width AT the cut, which is identical on both sides of a
+// shared cut by construction. The only remaining under-cover is the
+// short-corner triangle of a diagonal wedge (≤ leg/2 at the extreme
+// corner) — a measured residual, not a hidden one. Deck slices get
+// the same banded boxes (their old hb=34 left a 189 m slab shaped
+// like a 68 m one — Gap 2); other assemblies keep their single box
+// from their overrides (their rendered extents already match).
+const HULL_PROFILE = [ // [dLo, dHi, halfWidth] in carrier d-units (d = -z)
+  [-166.5, -106, 25],  // stern taper (measured ~5–20 m at |z| = 150)
+  [-106, -54, 95],     // aft pod fairings (measured 94.3)
+  [-54, 25, 48],       // amidships hull (measured 48 at d = 0)
+  [25, 100, 95],       // forward pod fairings (measured 83 at d = 35, 94.3 at d = 70–100)
+  [100, 106, 48],      // taper past the forward fairing
+  [106, 166.5, 25],    // bow taper
+];
+// v1.7.7 item 5: the profile is measured from the rendered hull, but
+// the measurement is station-sampled — the rendered hull overshoots it
+// by ~0.6 m at the amidships band (a vertex at x=48.6 where the profile
+// says 48). A 2 m margin on the half-width covers that overshoot: the
+// two sides of a shared cut use the same widened width, so their boxes
+// still abut exactly at birth (the cut is in d for transverse/diagonal
+// bands; for longitudinal halves the x=0 edge is fixed and only the
+// outer edge moves).
+const PROFILE_MARGIN = 2;
+function hullHalfWidth(d) {
+  for (const [lo, hi, w] of HULL_PROFILE) if (d >= lo && d <= hi) return w + PROFILE_MARGIN;
+  return 25 + PROFILE_MARGIN;
+}
+// Bands of [dLo, dHi] ∩ [lo, hi], each with its profile half-width.
+function profileBands(lo, hi) {
   const out = [];
-  if (zHiM - zLoM > 4) {
-    out.push(_pieceBoxBody(p, cx, cy, (zLoM + zHiM) / 2, hb, hy, (zHiM - zLoM) / 2, 0));
+  for (const [blo, bhi, w] of HULL_PROFILE) {
+    const a = Math.max(lo, blo), b = Math.min(hi, bhi);
+    if (b - a > 0.5) out.push([a, b, w + PROFILE_MARGIN]);
   }
+  return out;
+}
+// v1.7.7 item 5: exported for probes — the box-coverage check tests
+// rendered vertices against exactly these boxes (frag5-boxcheck).
+export function pieceBodies(p) {
+  // Assemblies other than deck slices: one box from their overrides
+  // (pod duct r=19, island ~24×36 m, strip 12×2×50 — rendered extents
+  // already match; the audit found no gap there).
+  if (p.assembly && p.assembly !== 'deck') {
+    const hb = p.halfBeamOverride || PIECE_HALF_BEAM;
+    const hy = p.halfHOverride || 3;
+    const hz = (p.segLen || 60) / 2;
+    return [_pieceBoxBody(p, 0, 0, 0, hb, hy, hz, 0)];
+  }
+  // Hull sections and deck slices: banded boxes from the profile.
+  // Span in d-units and the local-z mapping:
+  //   hull section: local z = -d, span [p.segLo, p.segHi]
+  //   deck slice:   local z' = C - d with C = (srcRegion.lo +
+  //     srcRegion.hi)/2 (the slice is recentred on its centre; its
+  //     segLo/segHi are piece-local, so the d-span comes from srcRegion)
+  let lo, hi, deckC = null;
+  if (p.assembly === 'deck' && p.srcRegion && p.srcRegion.type === 'seg') {
+    lo = p.srcRegion.lo; hi = p.srcRegion.hi;
+    deckC = (lo + hi) / 2;
+  } else if (p.segLo !== undefined && p.segHi !== undefined) {
+    lo = p.segLo; hi = p.segHi;
+  } else {
+    // No segment bounds (should not happen for hull pieces): the old
+    // single box, so nothing silently loses its shape.
+    const hb = p.halfBeamOverride || PIECE_HALF_BEAM;
+    const hy = p.halfHOverride || 18;
+    const hz = (p.segLen || 60) / 2;
+    const cx = (p.centreLocal && p.centreLocal.x) || 0;
+    const cz = -(p.segCentre || 0) + ((p.centreLocal && p.centreLocal.z) || 0);
+    return [_pieceBoxBody(p, cx, p.assembly ? 0 : -12, cz, hb, hy, hz, 0)];
+  }
+  const diag = p.diagAngle || 0;
+  const tanA = Math.abs(Math.tan(diag));
+  // Diagonal leg from the profile width AT the cut — identical on both
+  // sides of a shared cut, so the end boxes tile it exactly at birth.
+  const legLo = p.diagLo ? hullHalfWidth(lo) * tanA : 0;
+  const legHi = p.diagHi ? hullHalfWidth(hi) * tanA : 0;
+  const half = (p.segKind === 'longPort' || p.segKind === 'longStbd')
+    ? (p.segKind === 'longPort' ? -1 : 1) : 0; // longitudinal: one side only
+  const out = [];
+  let sub = 0;
+  const addBand = (d0, d1, w) => {
+    // Vertical: island bands (overlapping the island d-range) reach
+    // the island top (+20); other hull bands keel -30..deck +6; a deck
+    // slice is recentred on its own centre with halfHOverride.
+    let cy, hy;
+    // Deck slice: the slice is a clipped clone of the carrier group —
+    // real deck + real hull sides — recentred on the section centroid
+    // (fieldShift.y = −yC), so its rendered height is the section's
+    // real 36 m (keel −30 to deck +6, carrier-local), NOT the 20 m
+    // halfHOverride = 10 (v1.6.5's "light slab" value). With hy = 10
+    // two stacked strips' boxes cleared while their hull sides crossed
+    // by ~21 m, and the crossing froze at rest (rested pieces are
+    // immovable) — Gap 2. The box now matches the rendered height:
+    // centre −12 + fieldShift.y, half-height 18.
+    if (p.assembly === 'deck') { cy = -12 + (p.fieldShift ? p.fieldShift.y : 0); hy = 18; }
+    else if (d0 <= -47 && d1 >= -98) { cy = -5; hy = 25; }
+    else { cy = -12; hy = 18; }
+    const cz = deckC !== null ? deckC - (d0 + d1) / 2 : -(d0 + d1) / 2;
+    const hz = (d1 - d0) / 2;
+    if (half === 0) out.push(_pieceBoxBody(p, 0, cy, cz, w, hy, hz, sub++));
+    else out.push(_pieceBoxBody(p, half * w / 2, cy, cz, w / 2, hy, hz, sub++));
+  };
+  // Main box, banded, over the full-width d-range.
+  const mLo = lo + legLo, mHi = hi - legHi;
+  if (mHi - mLo > 4) for (const [b0, b1, w] of profileBands(mLo, mHi)) addBand(b0, b1, w);
   const s = Math.sign(Math.tan(diag)) || 1;
-  if (p.diagLo) {
-    // Lo end: long side is +x for tanθ > 0 (cut z = −lo + x·tanθ).
-    out.push(_pieceBoxBody(p, cx + s * hb / 2, cy, -p.segLo, hb / 2, hy, leg, 1));
+  // Diagonal ends: a STAIRCASE, not one long-side rectangle (v1.7.7
+  // item 5, Gap 1 — the strip). The old single rectangle covered the
+  // wedge's long side but left the short-corner triangle (up to
+  // leg = w·tanθ ≈ 76 m at θ = 38°) covered by NO box — worse, it
+  // covered the NEIGHBOUR's strip, so the resolver was blind to the
+  // strip crossing (OBB 48 m after the banded-box fix, vertex counts
+  // in the hundreds at terminal, all near the cuts). No axis-aligned
+  // box can cover the strip without overlapping the neighbour's
+  // rectangle at birth (the strip's bounding box IS that rectangle),
+  // so the end is covered by steps that follow the cut plane: at step
+  // k (midpoint d_m) the wedge spans x ∈ [xLo(d_m), xHi(d_m)] with
+  // xLo = clamp((lo − d_m)/tanT, −w, w) and xHi = clamp((hi −
+  // d_m)/tanT, −w, w), tanT SIGNED. The two pieces at a shared cut use the SAME
+  // step boundaries and the SAME midpoint evaluation, so their step
+  // boxes abut exactly along the plane at birth (no false overlap).
+  // Within a step the true plane moves by ±(h/2)·sinθ perpendicular
+  // — ≤ ~5 m for h = 15 m — so the blind band shrinks from leg (≈76 m)
+  // to ~5 m, and the resolver sees the crossing once it passes the band.
+  const endSteps = (cut, leg) => {
+    if (!leg) return;
+    const w = hullHalfWidth(cut);
+    const n = Math.max(2, Math.ceil((2 * leg) / 15));
+    const d0 = cut - leg, d1 = cut + leg;
+    // The wedge is d in [lo - x*tanT, hi - x*tanT] (see diagonalPlane:
+    // lo plane d = lo - x*tanT, hi plane d = hi - x*tanT, tanT signed),
+    // so at a step's midpoint d_m its x-range is [(lo - d_m)/tanT,
+    // (hi - d_m)/tanT], clamped to +-w. Using the SIGNED tanT (not
+    // |tanT|) keeps the two pieces at a shared cut on the same plane.
+    const tanT = Math.tan(diag);
+    for (let k = 0; k < n; k++) {
+      const a = d0 + (d1 - d0) * k / n, b = d0 + (d1 - d0) * (k + 1) / n;
+      const dm = (a + b) / 2;
+      const xA = (lo - dm) / (tanT || 1e-9), xB = (hi - dm) / (tanT || 1e-9);
+      const xLo = Math.max(-w, Math.min(w, Math.min(xA, xB)));
+      const xHi = Math.max(-w, Math.min(w, Math.max(xA, xB)));
+      const hx = (xHi - xLo) / 2;
+      if (hx < 0.5) continue;
+      const cx = (xLo + xHi) / 2;
+      const cz = deckC !== null ? deckC - (a + b) / 2 : -(a + b) / 2;
+      const hz = (b - a) / 2;
+      const { cy, hy } = (a <= -47 && b >= -98) ? { cy: -5, hy: 25 } : { cy: -12, hy: 18 };
+      out.push(_pieceBoxBody(p, cx, cy, cz, hx, hy, hz, sub++));
+    }
+  };
+  if (p.diagLo) endSteps(lo, legLo);
+  if (p.diagHi) endSteps(hi, legHi);
+  // v1.7.7 fix (triangle test, defect 1): ROTOR GUARD boxes. The
+  // rotor-disc volume (fan + blur + duct cap, radius r about the pod
+  // station) is real rendered geometry that sticks out past the hull
+  // profile at the pod stations — and past a diagonal cut plane by up
+  // to ~15 m where the cut passes near a pod. The banded hull boxes
+  // end at the profile (and the end staircase under-covers the cut by
+  // a ~5 m blind band), so the resolver never saw the disc: two
+  // sections that drifted together after a collision breakup came to
+  // rest with one section's pod-3 rotor assembly embedded in the
+  // other's hull (2,714 exact triangle crossings, 4.26 m deep). Each
+  // pod whose disc intersects this section's span gets one
+  // axis-aligned guard box over the full disc cylinder (centre
+  // (pod.x, pod.y, pod.z), half-extents r+2, 4, r+2) — the disc is a
+  // horizontal circle, so the square box covers it exactly. The box
+  // sits INSIDE the hull bands in y (fan plane -2.5 ± 4, bands
+  // -30..+6) and only extends the shape past the segment ends in d,
+  // i.e. at a cut. A guard box that straddles a shared cut overlaps
+  // the neighbour's boxes at birth by up to ~17 m — the newborn
+  // deconfliction (resolvePiecePair, first 0.5 game-s, uncapped)
+  // removes it before the first render, inside the ~24 m envelope
+  // debris is already born overlapping by; the pieces open with a
+  // blast-sized gap at that cut instead of a silently embedded disc.
+  // Deck slices hide their fans (they leave as their own pieces), so
+  // they need no guard; assemblies already box their own duct.
+  if (p.assembly !== 'deck') {
+    const pods = (p.parentCarrier && p.parentCarrier.template && p.parentCarrier.template.podLocals) || null;
+    if (pods) {
+      for (const pd of pods) {
+        const r = pd.r || 19;
+        // Disc d-range vs this section's d-span (d = -z).
+        const dPod = -pd.z;
+        if (dPod + r < lo || dPod - r > hi) continue;
+        // Longitudinal halves keep only their own side's pods.
+        if (half === -1 && pd.x >= 0) continue;
+        if (half === 1 && pd.x < 0) continue;
+        out.push(_pieceBoxBody(p, pd.x, pd.y, pd.z, r + 2, 4, r + 2, sub++));
+      }
+    }
   }
-  if (p.diagHi) {
-    // Hi end: long side is −x for tanθ > 0.
-    out.push(_pieceBoxBody(p, cx - s * hb / 2, cy, -p.segHi, hb / 2, hy, leg, 2));
-  }
-  return out.length ? out : [_pieceBoxBody(p, cx, cy, cz, hb, hy, hz, 0)];
+  if (out.length) return out;
+  // Degenerate (legs consumed the whole segment): one box at the
+  // profile max over the span, so the piece keeps a shape.
+  let wMax = 25;
+  for (const [, , w] of profileBands(lo, hi)) wMax = Math.max(wMax, w);
+  const cz = deckC !== null ? deckC - (lo + hi) / 2 : -(lo + hi) / 2;
+  return [_pieceBoxBody(p, half ? half * wMax / 2 : 0, -12, cz, half ? wMax / 2 : wMax, 18, (hi - lo) / 2, 0)];
 }
 
 // Every solid body in the round: carriers (alive/falling/sinking/
 // rested) plus the live pieces of every carrier, including carriers
 // already 'gone' whose pieces are still falling/sinking. A diagonal
-// piece contributes several boxes (pieceBodies); floating pieces are
-// NOT solid — like wreckage, they are debris to sail through, not
-// obstacles (v1.6.0 B2). Rested pieces ARE solid (v1.7.2, sinking
+// piece contributes several boxes (pieceBodies); floating pieces ARE
+// solid (v1.7.7 §10 — Nicholas 2026-12-05: "All pieces should be
+// solid", reversing the v1.6.0 B2 decision that floating pieces were
+// debris to sail through, not obstacles). A floating piece still
+// settles: its y is a draft chase (canMoveY already excludes it, so
+// vertical contacts fall back to a horizontal shove — the correct
+// axis for two pieces at the same waterline), its x/z integrate vx/vz
+// with drag so resolver pushes persist, and its floodF keeps growing
+// toward the sinking handover. Rested pieces ARE solid (v1.7.2, sinking
 // solidity) — a wreck on the seabed is still steel, and a sinking
 // piece must rest on it, never pass through it.
 export function solidBodies(G) {
@@ -303,7 +513,7 @@ export function solidBodies(G) {
       if (p.held) continue;
       // v1.6.3: a plunging piece is a solid body too — it is still
       // falling, just in water, with a real integrated vy.
-      if (p.state === 'falling' || p.state === 'sinking' || p.state === 'plunging' || p.state === 'rested') out.push(...pieceBodies(p));
+      if (p.state === 'falling' || p.state === 'sinking' || p.state === 'plunging' || p.state === 'rested' || p.state === 'floating') out.push(...pieceBodies(p));
     }
   }
   return out;

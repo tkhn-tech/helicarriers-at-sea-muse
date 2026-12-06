@@ -22,9 +22,30 @@ export const RAILGUN_MUZZLE_V = 1800;   // m/s, straight-line (no drop)
 export const RAILGUN_DMG = 40;          // per hit (D1: SAM-equivalent)
 export const RAILGUN_RELOAD = 90;       // s per gun, alternating — v1.7.2 rebalance (was 8): the opening salvo decided 8v8 battles in ~21 game-s (4 kills, 81 shots/72 hits). The steady-rate model (enemy fleet lands ~9.5 hits on the focus in the first 60 s vs ~36, below the ~12-18-hit kill cost) does NOT cover the synchronised t=0 volley: all 8 guns start ready, and a volley can cluster 5 of 8 hits into the reactor zone and detonate it in ~3 s (measured on reload-only code). The opening is made survivable by the COMBINED v1.7.2 changes — spawn separation (only the nearest ships in range at t=0), hold-fire on blocked lines, and +20% zone health (reactor now needs 5 hits) — and the combined salvo probe measured it: first kill t=52.5, 1 kill in the first 60 s, jets airborne (max 26) while the fleets are nearly intact. Damage, range, aim unchanged.
 export const RAILGUN_PROX_FUSE = 15;    // m
-export const RAILGUN_ARC = 100;         // deg off the bow (half-angle)
-export const RAILGUN_ELEV_MIN = -75;    // deg
-export const RAILGUN_ELEV_MAX = 75;     // deg
+// v1.7.7: VENTRAL mount (was bow deck). The turret trains a full 360° —
+// no blind stern sector any more — but a ventral gun cannot shoot UP
+// through its own hull, so the arc is a HULL-CLEARANCE arc, not a fixed
+// bearing limit: _inArc() below ray-marches the slug path + barrel
+// sweep against the hull profile (carrier._ventralClear, 2 m safety
+// margin). MEASURED arc (v177-arc.mjs, same logic): level-blind sector
+// bearings 152°–208.5° off the bow (57° wide, dead astern — the old
+// bow turret's was 160°); max clearing elevation by bearing: 0°→+38°,
+// 30°→+35°, 45°→+31°, 60°→+25°, 90°→+10°, 120°→+5°, 150°→+1°,
+// 165°/180°→−6° (astern: downward shots only). Downward: −75° at every
+// bearing. What it can no longer hit: targets far ABOVE the ship
+// (overhead / high-elevation targets the bow turret reached at +75°);
+// same-altitude targets are engageable at every bearing except the
+// 57° dead-astern level wedge. RAILGUN_ARC is now the train limit
+// (180° = full circle).
+export const RAILGUN_ARC = 180;         // deg off the bow (half-angle) — full train
+export const RAILGUN_ELEV_MIN = -75;    // deg (mechanical; clearance narrows the usable band by bearing)
+export const RAILGUN_ELEV_MAX = 75;     // deg (mechanical; clearance narrows the usable band by bearing)
+// v1.7.7: ventral turret geometry (carrier-local, shared with carrier.js
+// _buildWeapons — the muzzle/pivot the clearance test marches from).
+export const VENTRAL_MOUNT_Z = -140;    // bow underside station (keel -17.2 m)
+export const VENTRAL_TRAIN_Y = -18.6;   // train origin, just below the keel
+export const VENTRAL_PIVOT = { x: 0, y: -21.1, z: -142 }; // elev origin (barrel pivot)
+export const VENTRAL_MUZZLE = { x: 0, y: -21.1, z: -158 }; // muzzle (per gun at x ±1.6)
 export const ROCKET_RANGE = 4500;       // m
 export const ROCKET_SPEED = 200;        // m/s
 export const ROCKET_RELOAD = 90;        // s per carrier, one out at a time
@@ -66,6 +87,7 @@ const _UP = new THREE.Vector3(0, 1, 0);
 const _beamV = new THREE.Vector3();
 const _beamDir = new THREE.Vector3();
 const _beamMid = new THREE.Vector3();
+const _chargeWhite = new THREE.Color(0xffffff); // v1.7.7: rail charge-up lerp target
 let _beamGeo = null;
 function beamGeometry() {
   if (!_beamGeo) _beamGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
@@ -353,6 +375,7 @@ export class RailgunSystem {
     this.trainYaw = 0;   // turret train, local rad (0 = bow)
     this.elev = 0;       // barrel elevation, local rad
     this.recoil = 0;     // 0..1 slide-back amount, eases to 0
+    this.charge = 0;     // v1.7.7: 0..1 charge-up glow, driven in update()
     this.shotsFired = 0;
     this.rocketsFired = 0;
     this.blasts = 0;     // rockets that detonated (probe accounting)
@@ -409,10 +432,17 @@ export class RailgunSystem {
     const elev = Math.atan2(wy - c.y, horiz);
     return { bearing, elev };
   }
+  // v1.7.7: ventral arc — full 360° train, but the shot must clear the
+  // own hull (ray-march + barrel sweep, carrier._ventralClear). A fixed
+  // bearing limit would be a lie for a ventral gun: the limit is
+  // elevation-by-bearing, and it is the hull that sets it.
   _inArc(bearing, elev) {
-    return Math.abs(bearing) <= (RAILGUN_ARC * Math.PI / 180)
-      && elev >= (RAILGUN_ELEV_MIN * Math.PI / 180)
-      && elev <= (RAILGUN_ELEV_MAX * Math.PI / 180);
+    if (Math.abs(bearing) > (RAILGUN_ARC * Math.PI / 180)) return false;
+    if (elev < (RAILGUN_ELEV_MIN * Math.PI / 180) || elev > (RAILGUN_ELEV_MAX * Math.PI / 180)) return false;
+    if (this.carrier && typeof this.carrier._ventralClear === 'function') {
+      return this.carrier._ventralClear(bearing, elev);
+    }
+    return true; // carrier without a ventral mount (should not happen) — old behaviour
   }
   _fireControl(G) {
     const c = this.carrier;
@@ -545,10 +575,12 @@ export class RailgunSystem {
     this.reloadT[gunIdx] = RAILGUN_RELOAD;
     this.shotsFired++;
     this.recoil = 1;
-    // Muzzle flash + tracer (≤8 particles, 0.25 s life, 3× CIWS speed).
+    this.charge = 0; // charge-up glow discharges the moment the gun fires
+    // Muzzle flash + tracer (v1.7.7: flash sprite bigger/brighter for the
+    // ventral mount — the flash is the gun's visible signature from below).
     if (ctx.vfx && ctx.vfx.liveParticles() < 1200) {
       ctx.vfx.burst(muzzle.x, muzzle.y, muzzle.z, 10, [1, 0.8, 0.4], 6, 2);
-      ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.25, 12, 12, 1, 0xffa040, 0.9);
+      ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.4, 20, 20, 1, 0xffa040, 0.95);
       for (let i = 0; i < 8; i++) {
         const f = 0.05 + Math.random() * 0.1;
         ctx.vfx.spawnParticle(
@@ -684,6 +716,15 @@ export class RailgunSystem {
     // Clear it here so the pointer is honest for every shooter.
     if (this.target && !this.target.alive) this.target = null;
     if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
+    // v1.7.7: a dead ship's rails go dark — the charge-up must not freeze
+    // at its last value on a falling carrier (update returns below).
+    if (!c.alive && this.charge !== 0) {
+      this.charge = 0;
+      if (c.turret) {
+        for (const m of (c.turret.rails || [])) { if (m.userData.base) m.color.copy(m.userData.base); }
+        for (const m of (c.turret.chargeGlow || [])) m.opacity = 0.12;
+      }
+    }
     if (!c.alive) return;
     for (let i = 0; i < 2; i++) this.reloadT[i] -= dt;
     this.rocketT -= dt;
@@ -726,6 +767,33 @@ export class RailgunSystem {
     if (c.turret) {
       if (c.turret.train) c.turret.train.rotation.y = -this.trainYaw;
       if (c.turret.elev) c.turret.elev.rotation.x = this.elev;
+    }
+    // v1.7.7: charge-up glow — over the last 2 s before the next gun
+    // fires (target acquired, in arc, turret nearly on), the glowing
+    // rails brighten toward white and the muzzle glow swells. Purely
+    // visual: the fire itself, its timing and its damage are unchanged.
+    // A gun that never fires (no target, out of arc, deck wrecked) never
+    // charges, so the glow is an honest tell that a shot is coming.
+    let charge = 0;
+    if (this.gunsLive && this.target) {
+      const nextReload = Math.min(this.reloadT[0], this.reloadT[1]);
+      const onTarget = Math.abs(angDiff(wantYaw, this.trainYaw)) < TURRET_AIM_TOL * 2
+        && Math.abs(wantElev - this.elev) < TURRET_AIM_TOL * 2;
+      const tgtBE = this._bearingElevTo(this.target.x, this.target.y, this.target.z);
+      if (nextReload > 0 && nextReload < 2 && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev)) {
+        charge = 1 - nextReload / 2;
+      }
+    }
+    this.charge = charge;
+    if (c.turret) {
+      const white = _chargeWhite;
+      for (const m of (c.turret.rails || [])) {
+        if (!m.userData.base) m.userData.base = m.color.clone();
+        m.color.copy(m.userData.base).lerp(white, charge * 0.7);
+      }
+      for (const m of (c.turret.chargeGlow || [])) {
+        m.opacity = 0.12 + 0.65 * charge;
+      }
     }
     if (!this.gunsLive) return; // deck wrecked — railguns silent (spec §1.2)
     // Fire when the turret is actually on target, in arc, in range —

@@ -1318,13 +1318,16 @@ function drawMinimap() {
     g.save();
     g.translate(px(c.x), pz(c.z));
     g.rotate(c.heading); // canvas: nose-up triangle rotated by heading (0 = -Z = up)
-    // v1.7.0: railgun blind arc — the stern sector the bow turret
-    // cannot reach (±80° around the stern, 160° total), as a faint
-    // wedge. Bow is −y (canvas angle −90°), stern +y (+90°), so the
-    // blind sector runs 10°..170°.
+    // v1.7.7: railgun level-blind arc — the dead-astern sector the
+    // VENTRAL turret cannot reach at level elevation (bearings
+    // 152°..208.5° off the bow, 57° wide; the old bow turret's was
+    // 160°). Bow is −y (canvas angle −90°), stern +y (+90°), so the
+    // sector runs 62°..118.5°. Targets BELOW the ship are engageable
+    // astern (the ventral gun shoots down at −75°) — this wedge is
+    // the level-fire blind sector only.
     if (c.guns && c.state === 'alive') {
       g.beginPath(); g.moveTo(0, 0);
-      g.arc(0, 0, 3500 / R * W / 2, 10 * Math.PI / 180, 170 * Math.PI / 180);
+      g.arc(0, 0, 3500 / R * W / 2, 62 * Math.PI / 180, 118.5 * Math.PI / 180);
       g.closePath(); g.fillStyle = 'rgba(228,87,46,0.07)'; g.fill();
     }
     // v1.6.8 friendly fire: a carrier hit by its own side in the last
