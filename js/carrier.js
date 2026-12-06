@@ -450,6 +450,149 @@ function hullSectionAt(z) {
   }
   return { w: 30, k: -20 };
 }
+// v1.7.8: the ventral fairing's top edge — the MEASURED bow-rake
+// bottom (hull_19, upward raycast on the live carrier, v178 diag
+// probe) + 0.5 m embed into the hull, at the fairing's stations.
+// Sampled at 0.5 m (v178-sample): the bottom is flat across the
+// fairing width and piecewise-linear in z with facet creases — the
+// first table (2 m stations, linear interpolation) left a -0.92 m gap
+// at the aft-starboard corner, where the surface stays at -9.23
+// through z -134.5 before dropping to -12.05 at -133. These stations
+// are windowed maxima (max over +-0.5 m) + 0.5, so every station
+// embeds >= 0.5 m and the polyline between stations never dips below
+// the surface. The profile keel (-17.2 at z -140) is NOT the reference
+// here: the rendered bottom there is -7.7 — the profile's sharp dip
+// at -140 does not exist in the rendered hull, which is why the
+// v1.7.7 mount hung ~10 m below the belly.
+const FAIRING_TOP = [
+  [-145, -5.56], [-143.5, -5.56], [-142.5, -6.10], [-141.5, -7.20], [-140.5, -7.20],
+  [-139.5, -7.20], [-138.5, -7.20], [-137.5, -7.20], [-136.5, -7.38],
+  [-135.5, -8.73], [-134.5, -8.73], [-134, -8.73],
+];
+function fairingTopAt(z) {
+  const st = FAIRING_TOP;
+  if (z <= st[0][0]) return st[0][1];
+  if (z >= st[st.length - 1][0]) return st[st.length - 1][1];
+  for (let i = 0; i < st.length - 1; i++) {
+    if (z >= st[i][0] && z <= st[i + 1][0]) {
+      const f = (z - st[i][0]) / (st[i + 1][0] - st[i][0]);
+      return st[i][1] + f * (st[i + 1][1] - st[i][1]);
+    }
+  }
+  return -8;
+}
+// v1.7.8 pebble: the fairing's lower surface — a smooth heightfield
+// f(x, z) over the footprint |x| <= 5.4, z -145..-134. Flat (-18.3)
+// over the turret contact (|x| <= 3.6 AND -143.6 <= z <= -136.6 —
+// covers the traverse ring r 3.4 and the collar 4.5x6, both with
+// margin), then a cosine smoothstep blend out to the rim, where f
+// meets the top edge (embed >= 0.5 m). The blend is C1 everywhere:
+// no flat facets, no 90-degree corners like the wedge. Honest
+// limits of the shape, measured by the v178b probe: the blend is
+// steep (the fairing is ~11 m tall on a 10.8 m base), so the surface
+// turns tightest at the flat-bottom edge (max dihedral ~59 deg over
+// 0.15 m cells — a soft roll, not a hard edge) and it crosses the
+// hull-bottom plane at ~70 deg, so the junction reads as a smooth
+// weld line where the blister emerges from the hull, not an invisible
+// merge — the slope reaches 0 only at the rim itself, 0.5 m inside
+// the hull. That is the price of the height; a truly tangent merge
+// would need a much wider footprint than the bow underside allows. Front rim at z -145 (was -143.5): the flat bottom ends
+// at the ring disc (front -143.6), so the old rim left the nose a
+// 0.4 m run — a lip so tight it would read as a hard edge at frame
+// scale. At -145 the nose has a 1.4 m run and a real radius, and the
+// hull bottom is -6.06 flat across the width at z -144 (v178-sample),
+// so the -145 station embeds the same 0.5 m.
+function _sstep01(t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+function fairingBlendAt(x, z) {
+  const bx = _sstep01((Math.abs(x) - 3.6) / 1.8);
+  const bzF = _sstep01((-143.6 - z) / 1.4);
+  const bzA = _sstep01((z + 136.6) / 2.6);
+  const bz = bzF > bzA ? bzF : bzA;
+  return bx + bz - bx * bz; // smooth union: 0 in the flat region, 1 on the rim
+}
+function fairingBottomAt(x, z) {
+  return -18.3 + (fairingTopAt(z) + 18.3) * fairingBlendAt(x, z);
+}
+// v1.7.8 pebble: build the fairing as a closed heightfield solid.
+// Lower surface: (x, fairingBottomAt(x, z), z) over the footprint;
+// top cap: (x, fairingTopAt(z), z) — inside the hull, never visible,
+// but it closes the solid (and carries the fairing in the triangle
+// inventories). The two grids share rim positions (B = 1 there, so the
+// lower surface meets the cap), and smooth normals are computed over
+// each grid. Grid 0.15 m: fine enough that the nose (1.4 m run) and
+// the flanks shade smoothly. Winding: lower-surface triangles face
+// down/outward, cap triangles face up (verified by the v178b probe's
+// normal check — a flipped winding would light the fairing inside-out).
+function buildFairingGeometry() {
+  const NX = 72, NZ = 74; // x -5.4..5.4 (0.15 m), z -145..-134 (~0.149 m)
+  const x0 = -5.4, z0 = -145, dx = 10.8 / NX, dz = 11 / NZ;
+  const pos = [], idx = [];
+  for (let j = 0; j <= NZ; j++) {
+    const z = z0 + j * dz;
+    for (let i = 0; i <= NX; i++) {
+      const x = x0 + i * dx;
+      pos.push(x, fairingBottomAt(x, z), z);
+    }
+  }
+  const cap0 = pos.length / 3;
+  for (let j = 0; j <= NZ; j++) {
+    const z = z0 + j * dz;
+    for (let i = 0; i <= NX; i++) {
+      const x = x0 + i * dx;
+      pos.push(x, fairingTopAt(z), z);
+    }
+  }
+  const W = NX + 1;
+  for (let j = 0; j < NZ; j++) {
+    for (let i = 0; i < NX; i++) {
+      const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
+      idx.push(a, b, c, b, d, c); // lower surface: outward normal down
+      const a2 = cap0 + a, b2 = cap0 + b, c2 = cap0 + c, d2 = cap0 + d;
+      idx.push(a2, c2, b2, b2, c2, d2); // top cap: outward normal up
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+// v1.7.8 pebble: a panel seam that hugs the fairing's curved surface —
+// a thin ribbon patch over an (x, z) rectangle, lifted 0.06 m along
+// the surface normal so it reads as a panel line without floating.
+// The wedge's straight boxes cannot follow a curved flank (a vertical
+// box at x +-5.46 would stand off the surface for most of its height).
+function fairingSeamPatch(x0, x1, z0, z1) {
+  const NU = 12, NV = 3;
+  const pos = [], idx = [];
+  for (let j = 0; j <= NV; j++) {
+    const z = z0 + (z1 - z0) * (j / NV);
+    for (let i = 0; i <= NU; i++) {
+      const x = x0 + (x1 - x0) * (i / NU);
+      const h = 0.05;
+      const fx = (fairingBottomAt(x + h, z) - fairingBottomAt(x - h, z)) / (2 * h);
+      const fz = (fairingBottomAt(x, z + h) - fairingBottomAt(x, z - h)) / (2 * h);
+      const inv = 1 / Math.hypot(fx, 1, fz);
+      const nx = -fx * inv, ny = inv, nz = -fz * inv;
+      const y = fairingBottomAt(x, z);
+      pos.push(x + nx * 0.06, y + ny * 0.06, z + nz * 0.06);
+    }
+  }
+  const W = NU + 1;
+  for (let j = 0; j < NV; j++) {
+    for (let i = 0; i < NU; i++) {
+      const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
+      idx.push(a, b, c, b, d, c);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, DM.darkMark);
+  m.name = 'hull_turretFairingSeam';
+  return m;
+}
 // v1.4.0 fragmentation realism (research §2): seeded RNG + jagged
 // fracture paths. A clip plane is flat by definition, so jaggedness
 // cannot come from the plane — it comes from geometry added at the cut
@@ -2706,6 +2849,44 @@ export class Helicarrier {
     hatch.name = 'vlsHatch';
     this.group.add(hatch);
     this.turret = { train, elev, slide, muzzles, rails, chargeGlow };
+    // v1.7.8: ventral fairing — grounds the turret to the hull. The
+    // v1.7.7 mount was placed against the profile keel (-17.2 at
+    // z -140), but the RENDERED hull bottom at the mount station is
+    // -7.7 (hull_19; the bow underside is a long shallow rake, not
+    // the profile's sharp dip) — measured by the v178 diag probe, and
+    // the exact gap Nicholas photographed: collar top (-17.1) ~9.5 m
+    // below the hull, housing top (-18.6) ~11 m below. The fairing is
+    // a smooth pebble (heightfield solid), FIXED to the hull
+    // (this.group, not the train — it does not rotate), whose top
+    // edge follows the measured bow rake (FAIRING_TOP, +0.5 m embed)
+    // and whose flat bottom at -18.3 meets the traverse ring
+    // (top -18.4) and housing (top -18.6). Same turret, same size —
+    // the fairing is attachment structure, not a bigger gun. The
+    // pebble sits entirely inside the bow segment (-166..-83), so
+    // breakup slicing never cuts through it (same rule as the
+    // turret); its lowest point (-18.3) is above the turret's
+    // (-21.1), so the water-contact and lowest-point math are
+    // unchanged. Named hull_turretFairing* so the enemy livery tints
+    // it with the hull and it rides the bow piece. The nose runs to
+    // z -145 with a real radius; the barrel at max forward elevation
+    // (+38 deg) passes ~1.4 m under the flat-bottom edge — the sweep
+    // clears the fairing at every bearing (verified by _ventralClear
+    // + the v178 arc probe, table unchanged).
+    const fairing = new THREE.Mesh(buildFairingGeometry(), DM.lightGrey);
+    fairing.name = 'hull_turretFairing';
+    this.group.add(fairing);
+    // Panel seams on the fairing flanks — the hull's own language
+    // (the housing carries the same dark strips). On the pebble they
+    // are ribbons that hug the curved surface (fairingSeamPatch):
+    // vertical strips running from the flat bottom up the flank to
+    // the rim, one longitudinal strip per side on the upper flank.
+    // The wedge's straight boxes cannot follow a curved flank.
+    for (const sz of [-141.5, -136.5]) {
+      this.group.add(fairingSeamPatch(3.0, 5.3, sz - 0.25, sz + 0.25));
+      this.group.add(fairingSeamPatch(-5.3, -3.0, sz - 0.25, sz + 0.25));
+    }
+    this.group.add(fairingSeamPatch(4.4, 4.8, -142.5, -135));
+    this.group.add(fairingSeamPatch(-4.8, -4.4, -142.5, -135));
   }
   // v1.7.7: ventral railgun hull clearance. A ray from the ventral
   // muzzle in the local firing direction (bearing off the bow, elevation)
@@ -2727,12 +2908,16 @@ export class Helicarrier {
     // Barrel sweep: the 16 m barrel pivoting at VENTRAL_PIVOT must not
     // clip the hull (the slug ray alone would allow elevations the
     // barrel itself cannot reach — the barrel tip rises toward the bow
-    // underside as it elevates).
+    // underside as it elevates). v1.7.8: the sweep must also clear the
+    // ventral fairing (its nose is the binding surface at max
+    // forward elevation — the barrel passes ~1.4 m under the
+    // flat-bottom edge at +38 deg).
     for (let f = 0; f <= 1.0001; f += 1 / 8) {
       const x = VENTRAL_PIVOT.x + dx * 16 * f;
       const y = VENTRAL_PIVOT.y + dy * 16 * f;
       const z = VENTRAL_PIVOT.z + dz * 16 * f;
       if (this._pointInHull(x, y, z, 2)) return false;
+      if (this._pointInFairing(x, y, z)) return false;
     }
     // Slug ray: from the muzzle, 4 m steps to 500 m. The ray moves
     // monotonically away from the hull; any step inside the hull volume
@@ -2742,6 +2927,7 @@ export class Helicarrier {
       const x = mx + dx * r, y = my + dy * r, z = mz + dz * r;
       if (Math.abs(z) > 166) return true;
       if (this._pointInHull(x, y, z, 2)) return false;
+      if (this._pointInFairing(x, y, z)) return false;
     }
     return true;
   }
@@ -2752,6 +2938,20 @@ export class Helicarrier {
     const s = hullSectionAt(z);
     if (Math.abs(x) > s.w) return false;
     return y > s.k - margin && y < deckLocalYAt(z);
+  }
+  // v1.7.8: is the carrier-local point inside the ventral fairing
+  // (with a safety margin)? The fairing is the pebble built in
+  // _buildWeapons: |x| <= 5.4, z -145..-134, y fairingBottomAt(x, z)..
+  // fairingTopAt(z). Margin 0.55 m = the barrel radius: the barrel is
+  // a rigid cylinder, so its SURFACE must not touch the fairing. The
+  // hull test's 2 m margin (slug dispersion + 4 m ray step) does not
+  // apply to the barrel — the barrel sweep is a rigid-body check, and
+  // the slug ray starts at the muzzle 14.5 m forward of the fairing
+  // front and only moves away from it.
+  _pointInFairing(x, y, z, margin = 0.55) {
+    if (Math.abs(x) > 5.4 + margin) return false;
+    if (z < -145 - margin || z > -134 + margin) return false;
+    return y > fairingBottomAt(x, z) - margin && y < fairingTopAt(z) + margin;
   }
   _assignPodMeshes() {
     const podMeshes = [];
