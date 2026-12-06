@@ -397,6 +397,21 @@ const DM = {
   darkMark: new THREE.MeshStandardMaterial({ color: 0x1c2833, roughness: 0.7, metalness: 0.2 }),
   ductDark: new THREE.MeshStandardMaterial({ color: 0x23262a, roughness: 0.7, metalness: 0.4, side: THREE.DoubleSide }),
   lightGrey: new THREE.MeshStandardMaterial({ color: 0x8a9aa8, roughness: 0.6, metalness: 0.3 }),
+  // v1.7.9 refinement: the ventral fairing's own material, matched to
+  // the hull GLB's material (hull_19: #d0d1ce, roughness 0.55,
+  // metalness 0.08, no map — measured by the v179b-tone probe). The
+  // shared DM.lightGrey (#8a9aa8, metalness 0.3) is a much darker,
+  // bluer grey, which is why the dome read as a dark patch against the
+  // hull even after the shape and the junction were smooth — the tone
+  // gap, not the geometry, marked where the fairing is. With the
+  // hull's own material the dome shades like the hull bottom facets
+  // next to it (same base colour, same roughness/metalness, same
+  // down-facing light). A dedicated material, not a DM.lightGrey
+  // change: the housing, collar, coaming and radar share lightGrey and
+  // must keep it. Enemy livery still works — applyEnemyLivery clones
+  // the material and sets the colour by mesh NAME (hull_turretFairing
+  // -> crimson), so the tint path is untouched.
+  fairingHull: new THREE.MeshStandardMaterial({ color: 0xd0d1ce, roughness: 0.55, metalness: 0.08 }),
   hubMetal: new THREE.MeshStandardMaterial({ color: 0x6a6e73, roughness: 0.4, metalness: 0.6 }),
   windowGlow: new THREE.MeshStandardMaterial({ color: 0xffe9a8, emissive: 0xaa7711, emissiveIntensity: 0.9, roughness: 0.4 }),
   redNav: new THREE.MeshStandardMaterial({ color: 0xff4444, emissive: 0xaa1111, emissiveIntensity: 1.2 }),
@@ -450,106 +465,234 @@ function hullSectionAt(z) {
   }
   return { w: 30, k: -20 };
 }
-// v1.7.8: the ventral fairing's top edge — the MEASURED bow-rake
-// bottom (hull_19, upward raycast on the live carrier, v178 diag
-// probe) + 0.5 m embed into the hull, at the fairing's stations.
-// Sampled at 0.5 m (v178-sample): the bottom is flat across the
-// fairing width and piecewise-linear in z with facet creases — the
-// first table (2 m stations, linear interpolation) left a -0.92 m gap
-// at the aft-starboard corner, where the surface stays at -9.23
-// through z -134.5 before dropping to -12.05 at -133. These stations
-// are windowed maxima (max over +-0.5 m) + 0.5, so every station
-// embeds >= 0.5 m and the polyline between stations never dips below
-// the surface. The profile keel (-17.2 at z -140) is NOT the reference
-// here: the rendered bottom there is -7.7 — the profile's sharp dip
-// at -140 does not exist in the rendered hull, which is why the
-// v1.7.7 mount hung ~10 m below the belly.
-const FAIRING_TOP = [
-  [-145, -5.56], [-143.5, -5.56], [-142.5, -6.10], [-141.5, -7.20], [-140.5, -7.20],
-  [-139.5, -7.20], [-138.5, -7.20], [-137.5, -7.20], [-136.5, -7.38],
-  [-135.5, -8.73], [-134.5, -8.73], [-134, -8.73],
-];
-function fairingTopAt(z) {
-  const st = FAIRING_TOP;
-  if (z <= st[0][0]) return st[0][1];
-  if (z >= st[st.length - 1][0]) return st[st.length - 1][1];
-  for (let i = 0; i < st.length - 1; i++) {
-    if (z >= st[i][0] && z <= st[i + 1][0]) {
-      const f = (z - st[i][0]) / (st[i + 1][0] - st[i][0]);
-      return st[i][1] + f * (st[i + 1][1] - st[i][1]);
-    }
-  }
-  return -8;
+// v1.7.9: the ventral fairing's reference surface — the MEASURED rendered
+// hull bottom (hull_19, up-raycast on the live carrier, v179-diag2 probe),
+// 0.5 m grid over x -7.5..7.5, z -150.5..-133.5. The v1.7.8 pebble used a
+// z-only top table (FAIRING_TOP, windowed maximum + 0.5 m embed); its rim
+// sat 0.5 m INSIDE the hull, so the surface exited the hull where the
+// blend slope was still steep — the junction measured 73-86 deg over most
+// of the rim (v179-diag), i.e. the weld line. The v1.7.9 fairing is
+// CONFORMAL: its rim lies ON this sampled surface, so the exit is tangent
+// by construction (see fairingBottomAt). The 0.5 m embed moves to the top
+// cap (fairingCapAt), which is invisible — the solid still overlaps the
+// hull by 0.5 m everywhere. The table captures the hull's real facets,
+// including the longitudinal rib at x ~-1.4..-0.5 (1.26-3.9 m above the
+// surrounding bottom) and the -6.44 shelf at x 5.5..9; the fairing follows
+// them, so no NEW line is introduced where the hull itself steps.
+const HULL_BOTTOM_TABLE = [[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063,-6.063],[-6.436,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.436,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.604,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-6.436,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-7.176,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.487,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.541,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.594,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-8.138,-8.087,-8.036,-7.985,-7.934,-7.883,-7.832,-7.781,-7.73,-6.648,-7.721,-7.721,-7.721,-7.721,-7.721,-7.721,-7.721,-7.721,-7.721,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-6.436,-7.698,-7.698,-7.698,-8.65,-8.65,-8.65,-8.65,-8.629,-8.578,-8.527,-8.476,-8.425,-6.701,-8.416,-8.416,-8.416,-8.416,-8.416,-8.416,-8.416,-8.416,-8.416,-7.698,-7.698,-7.698,-6.436,-6.436,-6.436,-6.436,-6.436],[-8.592,-8.592,-8.592,-8.592,-9.145,-9.145,-9.145,-9.145,-9.145,-9.145,-9.145,-9.145,-9.119,-6.436,-9.111,-9.111,-9.111,-9.111,-9.111,-9.111,-9.111,-9.111,-9.111,-8.494,-8.275,-8.056,-7.838,-7.619,-7.4,-7.181,-6.436],[-9.23,-9.23,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23],[-9.23,-9.23,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23,-9.228],[-9.23,-9.23,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.23,-9.23,-9.23,-9.23,-9.225,-9.216],[-9.23,-9.23,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.23,-9.23,-9.23,-9.221,-9.212,-9.204],[-9.225,-9.23,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.23,-9.226,-9.217,-9.209,-9.2,-9.192],[-9.213,-9.221,-9.23,-9.23,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.23,-9.23,-9.222,-9.214,-9.205,-9.196,-9.188,-9.179],[-9.2,-9.209,-9.217,-9.226,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-6.436,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-10.333,-9.227,-9.218,-9.21,-9.201,-9.193,-9.184,-9.176,-9.167]];
+const HULL_BOTTOM = { x0: -7.5, z0: -150.5, dx: 0.5, dz: 0.5, nx: 31, nz: 35 };
+function fairingHullBottomAt(x, z) {
+  // Bilinear interpolation of the sampled hull bottom; clamped to the
+  // table edges (the fairing footprint + margin stays inside it).
+  const t = HULL_BOTTOM;
+  let fx = (x - t.x0) / t.dx, fz = (z - t.z0) / t.dz;
+  fx = fx < 0 ? 0 : fx > t.nx - 1 ? t.nx - 1 : fx;
+  fz = fz < 0 ? 0 : fz > t.nz - 1 ? t.nz - 1 : fz;
+  const i0 = Math.min(Math.floor(fx), t.nx - 2), j0 = Math.min(Math.floor(fz), t.nz - 2);
+  const ax = fx - i0, az = fz - j0;
+  const r0 = HULL_BOTTOM_TABLE[j0], r1 = HULL_BOTTOM_TABLE[j0 + 1];
+  const v00 = r0[i0], v10 = r0[i0 + 1], v01 = r1[i0], v11 = r1[i0 + 1];
+  return (v00 * (1 - ax) + v10 * ax) * (1 - az) + (v01 * (1 - ax) + v11 * ax) * az;
 }
-// v1.7.8 pebble: the fairing's lower surface — a smooth heightfield
-// f(x, z) over the footprint |x| <= 5.4, z -145..-134. Flat (-18.3)
-// over the turret contact (|x| <= 3.6 AND -143.6 <= z <= -136.6 —
-// covers the traverse ring r 3.4 and the collar 4.5x6, both with
-// margin), then a cosine smoothstep blend out to the rim, where f
-// meets the top edge (embed >= 0.5 m). The blend is C1 everywhere:
-// no flat facets, no 90-degree corners like the wedge. Honest
-// limits of the shape, measured by the v178b probe: the blend is
-// steep (the fairing is ~11 m tall on a 10.8 m base), so the surface
-// turns tightest at the flat-bottom edge (max dihedral ~59 deg over
-// 0.15 m cells — a soft roll, not a hard edge) and it crosses the
-// hull-bottom plane at ~70 deg, so the junction reads as a smooth
-// weld line where the blister emerges from the hull, not an invisible
-// merge — the slope reaches 0 only at the rim itself, 0.5 m inside
-// the hull. That is the price of the height; a truly tangent merge
-// would need a much wider footprint than the bow underside allows. Front rim at z -145 (was -143.5): the flat bottom ends
-// at the ring disc (front -143.6), so the old rim left the nose a
-// 0.4 m run — a lip so tight it would read as a hard edge at frame
-// scale. At -145 the nose has a 1.4 m run and a real radius, and the
-// hull bottom is -6.06 flat across the width at z -144 (v178-sample),
-// so the -145 station embeds the same 0.5 m.
+// v1.7.9: the fairing's footprint — an ellipse centred on the pivot
+// (0, -142), semi-axes 7 m (x) by 8 m (z): forward tip (0, -150), aft tip
+// (0, -134). Inside the bow limits measured by v179-diag (planform
+// half-width 13 m at z -150, >=14 m aft of -148; the side strake drops
+// at x ~9.1, so the rim at |x| = 7 keeps 2 m of shelf). The dome's pole
+// is the centre (0, -142); its lowest point is FAIRING_BOTTOM.
+const FAIRING_CENTRE = { x: 0, z: -142 };
+const FAIRING_AX = 7, FAIRING_AZ = 8;
+const FAIRING_BOTTOM = -18.3; // dome pole y — 0.3 m above the housing top (-18.6)
+// v1.7.9: the fairing's lower surface — a TRUE pebble, not a blister with
+// a flat bottom. f(x, z) = H(x, z) * B + FAIRING_BOTTOM * (1 - B), where
+// H is the sampled hull bottom and B is a radial cosine smoothstep from
+// the pole (the centre (0, -142), B = 0, f = FAIRING_BOTTOM) to the rim
+// (the ellipse edge, B = 1, f = H). No flat seat anywhere: the dome's
+// lowest point is the single pole, and it curves up in every direction —
+// the housing (top -18.6) rotates under it with 0.3 m clearance at the
+// pole and more everywhere else, so no flat is needed for clearance.
+// The rim is CONFORMAL: at B = 1 the blend slope is 0, so the fairing
+// surface meets the hull surface tangentially (grad f = grad H at the
+// rim) — the weld line is gone by construction, not by widening: the
+// v1.7.8 claim that tangency "would need a much wider footprint" was
+// wrong; it needed the rim ON the surface instead of 0.5 m inside it.
+// The dome is C2 everywhere (the smootherstep has zero first AND second
+// derivative at both ends). Its mid-blend is steeper than the cubic's
+// (max slope 1.875 vs 1.5 at rho = 0.5) — the price of the flat tail:
+// the dome is fuller at mid-height and flatter at the rim, which is
+// what a pebble looks like. The flat tail is what the junction needs:
+// over the measured band (rho > 0.95) the quintic's slope is ~4x
+// smaller than the cubic's — B'(0.95) = 0.068 vs 0.285 — so the junction
+// face-normal angles drop from 11-22 deg to ~3-6 deg (v179b-verify).
+// The pivot was NOT moved (delta = 0): widening the footprint
+// (10.8x11 -> 14x16 m) already takes height/base from 0.97 to ~0.71,
+// and moving the gun up would cost ~6 deg of forward max elevation
+// (analytic, profile-keel sweep: +38 -> +35/+32/+29 deg at delta 1/2/3 m;
+// the pivot fails the sweep outright past delta ~3 m) for a marginal
+// further gain (0.71 -> 0.58 at delta 2). The permission stays open
+// if Nicholas wants it rounder still.
 function _sstep01(t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+// v1.7.9 refinement (quintic blend): the smootherstep 6t^5-15t^4+10t^3.
+// Like the cubic it is 0 at the pole and 1 at the rim with zero slope
+// at both ends — but its slope ALSO has zero derivative at both ends,
+// so the tail flattens much faster: B'(rho) = 30*rho^2*(1-rho)^2 is
+// 0.068 at rho = 0.95 (cubic: 0.285) and 0.018 at rho = 0.975 (cubic:
+// 0.146). The junction angle is measured over the last ring band
+// (rho > 0.95), so the quintic is what takes it from 11-22 deg to
+// ~3-6 deg. Mid-dome it is steeper (max B' 1.875 at rho = 0.5 vs the
+// cubic's 1.5) — the dome's flank steepens by ~4 deg at mid-height,
+// which reads as a rounder pebble, not a defect.
+function _smootherstep01(t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * t * (t * (t * 6 - 15) + 10); }
 function fairingBlendAt(x, z) {
-  const bx = _sstep01((Math.abs(x) - 3.6) / 1.8);
-  const bzF = _sstep01((-143.6 - z) / 1.4);
-  const bzA = _sstep01((z + 136.6) / 2.6);
-  const bz = bzF > bzA ? bzF : bzA;
-  return bx + bz - bx * bz; // smooth union: 0 in the flat region, 1 on the rim
+  // Radial blend over the ellipse: rho = 0 at the pole, 1 on the rim.
+  const nx = (x - FAIRING_CENTRE.x) / FAIRING_AX;
+  const nz = (z - FAIRING_CENTRE.z) / FAIRING_AZ;
+  return _smootherstep01(Math.hypot(nx, nz));
 }
 function fairingBottomAt(x, z) {
-  return -18.3 + (fairingTopAt(z) + 18.3) * fairingBlendAt(x, z);
+  const b = fairingBlendAt(x, z);
+  const h = fairingHullBottomAt(x, z);
+  return h * b + FAIRING_BOTTOM * (1 - b);
 }
-// v1.7.8 pebble: build the fairing as a closed heightfield solid.
-// Lower surface: (x, fairingBottomAt(x, z), z) over the footprint;
-// top cap: (x, fairingTopAt(z), z) — inside the hull, never visible,
-// but it closes the solid (and carries the fairing in the triangle
-// inventories). The two grids share rim positions (B = 1 there, so the
-// lower surface meets the cap), and smooth normals are computed over
-// each grid. Grid 0.15 m: fine enough that the nose (1.4 m run) and
-// the flanks shade smoothly. Winding: lower-surface triangles face
-// down/outward, cap triangles face up (verified by the v178b probe's
-// normal check — a flipped winding would light the fairing inside-out).
+// v1.7.9: the top cap — the sampled hull bottom + 0.5 m, i.e. 0.5 m
+// INSIDE the hull: the solid's embed (the v1.7.8 top edge's 0.5 m,
+// moved off the visible rim onto the invisible cap). The cap is never
+// visible from outside; it closes the solid and carries the fairing in
+// the triangle inventories.
+function fairingCapAt(x, z) {
+  return fairingHullBottomAt(x, z) + 0.5;
+}
+// v1.7.9 (rim fix) + v1.7.9 refinement (rim band): the exact hull-bottom
+// y at the fairing's outer THREE rings (rho = 46/48, 47/48, 1), raycast
+// once per page load from the template (same pattern as
+// buildHullBottomField: 3 x 97 rays, cached module-level). The 0.5 m
+// table cannot represent the hull rib's vertical walls, so the rim ring
+// — the VISIBLE junction — is the one place the mesh must use the true
+// surface, not the table. The refinement extends that to the two rings
+// inside it because the junction angle is measured over the last-ring
+// band (rho > 0.95): with only the rim exact, the last triangles still
+// bridge a table value (ring 47) to the exact rim, and the table's
+// error across the rib's walls puts degrees back into the angle. With
+// all three outer rings exact, the whole measured band follows the true
+// hull. The table-to-exact step moves one ring inward (ring 45 -> 46,
+// rho ~0.94), onto the dome's steep flank where it joins the rib
+// crease already there — a flank feature, not a rim line. The interior
+// rings stay table-based. buildFairingGeometry takes the outer rings'
+// y (and the cap's, y + 0.5) from this cache, falling back to the table
+// if any ray misses (all 291 or nothing, never half-exact).
+// NOTE: fairingBottomAt / _pointInFairing still use the table (the
+// analytic surface) — the mesh deviates from it by the table error
+// over the outer band, exactly as the rim ring already did. Where the
+// table undershoots the true hull (the rib) the test volume is LARGER
+// than the mesh (conservative for clearance: it can hold fire, never
+// clear a clipping barrel); the 0.55 m barrel margin covers the
+// sub-0.55 m differences, and the arc probe is the arbiter (v179b-arc).
+let _fairingRimBandY = null;
+function buildFairingRimBandY(templateGroup) {
+  if (_fairingRimBandY) return _fairingRimBandY;
+  try {
+    const meshes = [];
+    templateGroup.traverse(o => { if (o.isMesh && o.name.startsWith('hull_') && !o.name.startsWith('hull_turret')) meshes.push(o); });
+    if (!meshes.length) return null;
+    templateGroup.updateMatrixWorld(true);
+    const invM = new THREE.Matrix4().copy(templateGroup.matrixWorld).invert();
+    const ray = new THREE.Raycaster(); ray.far = 300;
+    const oW = new THREE.Vector3(), dW = new THREE.Vector3(), pW = new THREE.Vector3();
+    const NR = 48, NS = 96;
+    const band = [];
+    // Rings NR-2, NR-1, NR (rho 46/48, 47/48, 1). 96 sectors + the
+    // duplicate seam column — MUST match NS in buildFairingGeometry
+    // (ring j's column i is band[j-(NR-2)][i]).
+    for (let j = NR - 2; j <= NR; j++) {
+      const rho = j / NR;
+      const ring = [];
+      for (let i = 0; i <= NS; i++) {
+        const th = (i / NS) * 2 * Math.PI;
+        const lx = FAIRING_CENTRE.x + FAIRING_AX * rho * Math.cos(th);
+        const lz = FAIRING_CENTRE.z + FAIRING_AZ * Math.sin(th);
+        oW.set(lx, -60, lz).applyMatrix4(templateGroup.matrixWorld);
+        dW.set(0, 1, 0).transformDirection(templateGroup.matrixWorld);
+        ray.set(oW, dW);
+        const hits = ray.intersectObjects(meshes, false);
+        if (!hits.length) { ring.push(null); continue; }
+        pW.copy(hits[0].point).applyMatrix4(invM);
+        ring.push(pW.y);
+      }
+      band.push(ring);
+    }
+    // All 291 or nothing: a single miss falls back to the table (never half-exact).
+    if (band.some(ring => ring.some(v => v === null))) return null;
+    _fairingRimBandY = band;
+    return band;
+  } catch (e) { return null; }
+}
+// v1.7.9: build the fairing as a closed polar solid over the ellipse.
+// Lower surface: (x, fairingBottomAt(x, z), z) on rings rho = j/NR
+// (pole at rho = 0, rim at rho = 1); top cap: (x, fairingCapAt(x, z), z)
+// on the same rings; a 0.5 m rim skirt joins the two outer rings. The
+// pole is a single shared vertex (lower + cap) with a triangle fan to
+// ring 1 — no degenerate quad. The skirt is buried inside the hull
+// (from H to H + 0.5 at the rim) and never visible. Winding: lower
+// triangles face down/outward, cap triangles face up (verified by the
+// v179 probe's normal check — a flipped winding would light the
+// fairing inside-out). 48 rings x 96 sectors: ~0.15 m cells at the rim,
+// fine enough that the dome shades smoothly.
 function buildFairingGeometry() {
-  const NX = 72, NZ = 74; // x -5.4..5.4 (0.15 m), z -145..-134 (~0.149 m)
-  const x0 = -5.4, z0 = -145, dx = 10.8 / NX, dz = 11 / NZ;
+  const NR = 48, NS = 96;
   const pos = [], idx = [];
-  for (let j = 0; j <= NZ; j++) {
-    const z = z0 + j * dz;
-    for (let i = 0; i <= NX; i++) {
-      const x = x0 + i * dx;
-      pos.push(x, fairingBottomAt(x, z), z);
+  // vertex 0 = lower pole, vertex 1 = cap pole
+  pos.push(FAIRING_CENTRE.x, FAIRING_BOTTOM, FAIRING_CENTRE.z);
+  pos.push(FAIRING_CENTRE.x, fairingCapAt(FAIRING_CENTRE.x, FAIRING_CENTRE.z), FAIRING_CENTRE.z);
+  // rings j = 1..NR; each ring has NS+1 columns (column NS duplicates
+  // column 0 so the seam closes cleanly).
+  const ringStart = [], capStart = [];
+  // The outer THREE rings (rho = 46/48, 47/48, 1) are the VISIBLE
+  // junction: their y comes from the raycast band cache (exact hull
+  // bottom at each vertex), not the table. The table's bilinear smear
+  // across the rib's walls cost up to 2.85 m at the aft rim crossing
+  // (rimscan: (-1.37,-134.15) table -9.286 vs true -6.436, cap embed
+  // -2.35 m — a notch). The ring just inside the band (NR-3,
+  // table-based) can still differ from the exact band by that much over
+  // 0.15 m — a 0.15 m chamfer at the wall, on the steep flank, not a gap
+  // and not at the rim line.
+  const band = _fairingRimBandY;
+  for (let j = 1; j <= NR; j++) {
+    const rho = j / NR;
+    const bandIdx = j - (NR - 2); // 0,1,2 for rings NR-2, NR-1, NR; <0 inside
+    ringStart[j] = pos.length / 3;
+    for (let i = 0; i <= NS; i++) {
+      const th = (i / NS) * 2 * Math.PI;
+      const x = FAIRING_CENTRE.x + FAIRING_AX * rho * Math.cos(th);
+      const z = FAIRING_CENTRE.z + FAIRING_AZ * rho * Math.sin(th);
+      pos.push(x, (bandIdx >= 0 && band) ? band[bandIdx][i] : fairingBottomAt(x, z), z);
+    }
+    capStart[j] = pos.length / 3;
+    for (let i = 0; i <= NS; i++) {
+      const th = (i / NS) * 2 * Math.PI;
+      const x = FAIRING_CENTRE.x + FAIRING_AX * rho * Math.cos(th);
+      const z = FAIRING_CENTRE.z + FAIRING_AZ * rho * Math.sin(th);
+      pos.push(x, (bandIdx >= 0 && band) ? band[bandIdx][i] + 0.5 : fairingCapAt(x, z), z);
     }
   }
-  const cap0 = pos.length / 3;
-  for (let j = 0; j <= NZ; j++) {
-    const z = z0 + j * dz;
-    for (let i = 0; i <= NX; i++) {
-      const x = x0 + i * dx;
-      pos.push(x, fairingTopAt(z), z);
+  const W = NS + 1;
+  // pole fans (ring 1): lower faces down, cap faces up
+  for (let i = 0; i < NS; i++) {
+    idx.push(0, ringStart[1] + i, ringStart[1] + i + 1);
+    idx.push(1, capStart[1] + i + 1, capStart[1] + i);
+  }
+  // ring quads: lower (a,c,b),(b,c,d) faces down; cap (a,b,c),(b,d,c) faces up
+  for (let j = 1; j < NR; j++) {
+    for (let i = 0; i < NS; i++) {
+      const a = ringStart[j] + i, b = a + 1, c = ringStart[j + 1] + i, d = c + 1;
+      idx.push(a, c, b, b, c, d);
+      const a2 = capStart[j] + i, b2 = a2 + 1, c2 = capStart[j + 1] + i, d2 = c2 + 1;
+      idx.push(a2, b2, c2, b2, d2, c2);
     }
   }
-  const W = NX + 1;
-  for (let j = 0; j < NZ; j++) {
-    for (let i = 0; i < NX; i++) {
-      const a = j * W + i, b = a + 1, c = a + W, d = c + 1;
-      idx.push(a, b, c, b, d, c); // lower surface: outward normal down
-      const a2 = cap0 + a, b2 = cap0 + b, c2 = cap0 + c, d2 = cap0 + d;
-      idx.push(a2, c2, b2, b2, c2, d2); // top cap: outward normal up
-    }
+  // rim skirt: lower outer ring -> cap outer ring (0.5 m, inside the hull)
+  for (let i = 0; i < NS; i++) {
+    const a = ringStart[NR] + i, b = a + 1, c = capStart[NR] + i, d = c + 1;
+    idx.push(a, c, b, b, c, d);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -2567,6 +2710,7 @@ export class Helicarrier {
     // once from the template (cached module-level; no-op after the
     // first carrier). Pieces use the same field via buildHullBottomField().
     buildHullBottomField(opts.template.group);
+    buildFairingRimBandY(opts.template.group); // v1.7.9: exact rim heights (cached; no-op after the first carrier) — v1.7.9 refinement: outer 3 rings, not just the rim
     this.group = opts.template.group.clone(true);
     this._buildWeapons(); // v1.7.0: bow railgun turret + VLS hatch — after
     // the clone, BEFORE applyEnemyLivery, so the housing (named
@@ -2849,30 +2993,30 @@ export class Helicarrier {
     hatch.name = 'vlsHatch';
     this.group.add(hatch);
     this.turret = { train, elev, slide, muzzles, rails, chargeGlow };
-    // v1.7.8: ventral fairing — grounds the turret to the hull. The
-    // v1.7.7 mount was placed against the profile keel (-17.2 at
-    // z -140), but the RENDERED hull bottom at the mount station is
-    // -7.7 (hull_19; the bow underside is a long shallow rake, not
-    // the profile's sharp dip) — measured by the v178 diag probe, and
-    // the exact gap Nicholas photographed: collar top (-17.1) ~9.5 m
-    // below the hull, housing top (-18.6) ~11 m below. The fairing is
-    // a smooth pebble (heightfield solid), FIXED to the hull
-    // (this.group, not the train — it does not rotate), whose top
-    // edge follows the measured bow rake (FAIRING_TOP, +0.5 m embed)
-    // and whose flat bottom at -18.3 meets the traverse ring
-    // (top -18.4) and housing (top -18.6). Same turret, same size —
-    // the fairing is attachment structure, not a bigger gun. The
-    // pebble sits entirely inside the bow segment (-166..-83), so
-    // breakup slicing never cuts through it (same rule as the
-    // turret); its lowest point (-18.3) is above the turret's
+    // v1.7.9: ventral fairing — grounds the turret to the hull, now a
+    // TRUE pebble. The v1.7.7 mount was placed against the profile keel
+    // (-17.2 at z -140), but the RENDERED hull bottom at the mount
+    // station is -7.7 (hull_19; the bow underside is a long shallow
+    // rake, not the profile's sharp dip) — measured by the v178 diag
+    // probe, and the exact gap Nicholas photographed: collar top (-17.1)
+    // ~9.5 m below the hull, housing top (-18.6) ~11 m below. The
+    // fairing is a smooth polar dome (conformal solid), FIXED to the
+    // hull (this.group, not the train — it does not rotate), whose rim
+    // lies ON the sampled hull bottom (v179-diag2 table) so the junction
+    // is tangent — no weld line — and whose pole at -18.3 is the single
+    // lowest point, 0.3 m above the housing top (-18.6): no flat bottom
+    // anywhere, the gun nestles in the dome's dimple. Same turret, same
+    // size, same pivot — the fairing is attachment structure, not a
+    // bigger gun. The pebble sits entirely inside the bow segment
+    // (-166..-83), so breakup slicing never cuts through it (same rule
+    // as the turret); its lowest point (-18.3) is above the turret's
     // (-21.1), so the water-contact and lowest-point math are
     // unchanged. Named hull_turretFairing* so the enemy livery tints
     // it with the hull and it rides the bow piece. The nose runs to
-    // z -145 with a real radius; the barrel at max forward elevation
-    // (+38 deg) passes ~1.4 m under the flat-bottom edge — the sweep
-    // clears the fairing at every bearing (verified by _ventralClear
-    // + the v178 arc probe, table unchanged).
-    const fairing = new THREE.Mesh(buildFairingGeometry(), DM.lightGrey);
+    // z -150; the barrel at max forward elevation (+38 deg) passes well
+    // under the nose — the sweep clears the fairing at every bearing
+    // (verified by _ventralClear + the v179 arc probe, table unchanged).
+    const fairing = new THREE.Mesh(buildFairingGeometry(), DM.fairingHull);
     fairing.name = 'hull_turretFairing';
     this.group.add(fairing);
     // Panel seams on the fairing flanks — the hull's own language
@@ -2939,19 +3083,26 @@ export class Helicarrier {
     if (Math.abs(x) > s.w) return false;
     return y > s.k - margin && y < deckLocalYAt(z);
   }
-  // v1.7.8: is the carrier-local point inside the ventral fairing
-  // (with a safety margin)? The fairing is the pebble built in
-  // _buildWeapons: |x| <= 5.4, z -145..-134, y fairingBottomAt(x, z)..
-  // fairingTopAt(z). Margin 0.55 m = the barrel radius: the barrel is
-  // a rigid cylinder, so its SURFACE must not touch the fairing. The
-  // hull test's 2 m margin (slug dispersion + 4 m ray step) does not
-  // apply to the barrel — the barrel sweep is a rigid-body check, and
-  // the slug ray starts at the muzzle 14.5 m forward of the fairing
-  // front and only moves away from it.
+  // v1.7.9: is the carrier-local point inside the ventral fairing
+  // (with a safety margin)? The fairing is the conformal pebble built in
+  // _buildWeapons: ellipse (semi-axes 7 x 8 m about (0, -142)), y from
+  // fairingBottomAt(x, z) to fairingCapAt(x, z) = hull bottom + 0.5 m.
+  // This test uses the TABLE, while the mesh's rim ring is exact (raycast):
+  // where the table undershoots the true hull (at the rib, by up to
+  // 2.85 m) the test volume is slightly LARGER than the mesh, so the
+  // clearance check is conservative there; the 0.55 m barrel margin
+  // covers the 0.15 m band where they differ.
+  // Margin 0.55 m = the barrel radius: the barrel is a rigid cylinder,
+  // so its SURFACE must not touch the fairing. The hull test's 2 m margin
+  // (slug dispersion + 4 m ray step) does not apply to the barrel — the
+  // barrel sweep is a rigid-body check, and the slug ray starts at the
+  // muzzle 14.5 m forward of the fairing front and only moves away from it.
   _pointInFairing(x, y, z, margin = 0.55) {
-    if (Math.abs(x) > 5.4 + margin) return false;
-    if (z < -145 - margin || z > -134 + margin) return false;
-    return y > fairingBottomAt(x, z) - margin && y < fairingTopAt(z) + margin;
+    // Ellipse test, expanded by the margin in both axes.
+    const ex = (x - FAIRING_CENTRE.x) / (FAIRING_AX + margin);
+    const ez = (z - FAIRING_CENTRE.z) / (FAIRING_AZ + margin);
+    if (ex * ex + ez * ez > 1) return false;
+    return y > fairingBottomAt(x, z) - margin && y < fairingCapAt(x, z) + margin;
   }
   _assignPodMeshes() {
     const podMeshes = [];
