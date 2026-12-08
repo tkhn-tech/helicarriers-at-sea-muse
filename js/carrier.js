@@ -3398,6 +3398,14 @@ export class Helicarrier {
     this.smoke.deployed = true; this.smoke.deployT = 25; this.smoke.coolT = 60;
     return true;
   }
+  // v1.8.0 float-then-break-up: a sinking carrier is "still floating"
+  // while her origin is above the local sea — deck and island dry,
+  // hull awash. Below that she is substantially submerged and a
+  // detonation stays a no-op (v1.6.6).
+  _isFloating(ctx) {
+    const seaH = ctx.sea ? ctx.sea.waveHeight(this.x, this.z, ctx.time) : 0;
+    return this.y > seaH;
+  }
   detonate(ctx, zoneKey) {
     // v1.7.2: returns true iff the detonation actually changed the
     // ship's fate (started a fall or a breakup). The fire loop relies
@@ -3413,7 +3421,17 @@ export class Helicarrier {
     // breaking her apart on the way down only converts a whole
     // sinking into a disintegration. (The D11 post-splashdown
     // cook-offs — visual pops — are untouched.)
-    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || this.state === 'sinking') return false;
+    // v1.8.0: EXCEPTION — while she is still floating at the surface
+    // (see _isFloating) a reactor/magazine cook-off DOES break her up:
+    // she settled intact, floats, and comes apart while floating.
+    // Once she is substantially under, the v1.6.6 rule stands.
+    if (this.breakState !== 'none' || this.state === 'gone' || this.state === 'rested' || this.state === 'capsizing' || (this.state === 'sinking' && !this._isFloating(ctx))) return false;
+    // v1.8.0: a floating detonation is all-or-nothing — check the
+    // energy BEFORE the FX, so a low-energy cook-off that cannot break
+    // her up stays silent (no fireball, no message, she keeps sinking
+    // whole). In the air the FX plays first and the fall is the
+    // visible consequence; at the surface there is no fall to show.
+    if (this.state === 'sinking' && this._breakEnergy('detonation', { zone: zoneKey }) < 1.8) return false;
     // v1.7.5 explosion tiers (AF Fireball1 / Blastzone / AtomicBlast
     // grammar, own VFX): a MAGAZINE detonation is tier 3
     // (magazineSecondary — the huge fireball that ends a ship); any
@@ -5875,7 +5893,15 @@ export class Helicarrier {
       // smoke trail while alive — gated hard on the v1.6.4 orb-line
       // rule (controlled level flight only: alive, not breaking up,
       // lift at/above hover). Dies the moment the ship leaves alive.
-      if (pod.alive && fPod < 0.25 && fPod > 0 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+      // v1.8.0: smoke vents in LEVEL flight only (vy >= -1, the
+      // v1.4.2 "descent arrested" threshold). A ship descending at
+      // 5-7 m/s in controlled flight still passed the liftThrust >= 1
+      // gate and vented every 0.15-0.5 s, leaving a dotted column
+      // hanging in the air behind her (probed V2a: 852 emissions in
+      // one controlled descent; V2c pod vent: 177). The same vy
+      // condition is added to all four smoke sites below (pod vent,
+      // fire smoke, hurt smoke, smokescreen).
+      if (pod.alive && fPod < 0.25 && fPod > 0 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1) {
         pod.smokeT -= dt;
         if (pod.smokeT <= 0) {
           pod.smokeT = 0.5;
@@ -6043,7 +6069,7 @@ export class Helicarrier {
         // A level-flying burning ship still smokes (damage feedback);
         // a descending or breaking-up one vents nothing. Flames,
         // embers and HP drain are untouched.
-        if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+        if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1) {
           const smokeCol = f.zone === 'reactor' ? 0xd8ecf2 : burnFrac > 0.5 ? 0x0a0a0a : (f.zone === 'magazine' ? 0x241812 : 0x141414);
           const sm = ctx.vfx.spawnSprite(vent.x, vent.y + 8, vent.z, 3.5, (8 + f.intensity * 4 + burnFrac * 6) * visScale, (8 + f.intensity * 4 + burnFrac * 6) * visScale, 0.5,
             smokeCol, 0.6);
@@ -6105,7 +6131,7 @@ export class Helicarrier {
     // a hurt ship descending alive or breaking up vents no dark smoke,
     // or it dots the sky exactly like the fire smoke did (v164 repro).
     this.hurtT -= dt;
-    if (this.hurtT <= 0 && this.hpFrac < 0.7 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+    if (this.hurtT <= 0 && this.hpFrac < 0.7 && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1) {
       this.hurtT = this.hpFrac < 0.4 ? 0.3 : 0.45;
       const wp = this.deckPoint((Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200);
       // v1.7.5: the hurt-smoke puff is sized from the tracked smoke
@@ -6145,7 +6171,7 @@ export class Helicarrier {
     // as a single leaning pillar. Priority: the screen is a deliberate
     // player action and must read. Visual only; it still does not
     // block targeting (v1.7.5 residual, unchanged).
-    if (this.smoke.deployed && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1) {
+    if (this.smoke.deployed && this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1) {
       this._screenT = (this._screenT || 0) - dt;
       if (this._screenT <= 0) {
         this._screenT = 0.8;
@@ -6339,8 +6365,14 @@ export class Helicarrier {
         // sea, and the impact ladder decides the outcome exactly as
         // for a fall (see _waterImpact). The floor stop below is for
         // controlled flight only.
-        const seaHg = ctx.sea.waveHeight(this.x, this.z, ctx.time);
-        if (this.y <= seaHg + 2) this._waterImpact(ctx);
+        // v1.8.0: contact on the TRUE lowest point, not the origin —
+        // _waterImpact guards on it internally (v1.7.7 item 4), so
+        // call it unconditionally as the falling branch does. The old
+        // origin test fired ~0.43 s / ~33 m late (probed D1: the hull
+        // was 32.5 m under when the impact finally ran, so the splash
+        // appeared at the surface while the ship was already
+        // half-submerged).
+        this._waterImpact(ctx);
       } else {
         // v1.6.6: back in controlled flight — re-arm the descent
         // tear-off for a later descent.
@@ -6411,8 +6443,27 @@ export class Helicarrier {
         // therefore fires only on a descent command (climb <= 0) — a
         // recovery climbing out (climb > 0) never trips it.
         this.y = Math.min(5200, this.y); // v1.6.7: was 650, then 2200 — see above
-        if (this.y <= ALT_FLOOR && this.vy < 0 && climb <= 0) { this.y = ALT_FLOOR; this.vy = 0; }
+        // v1.8.0: the snap is a stop for a ship CROSSING the floor in
+        // controlled flight, not a teleport for a ship that recovered
+        // from a gravity descent below the floor. A genuine crossing
+        // dips < 1 m per 0.05 s substep (max controlled descent
+        // 8 m/s), so a 5 m tolerance is generous. Deeper than that,
+        // the climb gate above already stops the descent (vy chases
+        // climb = 0) and the ship hovers, climbs out, or reaches the
+        // sea — where the water check below fires the impact ladder.
+        // The old unconditional snap teleported a recovering ship
+        // +15 m in one substep (probed V2c) and +114 m in Nicholas's
+        // video (36 -> 150 m) — the bounce he reported.
+        if (this.y <= ALT_FLOOR && this.y >= ALT_FLOOR - 5 && this.vy < 0 && climb <= 0) { this.y = ALT_FLOOR; this.vy = 0; }
         if (this.y >= ALT_CEIL) { this.y = ALT_CEIL; if (this.vy > 0) this.vy = 0; }
+        // v1.8.0: a ship that recovers below the floor can still reach
+        // the sea in controlled flight (vy arrests over TAU_VY 5 s, so
+        // a fast recovery falls on while decelerating). This branch
+        // previously had no water check, so such a ship fell through
+        // the sea — the floor snap was masking it. _waterImpact
+        // guards on the true lowest point internally (v1.7.7 item 4),
+        // so it is a no-op unless the hull has actually arrived.
+        this._waterImpact(ctx);
       }
       // v1.4.2 rotor downwash — spray + mist at the sea under each live
       // pod (the sea shader draws the flattened disc / spray ring /
@@ -6740,12 +6791,42 @@ export class Helicarrier {
           this._sinkCookoffs.sort((a, b) => a.at - b.at);
         }
       }
+      // v1.8.0 float-then-break-up: a wreck that settles on the water
+      // with a HOT volatile fire (reactor/magazine, intensity > 0.85 —
+      // burning since the kill, mature by splashdown) cooks off while
+      // she is still floating. The hull is holed and flooding, the
+      // water impact has already shocked her, and the fire has had
+      // minutes to reach the volatile stores. ONE attempt, 5-12 s
+      // after contact (seeded), so she visibly floats first — the
+      // attempt goes through detonate(), so the energy gate decides
+      // (>= 1.8 breaks up at the surface, below it she keeps sinking
+      // whole, silently). If she is already under at fuse time, or
+      // the fire is out, there is no attempt. The fire-drain path
+      // (reactor HP -> 0 in the fire loop) is a second trigger for
+      // free — detonate() applies the same floating gate there.
+      if (!this._floatCookInit) {
+        this._floatCookInit = true;
+        this._floatCookAt = null;
+        this._floatCookDone = false;
+        if (this.fires.some(fl => (fl.zone === 'magazine' || fl.zone === 'reactor') && (fl.intensity || 0) > 0.85)) {
+          this._floatCookAt = ctx.time + 5 + this._brkRng() * 7;
+        }
+      }
       this._sinkElapsed = (this._sinkElapsed || 0) + dt;
       for (const ck of this._sinkCookoffs || []) {
         if (ck.fired || this._sinkElapsed < ck.at) continue;
         ck.fired = true;
         ctx.vfx.cookoffBurst(this.x, this.y + 4, this.z, 1);
         if (ctx.audio) ctx.audio.boom(false);
+      }
+      // v1.8.0: the floating cook-off fires here. Magazine first (the
+      // classic floating-wreck breakup), else the reactor. detonate()
+      // re-checks the floating gate, so a late fuse is a silent no-op.
+      if (this._floatCookAt != null && !this._floatCookDone && ctx.time >= this._floatCookAt) {
+        this._floatCookDone = true;
+        const z = this.fires.some(f => f.zone === 'magazine') ? 'magazine'
+          : this.fires.some(f => f.zone === 'reactor') ? 'reactor' : null;
+        if (z) this.detonate(ctx, z);
       }
       // v1.5.0 D14 implosion at depth (Derbyshire: voids collapse at
       // 25-100 m): below 25 m a late underwater bubble/debris burst as

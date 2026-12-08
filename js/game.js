@@ -982,18 +982,27 @@ function updateCamera(dt) {
       if (submerged) {
         // Murk density rescaled from Hurricane's FogExp2 0.03 per
         // Hurricane unit (1 unit ≈ 5.74 m): 0.03/5.74 ≈ 0.005/m. At
-        // the dive distance (~200 m) a wreck is ~35% visible through
+        // the dive distance (~200 m) a wreck was ~35% visible through
         // the murk; the verbatim 0.03 would fog it out entirely
         // (99.7% fog at 200 m — the first dive probe frame was a
         // uniform murk colour).
-        G.scene.fog = new THREE.FogExp2(0x06283a, 0.005); // murk: a sinking hull stays visible at inspection range
+        // v1.8.0: measured before (v180-vis.json) — a sinking hull was
+        // readable at 100 m, faint at 200 m (meanAbs ~5-10), and gone
+        // at 300 m (meanAbs ~1). Halved to 0.0025/m: ~78% visible at
+        // 200 m, ~57% at 300 m, ~37% at 400 m — the readable range
+        // roughly doubles, the murk still closes in past ~400 m.
+        G.scene.fog = new THREE.FogExp2(0x06283a, 0.0025); // murk: a sinking hull stays visible at inspection range
         G.scene.background.setHex(0x0a3547);
       } else {
         // v1.7.2: back to the current weather's air fog (per-stage).
         G.sea.applyAirFog();
       }
       const tint = $('waterTint');
-      if (tint) tint.style.opacity = submerged ? '0.85' : '0';
+      // v1.8.0: tint 0.85 -> 0.5 — the wash was crushing contrast
+      // (centre alpha ~0.24, edges ~0.53 of dark blue-green over the
+      // canvas); the underwater colour cast stays, the ship reads
+      // through it. Surface look unchanged (tint is 0 above water).
+      if (tint) tint.style.opacity = submerged ? '0.5' : '0';
     }
   }
   // Shake (Hurricane L4586): applied as a small offset.

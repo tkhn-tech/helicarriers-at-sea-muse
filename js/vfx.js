@@ -156,8 +156,9 @@ export class VFX {
         // "Cannot set properties of undefined (setting 'value')" and
         // the game shows the "Failed to start" overlay mid-round.
         // The value is overwritten from the scene fog on every program
-        // switch; 0.005 matches the underwater murk density.
-        fogDensity: { value: 0.005 },
+        // switch; 0.0025 matches the underwater murk density (v1.8.0,
+        // was 0.005).
+        fogDensity: { value: 0.0025 },
       },
       vertexShader: `
         attribute vec3 aColor; attribute vec2 aSize; attribute float aOpacity;

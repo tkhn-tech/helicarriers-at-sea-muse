@@ -20,9 +20,10 @@ import * as THREE from 'three';
 // so a wreck came to rest well under the surface with the island top
 // (+34 m) still ~180 m down. The sink curves need no retiming beyond
 // the duration scaling in carrier.js (sinkDurScale): the descent RATES
-// are unchanged, only the time to the floor grows. Camera/murk
-// unchanged (FogExp2 0.005 keeps a wreck visible at ~200 m inspection
-// range); the camera has no floor and follows a rested wreck to her
+// are unchanged, only the time to the floor grows. Murk v1.8.0:
+// FogExp2 0.0025 keeps a wreck visible at ~200-300 m inspection
+// range (was 0.005: readable at 100 m, faint at 200 m, gone at
+// 300 m); the camera has no floor and follows a rested wreck to her
 // real depth (game.js cameraTarget).
 export const SEA_FLOOR_Y = -300; // deepest point (v1.7.2 uneven seabed)
 export const SEA_FLOOR_SHALLOW = -40; // shallowest shelf
