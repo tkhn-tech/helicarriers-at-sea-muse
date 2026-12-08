@@ -1155,22 +1155,6 @@ function carrierRowHTML(c, selectable) {
     <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
   </div>`;
 }
-// v1.7.5: the event feed — ship events (sinking, capsize, secondary
-// fires) announced in the fleet panel, last 4 shown. Toasts stay gone
-// (v1.4.2); this is a persistent roster line, not a popup. The carrier
-// code calls it through ctx.noteEvent; probes pass a stub.
-function noteEvent(text) {
-  if (!G.events) G.events = [];
-  G.events.push({ t: G.time || 0, text });
-  if (G.events.length > 6) G.events.shift();
-  renderEvents();
-}
-function renderEvents() {
-  const el = $('eventFeed');
-  if (!el) return;
-  const evs = (G.events || []).slice(-4);
-  el.innerHTML = evs.map(e => `<div><span class="evT">${Math.floor(e.t / 60)}:${String(Math.floor(e.t % 60)).padStart(2, '0')}</span> ${e.text}</div>`).join('');
-}
 // v1.7.5: Smoke button state — ON while the selected carrier's screen
 // is deployed, dimmed while cooling down.
 function syncSmokeBtn() {
@@ -1728,7 +1712,7 @@ function makeCtx() {
     // v1.3.0 (E): a detonation near the tactical-camera target holds
     // the camera on the blast (see noteDetonation below).
     noteDetonation: (x, y, z, kind) => noteDetonation(x, y, z, kind),
-    msg, noteEvent: (text) => noteEvent(text), onCarrierLost: (c) => {
+    msg, onCarrierLost: (c) => {
       // v1.4.0 (item 7, touch spec §5.2 H1/H2): a carrier loss queues
       // exactly one buzz per carrier (guarded by _hapticBuzzed at
       // flush time) — enemy kill [30,50,60], own loss [25,40,25], so
@@ -2278,7 +2262,7 @@ function bindInput() {
   $('btnSmoke').addEventListener('click', () => {
     const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
     if (!carrier) { msg('No live carrier to lay smoke from'); return; }
-    if (carrier.deploySmoke()) { noteEvent(`💨 ${carrier.name} lays a smokescreen`); syncSmokeBtn(); renderFleetPanels(); }
+    if (carrier.deploySmoke()) { syncSmokeBtn(); renderFleetPanels(); }
   });
   $('btnTarget').addEventListener('click', () => {
     if (G.targetMode === 'nearest') {
@@ -2628,7 +2612,6 @@ async function startGame() {
   G.playerFleet = spawnFleet('player', G.playerN, 2500, 0);
   G.enemyFleet = spawnFleet('enemy', G.enemyN, -2500, Math.PI);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
-  G.events = []; renderEvents(); // v1.7.5: fresh event feed each round
   // v1.7.0: one fire-control system per carrier (player and AI alike).
   // NOT in spawnFleet — the menu-demo 2v2 fleets stay gunless.
   for (const c of G.allCarriers) c.guns = new RailgunSystem(c);

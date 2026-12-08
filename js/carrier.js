@@ -183,6 +183,44 @@ export const PHYSICS = {
   FALL_A_BOW: 68 * 35, // m^2, bow face (hull depth 35 m, estimate)
   FALL_A_SIDE: 333 * 35, // m^2, side face
 };
+// v1.8.1: the detonation energy gate is SPLIT — one gate per fate, so
+// the two are no longer the same number. A detonation's energy is
+// _breakEnergy('detonation') (severity x speed x altitude x attitude
+// x 1.3 x reactor/magazine multiplier; ordinary battle-damage kills
+// measure 2.9-4.4, high-speed collision detonations 7.7-9.1 — a clean
+// gap, measured in the v1.8.1 37-kill baseline, v181-outcome-BASE.json).
+//   DETONATION_MIDAIR_GATE (5.0): a detonation in the air below this
+//   energy kills the ship but does NOT shatter her — she falls whole
+//   and the water-impact ladder decides her fate. Only genuinely
+//   catastrophic energy (high-speed collisions, E >= 5.0 — the cut
+//   ladder's 3-cut step) shatters in the air. Was 1.8, the shared
+//   gate, which made every ordinary reactor/magazine kill (E 2.9-3.4)
+//   break up at cruise altitude (~550 m).
+//   DETONATION_FLOATING_GATE (1.8, UNCHANGED): a detonation on a
+//   carrier already sinking at the surface below this energy stays
+//   silent — she keeps sinking whole; at or above it she breaks up
+//   AT the surface. Raising it with the mid-air gate would have
+//   silenced the v1.8.0 float-then-break-up cook-offs (which fire at
+//   E ~4.3-4.5, above 1.8 and below 5.0 — floating is a different
+//   fate from falling, so it keeps its own gate). The two gates are
+//   also split BY STATE in detonate(): the mid-air gate applies
+//   only when the ship is in the air (alive/falling); a sinking
+//   ship that passes the floating gate goes straight to breakUp.
+//   Applying the mid-air gate to a sinking ship swallowed the
+//   float cook-offs (startFall is a no-op when not 'alive') —
+//   found by the v181 repro (V1/F1/F2) and fixed the same day.
+export const DETONATION_MIDAIR_GATE = 5.0;
+export const DETONATION_FLOATING_GATE = 1.8;
+// v1.8.1 (bedding-in): a floor-resting wreck beds into the sediment
+// after her face and heading have converged — the lowest corner sinks
+// until the highest corner reads flush (excess 0). BED_MAX_M is the
+// hard cap on the additional embed beyond the standard 1.5 m snap:
+// the worst measured bridging excess is 9.4 m, so 12 m closes it
+// with headroom for seed variation while a 40-68 m tall section can
+// never vanish (12 m < own height). BED_RATE_M_S is the sink rate —
+// slow and heavy, like the 0.05 rad/s settle ease.
+export const BED_MAX_M = 12;
+export const BED_RATE_M_S = 0.5;
 // v1.4.2 freefall model (see PHYSICS.FALL_*): gravity g = 9.81 m/s^2
 // exactly — a freefalling body starting from rest cannot accelerate
 // faster than g (drag only slows it). Drag is the drag equation,
@@ -1680,6 +1718,8 @@ export function applyEnemyLivery(group) {
 
 const _bpV = new THREE.Vector3(); // BreakupPiece cut-face scratch
 const _settleQA = new THREE.Quaternion(), _settleQB = new THREE.Quaternion(); // v1.7.4: rest-settling alignment scratch
+const _settleQY = new THREE.Quaternion(); // v1.8.1: heading-steer yaw scratch
+const _settleYAxis = new THREE.Vector3(0, 1, 0); // v1.8.1: world-up axis for the heading steer
 const _settleVA = new THREE.Vector3(), _settleVB = new THREE.Vector3(), _settleVC = new THREE.Vector3(); // v1.7.4: rest-settling axis scratch
 // v1.6.0 B1: piece world-box scratch (see BreakupPiece.pieceBoxCorners).
 const _bpBox = { minY: 0, maxY: 0, minX: 0, minZ: 0, cx: 0, cy: 0, cz: 0 };
@@ -2337,6 +2377,12 @@ export class BreakupPiece {
       // follows the attitude, so she stays on the floor (or her
       // support) while she settles.
       this._settleRestAttitude(dt);
+      // v1.8.1 (bedding-in): after the face and heading converge, the
+      // piece beds into the sediment (see _settleBedding). The embed
+      // is subtracted from the floor rest Y in the re-snap below, so
+      // the snap — not a second writer — owns y; a piece on a support
+      // beds into nothing (_bedDepth is 0 there).
+      this._settleBedding(dt);
       const rb = this.pieceBoxCorners(_bpBox);
       // v1.7.2 (sinking solidity): re-snap to the higher of the floor
       // and the support top — a piece resting on a wreck stays on the
@@ -2349,12 +2395,16 @@ export class BreakupPiece {
       // pieces floating/burying by up to ±33 m. Falls back to the box.
       const _vFloorR = this._visualFloorRestY();
       const _vSupportR = this._visualSupportRestY();
+      // v1.8.1 (bedding-in): the floor rest Y minus the bed depth —
+      // the piece sits that much deeper in the sediment. The support
+      // term is untouched (a piece on a wreck beds into nothing).
+      const _bed = this._bedDepth || 0;
       if (_vFloorR !== null && _vFloorR !== undefined) {
-        this.y = Math.max(_vFloorR, (_vSupportR !== null && _vSupportR !== undefined) ? _vSupportR : -Infinity);
+        this.y = Math.max(_vFloorR - _bed, (_vSupportR !== null && _vSupportR !== undefined) ? _vSupportR : -Infinity);
         this.group.position.y = this.y;
       } else {
         const surfRested = Math.max(this._floorY(), (this._supportTop !== undefined && this._supportTop > -1e8) ? this._supportTop : -Infinity);
-        this.y += surfRested - rb.minY; this.group.position.y = this.y;
+        this.y += surfRested - rb.minY - _bed; this.group.position.y = this.y;
       }
       this._fireCookoffs(dt, ctx);
     }
@@ -2381,16 +2431,260 @@ export class BreakupPiece {
     const ez = (this.segLo !== undefined && this.segHi !== undefined) ? (this.segHi - this.segLo) : (this.segLen || 60);
     return { ex: 2 * hb, ey, ez };
   }
+  // v1.8.1 (bedding-in): centre of this piece's footprint in
+  // group-local space. Hull sections are straight clones — their
+  // local frame IS the carrier frame, so the segment sits at local
+  // z = -segCentre (up to ~100 m from the carrier origin for an end
+  // section), x = centreLocal.x (0, or ±21 for a longitudinal half).
+  // The footprint grid MUST be centred here, not on the carrier
+  // origin: sampling the plane under a patch shifted by segCentre
+  // aligns the face to terrain the piece does not lie on, and the
+  // true corner excess stays large (a 193 m end section measured
+  // ~36 m pre-bedding with a best-heading score of only 7.0 m —
+  // the score was measuring the wrong patch). Same centre as
+  // boxParams() / pieceBoxCorners().
+  _restCentre() {
+    return {
+      x: (this.centreLocal && this.centreLocal.x) || 0,
+      z: -(this.segCentre || 0) + ((this.centreLocal && this.centreLocal.z) || 0),
+    };
+  }
+  // v1.8.1: least-squares seabed plane under this piece's footprint.
+  // Samples floorY on a 3x3 grid over the piece's local extents
+  // (transformed to world XZ) and fits h = a*x + b*z + c; returns
+  // the plane normal as up (out), or null when the fit is degenerate
+  // (piece near-vertical, so the world footprint collapses) — the
+  // caller falls back to the centre gradient. The grid is symmetric
+  // about the piece centre (_restCentre), so the plane is the terrain
+  // the piece actually lies on, not the 25 m-step gradient at one point.
+  _footprintUp(out) {
+    const e = this._restExtents();
+    const cc = this._restCentre();
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const hx = e.ex / 2, hz = e.ez / 2;
+    const pts = [];
+    for (const lx of [-hx, 0, hx]) for (const lz of [-hz, 0, hz]) {
+      const wx = m[0] * (cc.x + lx) + m[8] * (cc.z + lz) + m[12];
+      const wz = m[2] * (cc.x + lx) + m[10] * (cc.z + lz) + m[14];
+      pts.push([wx, wz, floorY(wx, wz)]);
+    }
+    let mx = 0, mz = 0, mh = 0;
+    for (const p of pts) { mx += p[0]; mz += p[1]; mh += p[2]; }
+    mx /= 9; mz /= 9; mh /= 9;
+    let sxx = 0, sxz = 0, szz = 0, sxh = 0, szh = 0;
+    for (const p of pts) {
+      const dx = p[0] - mx, dz = p[1] - mz, dh = p[2] - mh;
+      sxx += dx * dx; sxz += dx * dz; szz += dz * dz; sxh += dx * dh; szh += dz * dh;
+    }
+    const det = sxx * szz - sxz * sxz;
+    if (!isFinite(det) || Math.abs(det) < 1e-6) return null;
+    const a = (sxh * szz - szh * sxz) / det;
+    const b = (szh * sxx - sxh * sxz) / det;
+    if (!isFinite(a) || !isFinite(b)) return null;
+    return out.set(-a, 1, -b).normalize();
+  }
+  // v1.8.1 (ridge bridging): the relative yaw that minimises
+  // bridging for this piece's footprint. A rigid 140-193 m plank
+  // across a ridge crest rests on 1-2 points — one corner buried,
+  // the opposite corner 15-27 m up — because the plane fit averages
+  // the ridge. But the terrain under the footprint is much closer to
+  // a plane when the long axis runs ALONG the ridge line (the
+  // contour) than across it. This searches relative yaw deltas over
+  // [0, PI) in 15 deg steps: for each, the 3x3 footprint grid is
+  // rotated by the delta about the piece centre, floorY is sampled,
+  // a plane is fit, and the score is the max |residual| — the direct
+  // predictor of the bridging excess after settling (max corner
+  // clearance over own height). The footprint is symmetric under
+  // delta+PI, so PI covers it. Returns {delta, score} or null when
+  // the fit is degenerate at every heading. The tie-break (within
+  // 0.5 m) favours the smallest rotation, so a piece already on its
+  // best heading returns delta 0 and does not hunt.
+  _restHeadingDelta() {
+    const e = this._restExtents();
+    const cc = this._restCentre();
+    const hx = e.ex / 2, hz = e.ez / 2;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const cx = m[12], cz = m[14];
+    // Current 3x3 grid points (world), as offsets from the centre.
+    // The grid is centred on the piece (_restCentre), not the carrier
+    // origin — see _footprintUp. Rotating the offsets about the group
+    // origin models the real yaw motion (the piece orbits the carrier
+    // origin as it turns), so the searched patch is the one the piece
+    // will actually occupy after turning by d.
+    const offs = [];
+    for (const lx of [-hx, 0, hx]) for (const lz of [-hz, 0, hz]) {
+      offs.push([m[0] * (cc.x + lx) + m[8] * (cc.z + lz), m[2] * (cc.x + lx) + m[10] * (cc.z + lz)]);
+    }
+    let best = null;
+    for (let k = 0; k < 12; k++) {
+      const d = (k * Math.PI) / 12;
+      const cos = Math.cos(d), sin = Math.sin(d);
+      // Rotate offsets by d about world Y (three.js: x' = x cos +
+      // z sin, z' = -x sin + z cos) — the same rotation the ease
+      // applies to the piece, so the searched footprint is the one
+      // the piece will actually have after turning by d.
+      const pts = [];
+      for (const [ox, oz] of offs) {
+        const wx = cx + ox * cos + oz * sin;
+        const wz = cz - ox * sin + oz * cos;
+        pts.push([wx, wz, floorY(wx, wz)]);
+      }
+      // Least-squares plane fit (same math as _footprintUp).
+      let mx = 0, mz = 0, mh = 0;
+      for (const p of pts) { mx += p[0]; mz += p[1]; mh += p[2]; }
+      mx /= 9; mz /= 9; mh /= 9;
+      let sxx = 0, sxz = 0, szz = 0, sxh = 0, szh = 0;
+      for (const p of pts) {
+        const dx = p[0] - mx, dz = p[1] - mz, dh = p[2] - mh;
+        sxx += dx * dx; sxz += dx * dz; szz += dz * dz; sxh += dx * dh; szh += dz * dh;
+      }
+      const det = sxx * szz - sxz * sxz;
+      if (!isFinite(det) || Math.abs(det) < 1e-6) continue;
+      const a = (sxh * szz - szh * sxz) / det;
+      const b = (szh * sxx - sxh * sxz) / det;
+      if (!isFinite(a) || !isFinite(b)) continue;
+      const c = mh - a * mx - b * mz;
+      let maxRes = 0;
+      for (const p of pts) {
+        const r = Math.abs(p[2] - (a * p[0] + b * p[1] + c));
+        if (r > maxRes) maxRes = r;
+      }
+      if (!best || maxRes < best.score - 0.5) best = { delta: d, score: maxRes };
+    }
+    return best;
+  }
+  // v1.8.1 (ridge bridging): steer the piece's heading toward the
+  // orientation whose footprint fits the seabed best (see
+  // _restHeadingDelta). Same slow damped rotation as the face ease
+  // (<=0.05 rad/s): a 90 deg swing takes ~31 s, a typical 15-45 deg
+  // correction 5-16 s — no teleporting, no snapping, no spinning.
+  // Skipped when the piece rests on a wreck (support — the seabed
+  // heading is meaningless there), when the piece is small
+  // (pods/debris never bridge), and while the face is still far from
+  // settled (a near-vertical footprint is degenerate). The target is
+  // re-searched every ~2 game-s while there is still meaningful
+  // heading error, so the loop is closed: the face ease and the y
+  // re-snap move the piece, the next search measures from the new
+  // orientation. `dot` is the face axis's alignment from the caller.
+  _settleRestHeading(dt, dot) {
+    if (Math.abs(dot) < 0.5) return; // face far from settled
+    const e = this._restExtents();
+    if (Math.max(e.ex, e.ez) < 60) return; // too small to bridge
+    if (this._supportTop !== undefined && this._supportTop > -1e8) return; // on a wreck
+    // Commit to a turn once chosen: re-search only when there is no
+    // active turn (|delta| < 0.05, nearly arrived). Re-targeting
+    // every 2 s mid-turn chases a walking optimum — the footprint
+    // orbits the carrier origin as the piece yaws (see
+    // _restHeadingDelta), so the best heading moves while the piece
+    // is still turning — and the piece hunts instead of converging
+    // (measured: 6 pieces stuck at |delta| 0.5-1.0 rad after 120
+    // game-s, which also locked bedding out). A committed leg ends
+    // at a searched orientation; the re-search there returns delta 0
+    // (tie-break) when the piece is on its best heading.
+    const turning = this._headingDelta !== undefined && this._headingDelta !== null && Math.abs(this._headingDelta) >= 0.05;
+    if (!turning) {
+      this._headingCheckT = (this._headingCheckT === undefined ? 0 : this._headingCheckT) - dt;
+      if (this._headingCheckT <= 0) {
+        this._headingCheckT = 2;
+        const best = this._restHeadingDelta();
+        if (best) {
+          let d = best.delta;
+          if (d > Math.PI / 2) d -= Math.PI; // shortest way, same footprint
+          this._headingDelta = d;
+          this._headingScore = best.score;
+        }
+      }
+    }
+    const d = this._headingDelta || 0;
+    if (Math.abs(d) < 0.02) return; // converged (~1 deg)
+    const step = Math.max(-0.05 * dt, Math.min(0.05 * dt, d));
+    if (step === 0) return;
+    _settleQY.setFromAxisAngle(_settleYAxis, step);
+    this.group.quaternion.premultiply(_settleQY);
+    this._headingDelta = d - step;
+  }
+  // v1.8.1 (bedding-in): the bridging excess of this piece right now —
+  // the highest box corner's clearance above the floor directly below
+  // it, minus the piece's own height (the same measure as the corners
+  // probe: a perfectly flat piece on flat ground reads -1.5, the
+  // y-snap's embed; a bridging piece reads positive). Null when the
+  // corners cannot be computed.
+  _cornerExcess() {
+    const e = this._restExtents();
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const hb = this.halfBeamOverride || 42;
+    const cx = (this.centreLocal && this.centreLocal.x) || 0;
+    let yLo, yHi;
+    if (this.assembly) { const hh = this.halfHOverride || 3; yLo = -hh; yHi = hh; }
+    else { yLo = -34; yHi = (this.segLo !== undefined && this.segLo <= -47 && this.segHi >= -98) ? 34 : 6; }
+    let zLo, zHi;
+    if (this.segLo !== undefined && this.segHi !== undefined) { zLo = -this.segHi; zHi = -this.segLo; }
+    else { const c = -(this.segCentre || 0), h = (this.segLen || 60) / 2; zLo = c - h; zHi = c + h; }
+    let maxClear = -Infinity;
+    for (const x of [cx - hb, cx + hb]) for (const y of [yLo, yHi]) for (const z of [zLo, zHi]) {
+      const wx = m[0] * x + m[4] * y + m[8] * z + m[12];
+      const wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+      const wz = m[2] * x + m[6] * y + m[10] * z + m[14];
+      const clear = wy - floorY(wx, wz);
+      if (clear > maxClear) maxClear = clear;
+    }
+    if (!isFinite(maxClear)) return null;
+    return maxClear - e.ey;
+  }
+  // v1.8.1 (bedding-in): once the face has converged, let a
+  // floor-resting piece bed into the sediment — the lowest corner
+  // sinks until the highest corner reads flush (excess 0), the way a
+  // real 20,000 t wreck beds into soft seabed under its own weight.
+  // Slow and damped (<=0.5 m/s): the worst measured excess (9.4 m)
+  // takes ~19 s. The target is re-measured every ~2 game-s and
+  // corrected for the embed already applied (lowering by b drops the
+  // measured excess by exactly b), so the loop converges on the
+  // total embed, not half of it. Gated hard: floor only (a piece on
+  // a wreck beds into nothing — _bedDepth resets to 0 if a support
+  // appears) and face converged (|dot| > 0.9999). The heading is
+  // deliberately NOT a gate: the bed target is re-measured and the
+  // bed chases it from below at <=0.5 m/s, so a still-turning
+  // heading can only over-bed by the few metres the excess can fall
+  // while the bed rises, inside the 12 m cap — whereas requiring
+  // heading convergence locked bedding out entirely on pieces whose
+  // heading hunted (measured: 6 pieces stuck at |delta| 0.5-1.0 rad
+  // after 120 game-s, excess 5.8-7.8 m unbedded). The embed itself
+  // is applied in the caller's y re-snap (_bedDepth subtracted from
+  // the floor rest Y), so the snap — not a second writer — owns y.
+  _settleBedding(dt) {
+    if (this._supportTop !== undefined && this._supportTop > -1e8) { this._bedDepth = 0; this._bedTarget = 0; return; }
+    const dot = this._restFaceDot;
+    if (dot === undefined || Math.abs(dot) <= 0.9999) return; // face still easing
+    this._bedCheckT = (this._bedCheckT === undefined ? 0 : this._bedCheckT) - dt;
+    if (this._bedCheckT <= 0) {
+      this._bedCheckT = 2;
+      const excess = this._cornerExcess();
+      if (excess === null || excess === undefined) return;
+      // Measured excess already includes the embed applied so far;
+      // add it back so the target is the TOTAL embed needed.
+      this._bedTarget = Math.max(0, Math.min(BED_MAX_M, excess + (this._bedDepth || 0)));
+    }
+    const target = this._bedTarget || 0;
+    const cur = this._bedDepth || 0;
+    if (Math.abs(target - cur) < 0.01) { this._bedDepth = target; return; }
+    const step = Math.max(-BED_RATE_M_S * dt, Math.min(BED_RATE_M_S * dt, target - cur));
+    this._bedDepth = cur + step;
+  }
   // v1.7.4: settle onto the largest face. A wreck on the seabed must
   // come to rest on its broadest side, never balanced on a narrow
   // edge — the old rested branch kept the impact roll forever, so a
   // piece that landed on its bilge stayed there for the round. The
-  // target is the smallest-extent local axis vertical, on the local
-  // floor slope: the shortest-arc rotation from the axis's current
-  // world direction to the slope-adjusted up, eased at <=0.05 rad/s
-  // (a 90 deg reorientation takes ~31 s worst case; a typical
-  // 20-40 deg settles in 7-14 s — slow and heavy, as a wreck should
-  // be). The NEAR pole is kept: a piece already flat upside-down
+  // target is the normal of the largest flat face (keel/deck vs
+  // flank, cut end excluded), aligned to the seabed plane under
+  // the piece's whole footprint: the shortest-arc rotation from
+  // the face normal's current world direction to the plane normal,
+  // eased at <=0.05 rad/s (a 90 deg reorientation takes ~31 s worst
+  // case; a typical 20-40 deg settles in 7-14 s — slow and heavy,
+  // as a wreck should be). The NEAR pole is kept: a piece already
+  // flat upside-down
   // (deck down) stays there — top and bottom faces are equally
   // large, so flipping her 180 deg would be pure churn. The y
   // re-snap in the caller follows the attitude, so she stays on the
@@ -2398,24 +2692,54 @@ export class BreakupPiece {
   // are re-synced from the quaternion for readers of the fields.
   _settleRestAttitude(dt) {
     const e = this._restExtents();
-    const axis = (e.ex <= e.ey && e.ex <= e.ez) ? _settleVA.set(1, 0, 0)
-      : (e.ey <= e.ez) ? _settleVA.set(0, 1, 0) : _settleVA.set(0, 0, 1);
-    const sl = floorSlope(this.group.position.x, this.group.position.z);
-    const up = _settleVB.set(-sl.gx, 1, -sl.gz).normalize();
+    // v1.8.1: largest flat face ⟺ smallest extent among X and Y
+    // only — keel/deck (Y, area ex*ez) vs flank (X, area ey*ez).
+    // The cut end (Z, area ex*ey) is excluded however large it is:
+    // an 84x40x39 section's cut end (3360 m²) beats its keel
+    // (3276 m²), but it is not a side she rests on (v1.7.4 §6 open
+    // item, now in scope: pieces rest on their largest
+    // surface-area side, per the v1.7.4 spec). Y (keel/deck) wins ties.
+    const axis = (e.ex < e.ey) ? _settleVA.set(1, 0, 0) : _settleVA.set(0, 1, 0);
+    // v1.8.1: the rest plane is the least-squares fit of the seabed
+    // under the piece's whole footprint (_footprintUp), not the
+    // gradient at its centre (25 m step). The seabed is rugged at
+    // the piece scale (fine FBM ±28 m / 220 m), so the centre
+    // gradient can point 20°+ away from the terrain the piece
+    // actually lies on — a 140 m section then bridges a ridge or
+    // trough and its far corner sits 20-130 m above the floor
+    // under it (measured v181-seabed-corners.json). The fit
+    // averages the terrain the piece lies on.
+    let up = this._footprintUp(_settleVB);
+    if (!up) {
+      const sl = floorSlope(this.group.position.x, this.group.position.z);
+      up = _settleVB.set(-sl.gx, 1, -sl.gz).normalize();
+    }
     this.group.updateWorldMatrix(true, false);
     const q = this.group.quaternion;
     const aW = _settleVC.copy(axis).applyQuaternion(q);
     const dot = aW.dot(up);
-    if (Math.abs(dot) > 0.999) return; // already on a broad face
-    // Align to the NEAR pole (+up or -up): the shortest arc. The
-    // antipodal case cannot arise — |dot| <= 0.999 here and the
-    // target is the nearer pole, so setFromUnitVectors is stable.
-    if (dot < 0) up.negate();
-    _settleQA.setFromUnitVectors(aW, up);
-    _settleQB.copy(_settleQA).multiply(q);
-    const angle = q.angleTo(_settleQB);
-    if (angle < 1e-6) return;
-    q.slerp(_settleQB, Math.min(1, (0.05 * dt) / angle));
+    // v1.8.1 (bedding-in): the face convergence the bedding gate
+    // reads — stored every frame, since the bedding runs after this.
+    this._restFaceDot = dot;
+    // Face alignment only (the early return used to skip the heading
+    // steer too — v1.8.1: the heading control below runs even when
+    // the face is already on a broad face).
+    // v1.8.1 (ridge bridging): the convergence threshold is 0.9999,
+    // not 0.999. At 0.999 the face stops up to 2.56 deg off the rest
+    // plane — on a 140 m section that is up to ~6 m of corner lift,
+    // the same order as the bridging residual itself. At 0.9999
+    // (0.81 deg) the worst leftover tilt is ~2 m; the ease runs at
+    // most ~2.5 s longer at 0.05 rad/s, inside the settle wait.
+    if (Math.abs(dot) <= 0.9999) {
+      if (dot < 0) up.negate();
+      _settleQA.setFromUnitVectors(aW, up);
+      _settleQB.copy(_settleQA).multiply(q);
+      const angle = q.angleTo(_settleQB);
+      if (angle >= 1e-6) q.slerp(_settleQB, Math.min(1, (0.05 * dt) / angle));
+    }
+    // v1.8.1 (ridge bridging): steer the heading toward the
+    // flattest orientation for the footprint.
+    this._settleRestHeading(dt, dot);
     this.roll = this.group.rotation.z;
     this.pitch = this.group.rotation.x;
     this.heading = -this.group.rotation.y;
@@ -2817,7 +3141,7 @@ export class Helicarrier {
     this._islandLights = [];
     // v1.5.0 §3: freefall tear-off (aero load finishing weakened
     // damage) fires at most once per fall.
-    this._fallTearDone = false;
+    this._fallTearDone = false; this._fallTearT = 0; // v1.8.1: 0.4 s cadence, like the descent tear-off
     // v1.6.6: the same tear-off, for an alive gravity descent
     // (a crippled ship sinking under partial lift) — once per
     // descent, re-armed when controlled flight resumes.
@@ -3138,9 +3462,40 @@ export class Helicarrier {
   // v1.7.0 graded lift: per-pod thrust factor from its own HP (continuous,
   // not binary). Binary lift stays for kill triggers/messages; only the
   // THRUST path reads liftFrac.
+  // _podFrac: the pod's HEALTH fraction (linear, hp/100) — display,
+  // smoke-vent gate, rotor spin (RPM ∝ health) still read this.
   _podFrac(p) { return p.alive ? Math.max(0, Math.min(1, p.hp / 100)) : 0; }
-  get liftFrac() { return this.pods.reduce((a, p) => a + this._podFrac(p), 0) / 4; }
+  // v1.8.1: _podThrust — the pod's THRUST fraction. Rotor thrust
+  // T = C_T·ρ·A·(ΩR)², so thrust falls as the SQUARE of the tip
+  // speed a damaged pod can sustain; sustainable tip speed scales
+  // with pod health, so thrust ∝ f², not f. A pod at half health
+  // delivers a quarter of its thrust, not half. liftFrac (and
+  // everything that reads it: hover throttle, liftTarget, list/
+  // trim, margin, spool, authority) is now the mean THRUST
+  // fraction. Full health is unchanged (1² = 1): hover stays 0.69.
+  _podThrust(p) { const f = this._podFrac(p); return f * f; }
+  get liftFrac() { return this.pods.reduce((a, p) => a + this._podThrust(p), 0) / 4; }
   get hoverThrottle() { return 1 / (PHYSICS.T_LIFT_MAX_RATIO * Math.max(this.liftFrac, 1e-6)); }
+  // v1.8.1 sputter: a near-death pod (raw health f < 0.35) cannot hold
+  // a steady flame — its thrust oscillates ±20% at ~1 Hz (combustion
+  // instability in a damaged ducted fan), phase fixed per pod so the
+  // pattern is deterministic. Returns the ship-level lift multiplier
+  // (1 when no pod sputters), weighted by each sputtering pod's share
+  // of total thrust. Applied to liftTarget only — hoverThrottle stays
+  // the steady value.
+  _sputterFactor(time) {
+    const total = this.liftFrac;
+    if (total <= 1e-6) return 1;
+    let f = 1;
+    for (let i = 0; i < this.pods.length; i++) {
+      const p = this.pods[i];
+      const raw = this._podFrac(p);
+      if (p.alive && raw > 0 && raw < 0.35) {
+        f += 0.2 * Math.sin(2 * Math.PI * 1.0 * time + i * 1.7) * (this._podThrust(p) / (4 * total));
+      }
+    }
+    return f;
+  }
   get alive() { return this.state === 'alive'; }
   get totalHp() {
     let s = this.pods.reduce((a, p) => a + Math.max(0, p.hp), 0);
@@ -3431,7 +3786,7 @@ export class Helicarrier {
     // her up stays silent (no fireball, no message, she keeps sinking
     // whole). In the air the FX plays first and the fall is the
     // visible consequence; at the surface there is no fall to show.
-    if (this.state === 'sinking' && this._breakEnergy('detonation', { zone: zoneKey }) < 1.8) return false;
+    if (this.state === 'sinking' && this._breakEnergy('detonation', { zone: zoneKey }) < DETONATION_FLOATING_GATE) return false;
     // v1.7.5 explosion tiers (AF Fireball1 / Blastzone / AtomicBlast
     // grammar, own VFX): a MAGAZINE detonation is tier 3
     // (magazineSecondary — the huge fireball that ends a ship); any
@@ -3457,7 +3812,18 @@ export class Helicarrier {
     // hit — below the battle-speed floor of ~2.8) kills the ship but
     // does not shatter her: she falls whole and the water-impact
     // ladder decides her fate. The blast FX above still plays.
-    if (this._breakEnergy('detonation', { zone: zoneKey }) < 1.8) {
+    // v1.8.1: the gate is now DETONATION_MIDAIR_GATE (5.0), split
+    // from the floating gate — ordinary battle-damage detonations
+    // (E 2.9-4.4 measured) fall whole; only catastrophic energy
+    // (high-speed collisions, E 7.7-9.1 measured) shatters in the air.
+    // v1.8.1 FIX (found by the v181 repro: V1/F1/F2 float cook-offs
+    // stopped breaking up): this branch is for a detonation IN THE
+    // AIR only. A SINKING ship has already passed the floating gate
+    // (E >= 1.8 — the early return above) and must fall through to
+    // breakUp at the surface; routing her through startFall here
+    // was a no-op (she is not 'alive') that silently swallowed the
+    // v1.8.0 float-then-break-up cook-offs (E ~4.3-4.5 < 5.0).
+    if (this.state !== 'sinking' && this._breakEnergy('detonation', { zone: zoneKey }) < DETONATION_MIDAIR_GATE) {
       // v1.7.2: startFall() is a no-op unless the ship is alive — a
       // falling carrier's detonation changes nothing, so report that
       // (the fire loop must not skip the state dispatch for it).
@@ -3485,6 +3851,7 @@ export class Helicarrier {
     if (this.state !== 'alive') return;
     this.state = 'falling';
     this.fallT = 0;
+    this._fallTearDone = false; this._fallTearT = 0; // v1.8.1: re-arm per fall — "at most once per fall", not once per round
     // v1.4.2: keep the vertical speed she had — cutting lift does not
     // zero velocity (a ship climbing at +3 m/s keeps rising briefly,
     // then falls; a ship already sinking keeps her sink rate).
@@ -3668,10 +4035,8 @@ export class Helicarrier {
         this._sinkDur *= sinkDrop / sinkDropImpact;
         this.sinkRate = 2 * sinkDrop / this._sinkDur;
       }
-      // v1.7.5: the sink is ANNOUNCED (AF sinknotice) — the loss is
-      // never silent. Toasts are gone (v1.4.2); the notice goes on
-      // the event feed (see game.js noteEvent).
-      if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} is sinking — flooding, ${Math.round(this.floodFrac * 100)}% compartments lost, ~${this.sinkRate.toFixed(1)} m/s down`);
+      // v1.8.1: the event feed is gone — the sinking stays visible in
+      // the fleet roster (SINKING line with flood % and sink rate).
       // v1.4.0 mass (audit F10): the final list comes from the
       // damage state (impact roll + damage list), not a constant.
       this.sinkRollTarget = Math.max(-0.6, Math.min(0.6, this.roll + this.list));
@@ -4647,7 +5012,16 @@ export class Helicarrier {
     // with no plan at all) must inherit the ship's live fall speed,
     // not the captured fallVy / the −5 hover guess, or it hangs in
     // mid-air while the ship plummets.
-    const liveVy = this.state === 'falling' ? this.vy : (plan ? plan.fallVy : -5);
+    // v1.8.1: the v1.7.7 fix covered only a FALLING ship; a tear-off
+    // from an ALIVE ship in a gravity descent (R11 descent tear-off,
+    // no plan) still got the −5 guess while the ship fell at
+    // −25..−80 m/s — the pod hung at ~1 m/s for 60-90 game-s, then
+    // rode a sinking segment down (measured
+    // v181-seabed-podfall2.json: born vy −2.84, carrier vy −70.8;
+    // bounced off a segment, hovered at y≈40-100, vy≈0). With no
+    // plan the live speed is this.vy in both states; a planned
+    // tear-off keeps the plan's designed fallVy.
+    const liveVy = (this.state === 'falling' || !plan) ? this.vy : plan.fallVy;
     const piece = new BreakupPiece(ctx.scene, g, liveVy + 2 + rng() * 3,
       (rng() - 0.5) * (kind === 'island' || kind === 'pod' ? 0.8 : 0.4),
       (rng() - 0.5) * 0.5, (rng() - 0.5) * 0.5, vx, vz);
@@ -4827,7 +5201,6 @@ export class Helicarrier {
     if (this.wing) this.wing.handleCarrierSinking(ctx);
     if (ctx.onCarrierLost) ctx.onCarrierLost(this);
     ctx.msg(`${this.name} is capsizing — flooding, listing, rolling over`);
-    if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} is capsizing — flooding, listing, rolling over`);
   }
   // Drive phases 1–3 on the intact group; called from update() while
   // breakState !== 'none'. Returns true once the breakup is complete
@@ -5871,7 +6244,13 @@ export class Helicarrier {
       // the ship falls. (Zero-throttle pods at hover demand spin at
       // 30*demand; only the unpowered fall windmills.)
       if (pod.alive && this.state === 'falling' && (this.liftThrustNow || 0) < 0.1) target = 4;
-      pod.spinRate += (target - pod.spinRate) * (1 - Math.exp(-dt / PHYSICS.ROTOR_SPOOL_TAU)); // spool lag
+      // v1.8.1: spin lag grows with pod damage — a damaged fan's drive
+      // is weaker, so it spools slower (tau 6 s healthy, up to ~17 s
+      // near death, capped at f = 0.35). The target RPM still scales
+      // linearly with health above; only the lag deepens. Dead pods
+      // keep the 6 s spin-down (a dead fan coasts down on the old tau).
+      const spinTau = pod.alive ? PHYSICS.ROTOR_SPOOL_TAU / Math.max(0.35, fPod) : PHYSICS.ROTOR_SPOOL_TAU;
+      pod.spinRate += (target - pod.spinRate) * (1 - Math.exp(-dt / spinTau)); // spool lag
       pod.spinAngle += pod.spinRate * dt * pod.spinDir;
       pod.rotorSpin.rotation.y = pod.spinAngle;
       // v1.4.1 film beat (Winter Soldier/ILM): a struck engine
@@ -5932,7 +6311,6 @@ export class Helicarrier {
       this.capsizeRisk = this.hpFrac <= 0.35 ? 1 : this.hpFrac >= 0.5 ? 0 : (0.5 - this.hpFrac) / 0.15;
       if (this.capsizeRisk >= 1 && !this._capsizeWarned) {
         this._capsizeWarned = true;
-        if (ctx.noteEvent) ctx.noteEvent(`${this.name} is listing badly — capsize risk`);
       } else if (this.hpFrac > 0.4) this._capsizeWarned = false;
     }
     // Fires: drain zone HP, spawn flame/smoke, spread.
@@ -6101,21 +6479,19 @@ export class Helicarrier {
       // fires (AF FireSecondary): a HOT volatile-zone fire
       // (intensity > 0.85, magazine/reactor/engines) can jump to an
       // adjacent zone even at full HP — the fire makes its own fuel
-      // — at half the spread rate (4% effective). Both are announced.
+      // — at half the spread rate (4% effective). Both show in the
+      // roster (fire lines, ² for secondary) — v1.8.1, no feed.
       if (f.t > 5 && Math.random() < dt * 0.016) {
         const adj = this._adjZones(f.zone);
         const k = adj[Math.floor(Math.random() * adj.length)];
         const zk = this.zones[k];
         if (zk && zk.hp < zk.max) {
-          const before = this.fires.length;
           this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1, ctx);
-          if (this.fires.length > before && ctx.noteEvent) ctx.noteEvent(`${this.name}: fire spreads to ${k}`);
         } else if (zk && f.intensity > 0.85 && (f.zone === 'magazine' || f.zone === 'reactor' || f.zone === 'engines') && Math.random() < 0.5) {
           const before = this.fires.length;
           this.ignite(k, (Math.random() - 0.5) * 40, (Math.random() - 0.5) * 200, 1.2, ctx);
           if (this.fires.length > before) {
             this.fires[this.fires.length - 1].secondary = true;
-            if (ctx.noteEvent) ctx.noteEvent(`${this.name}: secondary fire in ${k}`);
           }
         }
       }
@@ -6239,8 +6615,13 @@ export class Helicarrier {
       // the PORT side (rotation.z), so a dead starboard pod must give
       // a NEGATIVE list — the old (portLift - stbdLift) listed AWAY
       // from the dead pod.
-      const portLift = this.pods.reduce((a, p) => a + (p.local.x < 0 ? this._podFrac(p) : 0), 0);
-      const stbdLift = this.pods.reduce((a, p) => a + (p.local.x >= 0 ? this._podFrac(p) : 0), 0);
+      // v1.8.1: the sums read _podThrust (f²), not _podFrac — what
+      // lists the ship is the THRUST asymmetry, and thrust falls
+      // faster than health as a pod dies, so a half-dead pod lists
+      // her harder than the linear sums did. Direction unchanged
+      // (v1.7.4): the list still goes TOWARD the damaged rotor.
+      const portLift = this.pods.reduce((a, p) => a + (p.local.x < 0 ? this._podThrust(p) : 0), 0);
+      const stbdLift = this.pods.reduce((a, p) => a + (p.local.x >= 0 ? this._podThrust(p) : 0), 0);
       const listTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (stbdLift - portLift) + this._damageList));
       this.list += (listTarget - this.list) * Math.min(1, dt * 2);
       // v1.7.4 fore/aft trim: the same thrust-loss physics along the
@@ -6249,8 +6630,8 @@ export class Helicarrier {
       // the trim is 0.06 * (bowLift - sternLift), the same coefficient
       // as the roll term. It is the fly-by-wire's neutral: with no
       // pitch input the spring below returns to the trim, not to level.
-      const bowLift = this.pods.reduce((a, p) => a + (p.local.z < 0 ? this._podFrac(p) : 0), 0);
-      const sternLift = this.pods.reduce((a, p) => a + (p.local.z >= 0 ? this._podFrac(p) : 0), 0);
+      const bowLift = this.pods.reduce((a, p) => a + (p.local.z < 0 ? this._podThrust(p) : 0), 0);
+      const sternLift = this.pods.reduce((a, p) => a + (p.local.z >= 0 ? this._podThrust(p) : 0), 0);
       const pitchTrimTarget = Math.max(-0.45, Math.min(0.45, 0.06 * (bowLift - sternLift)));
       this._pitchTrim += (pitchTrimTarget - this._pitchTrim) * Math.min(1, dt * 2);
       // v1.4.0 roll: bank (coordinated-turn result, lagged at TAU_ROLL
@@ -6325,7 +6706,7 @@ export class Helicarrier {
       //     -g*(1 - liftThrust) instead of sinking steadily at
       //     ~2.2 m/s. She could never hover; now she falls like the
       //     physics says. (3-pod ships still hold: 1.09W max.)
-      const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
+      const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO * this._sputterFactor(ctx.time);
       if (liftTarget < this._liftSpool) this._liftSpool = liftTarget;
       else this._liftSpool += (liftTarget - this._liftSpool) * (1 - Math.exp(-dt * this.liftFrac / PHYSICS.ROTOR_SPOOL_TAU));
       const liftThrust = this._liftSpool;
@@ -6531,7 +6912,7 @@ export class Helicarrier {
       // Damage falls never take this path: _fallZeroThrottle is false.
       let liftThrust = 0;
       if (this._fallZeroThrottle) {
-        const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
+        const liftTarget = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO * this._sputterFactor(ctx.time);
         this._fallSpool += (liftTarget - this._fallSpool) * (1 - Math.exp(-dt * this.liftFrac / PHYSICS.ROTOR_SPOOL_TAU));
         liftThrust = this._fallSpool;
       }
@@ -6623,7 +7004,20 @@ export class Helicarrier {
       // and above 80 m, a weakened assembly can tear off on the
       // airstream: a dead pod rips off its mount (list jumps toward
       // the dead side), otherwise the island shears at its base.
-      if (!this._fallTearDone && this.breakState === 'none' && Math.abs(this.vy) > 25) {
+      // v1.8.1: the fall tear-off now has the SAME two guards as the
+      // descent tear-off (v1.6.6) — _badlyDamaged() (hull at wreck
+      // level AND a dead or half-health lift pod: Nicholas's ruling,
+      // 29 Nov) and the 0.4 s cadence the descent comment always
+      // described for it. Before this the falling branch evaluated
+      // _tryTearOff EVERY FRAME with no damage gate at all, so the
+      // per-frame (1-hpFrac)x0.08 draw fired on ~every fall — the
+      // v1.8.1 after-run showed fallTear on 17/37 kills including
+      // 8/8 reactor kills at hpFrac 0.86 with all four pods at full
+      // health, each losing her island mid-fall. A healthy hull never
+      // sheds in the fall now; a wreck still may, on the cadence.
+      this._fallTearT -= dt;
+      if (!this._fallTearDone && this.breakState === 'none' && Math.abs(this.vy) > 25 && this._fallTearT <= 0 && this._badlyDamaged()) {
+        this._fallTearT = 0.4;
         // v1.6.6: the tear-off body lives in _tryTearOff (shared with
         // the alive gravity descent, which is where intact landings
         // — and therefore single-piece losses — actually happen).
@@ -6651,9 +7045,6 @@ export class Helicarrier {
         const ns = cap.stages[cap.stage];
         cap.listTarget = ns.listDeg * Math.PI / 180 * cap.side;
         if (this.lastCapsize) this.lastCapsize.stages.push({ t: +cap.t.toFixed(1), listDeg: ns.listDeg, event: ns.event });
-        // v1.7.5: the staged list is announced as it happens — the
-        // D8 flooding steps are events the player can follow.
-        if (ctx.noteEvent) ctx.noteEvent(`${this.name}: ${ns.event} — listing ${ns.listDeg}°`);
         // v1.7.1: the final stage is the sink to the seabed — scale its
         // duration by the drop ratio (same rule as the intact sink) so
         // the sink speed is unchanged and only the time grows.
@@ -6715,7 +7106,6 @@ export class Helicarrier {
           // so the floor snap is unchanged in the open-water case.
           this.y = Math.max(this._floorRestY(), this._supportRestY()); this.group.position.y = this.y;
           if (this.lastCapsize) { this.lastCapsize.rollDeg = +(this.roll * 180 / Math.PI).toFixed(1); this.lastCapsize.durationS = +cap.t.toFixed(1); }
-          if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} rests on the seabed, on her side`);
           if (ctx.wreckage) ctx.wreckage.spawn(this.x, this.z, {
             name: this.name, heading: this.heading, side: this.side,
             along: 120, across: 35, chunks: 10, slickR0: 55,
@@ -6891,7 +7281,6 @@ export class Helicarrier {
           const s = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 100, this.impactY + 1, this.z + (Math.random() - 0.5) * 100, 4, 12, 12, 0.1, 0x3a2a1a, 0.7);
           s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2;
         }
-        if (ctx.noteEvent) ctx.noteEvent(`💀 ${this.name} rests on the seabed`);
         if (ctx.onCarrierLost) ctx.onCarrierLost(this);
       }
     }
