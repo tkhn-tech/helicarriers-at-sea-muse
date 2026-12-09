@@ -519,12 +519,168 @@ export function solidBodies(G) {
   return out;
 }
 
-// v1.7.2 (sinking solidity): the support pass. For every sinking or
-// rested carrier/piece, find the highest solid surface below her that
-// she would land on — the deck of a rested wreck, the top of a rested
-// piece, or the top of a slower-sinking body below her — and stamp it
-// on her as _supportTop (world height) + _supportName, for the sink /
-// rest branches in carrier.js to clamp to. The pass runs every frame
+// v1.8.2 (contact): footprint-checked top surface of a body at world
+// (x, y, z) — -Infinity when the point is outside the body's XZ
+// footprint, so a rest/support computation never reads an extrapolated
+// plane past the body's edge. topAt/deckTopAt evaluate the top-face
+// plane WITHOUT clamping (see topFaceHeightAt), so the bare call
+// returns a phantom height for a point the body does not cover — the
+// v1.8.2 stack3 probe measured stacked pieces resting 11-124 m above
+// the true surface below on exactly such stamps (the centre sampled,
+// the plane extrapolated, the piece rested on air).
+// The footprint check is the TRUE world-to-local inverse
+// (lx = e0*dx + e1*dy + e2*dz, lz = e8*dx + e9*dy + e10*dz — the
+// rotation transpose, verified against three.js worldToLocal): a
+// hand-rolled (e0, e8) XZ-only transform is wrong for any rotated
+// body (it drops the y terms and mixes rows with columns), and the
+// sample's y is therefore a required argument.
+function supportTopAt(ref, x, y, z) {
+  let hx, hz, cx = 0, cz = 0;
+  if (typeof ref.topAt === 'function') {
+    const b = ref.boxParams(); cx = b.cx; cz = b.cz; hx = b.hx; hz = b.hz;
+  } else { hx = 42; hz = 166; }
+  const e = ref.group.matrixWorld.elements;
+  const dx = x - e[12], dy = y - e[13], dz = z - e[14];
+  const lx = e[0] * dx + e[1] * dy + e[2] * dz;
+  const lz = e[8] * dx + e[9] * dy + e[10] * dz;
+  if (Math.abs(lx - cx) > hx + 1 || Math.abs(lz - cz) > hz + 1) return -Infinity;
+  const top = (typeof ref.topAt === 'function') ? ref.topAt(x, z) : ref.deckTopAt(x, z);
+  return Number.isFinite(top) ? top : -Infinity;
+}
+
+// v1.8.2 (contact): the bottom sample points of a body — the visual
+// lowest point plus a 3x3 grid over the bottom face — each with its
+// world (x, y, z) and its offset below the origin. The support pass
+// evaluates the support top under EACH point (not just the centre):
+// the rest altitude is the max over points of (support top − offset),
+// so the body descends until its lowest point actually touches and
+// no point buries. Hull pieces/carriers sample the visual hull
+// bottom (visualBottomPointAt — the exact world point, not a
+// reconstruction from the Y offset, which is wrong for a tilted body);
+// assemblies sample their box (which IS their visual extent). Points
+// with no visual bottom there (hull taper, outside the field) are
+// skipped.
+function bottomSamples(ref) {
+  const pts = [];
+  const g = ref.group;
+  g.updateWorldMatrix(true, false);
+  const m = g.matrixWorld.elements;
+  const xform = (lx, ly, lz) => ({
+    x: m[0] * lx + m[4] * ly + m[8] * lz + m[12],
+    y: m[1] * lx + m[5] * ly + m[9] * lz + m[13],
+    z: m[2] * lx + m[6] * ly + m[10] * lz + m[14],
+  });
+  const oy = (typeof ref.y === 'number') ? ref.y : g.position.y;
+  const isPiece = typeof ref.topAt === 'function';
+  // Visual lowest point (exact): the field min + its world (x, z),
+  // cached by _visualLowOff. Carriers track it too since v1.8.2.
+  let lo = null;
+  try { lo = (typeof ref._visualLowOff === 'function') ? ref._visualLowOff() : null; } catch (e) {}
+  if (lo === null || lo === undefined) {
+    try { lo = ref.boxMinOff(); } catch (e) { lo = null; }
+  }
+  const c = ref._visCache;
+  if (lo !== null && lo !== undefined && c && c.lowX !== undefined && c.lowZ !== undefined) {
+    pts.push({ x: c.lowX, y: oy + lo, z: c.lowZ, off: lo });
+  }
+  if (isPiece && ref.assembly && ref.assembly !== 'deck') {
+    // Assembly: the box bottom face (local y = cy − hy).
+    const b = ref.boxParams();
+    const yLo = b.cy - b.hy;
+    for (const lx of [b.cx - b.hx, b.cx, b.cx + b.hx]) {
+      for (const lz of [b.cz - b.hz, b.cz, b.cz + b.hz]) {
+        const w = xform(lx, yLo, lz);
+        pts.push({ x: w.x, y: w.y, z: w.z, off: w.y - oy });
+      }
+    }
+  } else if (typeof ref.visualBottomPointAt === 'function') {
+    // Hull piece / carrier: the visual bottom over a 3x3 grid in
+    // carrier-local coords (the piece's window centre ± half-beam,
+    // the segment ends; the carrier's ±42 / ±166).
+    let cxL = 0, czL = 0, hxL = 42, hzL = 166;
+    if (isPiece) {
+      if (typeof ref._fieldWindow === 'function') {
+        const w = ref._fieldWindow();
+        cxL = (w.xLo + w.xHi) / 2; czL = (w.zLo + w.zHi) / 2;
+        hxL = Math.min(42, (w.xHi - w.xLo) / 2); hzL = (w.zHi - w.zLo) / 2;
+      } else if (ref.segLo !== undefined && ref.segHi !== undefined) {
+        czL = -(ref.segLo + ref.segHi) / 2; hzL = (ref.segHi - ref.segLo) / 2;
+      }
+      if (ref.centreLocal && typeof ref.centreLocal.x === 'number') cxL = ref.centreLocal.x;
+    }
+    for (const lx of [cxL - hxL, cxL, cxL + hxL]) {
+      for (const lz of [czL - hzL, czL, czL + hzL]) {
+        const p = ref.visualBottomPointAt(lx, lz);
+        if (!p) continue;
+        pts.push({ x: p.x, y: p.y, z: p.z, off: p.off });
+      }
+    }
+  } else if (typeof ref.visualBottomOffAt === 'function') {
+    // Fallback (no visualBottomPointAt): the Y offset plus the
+    // (x, z) of the point at local y = 0 — approximate for a tilted
+    // body (the local-Y axis has world-X/Z components), used only
+    // when the exact point is unavailable.
+    let cxL = 0, czL = 0, hxL = 42, hzL = 166;
+    if (isPiece) {
+      if (typeof ref._fieldWindow === 'function') {
+        const w = ref._fieldWindow();
+        cxL = (w.xLo + w.xHi) / 2; czL = (w.zLo + w.zHi) / 2;
+        hxL = Math.min(42, (w.xHi - w.xLo) / 2); hzL = (w.zHi - w.zLo) / 2;
+      } else if (ref.segLo !== undefined && ref.segHi !== undefined) {
+        czL = -(ref.segLo + ref.segHi) / 2; hzL = (ref.segHi - ref.segLo) / 2;
+      }
+      if (ref.centreLocal && typeof ref.centreLocal.x === 'number') cxL = ref.centreLocal.x;
+    }
+    for (const lx of [cxL - hxL, cxL, cxL + hxL]) {
+      for (const lz of [czL - hzL, czL, czL + hzL]) {
+        const off = ref.visualBottomOffAt(lx, lz);
+        if (off === null || off === undefined) continue;
+        const w = xform(lx, 0, lz);
+        pts.push({ x: w.x, y: oy + off, z: w.z, off });
+      }
+    }
+  }
+  return pts;
+}
+
+// v1.8.2 (contact): visual offsets of a body for the pair resolver.
+// visLowOff — the visual lowest point's offset below the origin
+// (heightfield; the box corner sits ~13 m below the real hull).
+// visTopOff — the visual top offset above the origin (the box maxY
+// for a piece, which includes the island; the island top for a
+// carrier). centreBottomOff — the visual bottom offset at the body's
+// centre (carrier-local), for the side-swipe Y-overlap test.
+function visLowOff(ref) {
+  try {
+    const lo = (typeof ref._visualLowOff === 'function') ? ref._visualLowOff() : null;
+    if (lo !== null && lo !== undefined) return lo;
+  } catch (e) {}
+  try { return ref.boxMinOff(); } catch (e) { return null; }
+}
+function visTopOff(ref) {
+  try {
+    if (typeof ref.topAt === 'function') {
+      const b = ref.pieceBoxCorners({});
+      return b.maxY - ref.y;
+    }
+    return 34; // carrier island top
+  } catch (e) { return null; }
+}
+function centreBottomOff(ref) {
+  try {
+    if (typeof ref.visualBottomOffAt === 'function') {
+      let lx = 0, lz = 0;
+      if (typeof ref.topAt === 'function' && typeof ref._fieldWindow === 'function') {
+        const w = ref._fieldWindow();
+        lx = (w.xLo + w.xHi) / 2; lz = (w.zLo + w.zHi) / 2;
+        if (ref.centreLocal && typeof ref.centreLocal.x === 'number') lx = ref.centreLocal.x;
+      }
+      const off = ref.visualBottomOffAt(lx, lz);
+      if (off !== null && off !== undefined) return off;
+    }
+  } catch (e) {}
+  return visLowOff(ref);
+}
 // (checkCarrierCollisions runs after the carrier updates), so a body
 // that slides off a wreck loses its support the next frame and resumes
 // sinking to the floor, and a stack sinking together follows its
@@ -536,14 +692,15 @@ export function solidBodies(G) {
 function computeSupports(G, bodies) {
   // Reset first: a body that lost its support must not keep a stale one.
   for (const c of G.allCarriers) {
-    if (c.state === 'sinking' || c.state === 'rested') { c._supportTop = -Infinity; c._supportName = null; }
+    if (c.state === 'sinking' || c.state === 'rested') { c._supportTop = -Infinity; c._supportName = null; c._supportRef = null; }
     for (const p of c.pieces) {
-      if (p.state === 'sinking' || p.state === 'rested') { p._supportTop = -Infinity; p._supportName = null; }
+      if (p.state === 'sinking' || p.state === 'rested') { p._supportTop = -Infinity; p._supportName = null; p._supportRef = null; }
     }
   }
   const supported = bodies.filter(b => b.state === 'sinking' || b.state === 'rested');
   if (!supported.length) return;
   for (const S of supported) {
+    const cands = [];
     for (const B of bodies) {
       if (B === S || B.ref === S.ref) continue;
       if (B.state !== 'rested' && B.state !== 'sinking') continue;
@@ -558,9 +715,70 @@ function computeSupports(G, bodies) {
       if (B.y >= S.y) continue;
       const sat = satOverlap(S, B);
       if (sat.separated) continue;
-      const top = B.kind === 'carrier' ? B.ref.deckTopAt(S.x, S.z) : B.ref.topAt(S.x, S.z);
-      if (!Number.isFinite(top) || top >= S.y) continue;
-      if (top > S.ref._supportTop) { S.ref._supportTop = top; S.ref._supportName = B.name; }
+      // v1.8.2 (contact): the support top is footprint-checked at the
+      // supported body's CENTRE (supportTopAt) — the old bare topAt
+      // extrapolated the plane past the support's edge, stamping a
+      // phantom top for a centre the support does not cover. The
+      // centre top only ranks the candidates; the rest altitude comes
+      // from the multi-point refinement below.
+      const topC = supportTopAt(B.ref, S.x, S.y, S.z);
+      if (!Number.isFinite(topC) || topC >= S.y) continue;
+      cands.push({ B, topC });
+    }
+    if (!cands.length) continue;
+    cands.sort((a, b) => b.topC - a.topC);
+    // v1.8.2 (contact): the rest altitude is the max over the
+    // supported body's bottom sample points (lowest point + 3x3
+    // bottom grid) of (support top under the point − the point's
+    // offset below the origin), over the top-2 candidate supports.
+    // The old code stamped the centre's top and paired it with the
+    // lowest point's offset (restY = topCentre − lo): when the
+    // support was tilted, or under the centre but not under the
+    // lowest point, the piece rested with its lowest point metres
+    // above the true surface below (stack3: 11-124 m), or buried
+    // where the support rose under another point. The stamp below is
+    // back-computed so the existing converters (_visualSupportRestY,
+    // _supportRestY: restY = _supportTop − lo) return exactly this
+    // rest altitude.
+    const pts = bottomSamples(S.ref);
+    let restY = -Infinity, restRef = null, restName = null;
+    for (const { B } of cands.slice(0, 2)) {
+      for (const p of pts) {
+        const top = supportTopAt(B.ref, p.x, p.y, p.z);
+        if (!Number.isFinite(top)) continue;
+        const ry = top - p.off;
+        if (ry > restY) { restY = ry; restRef = B.ref; restName = B.name; }
+      }
+    }
+    let lo = null;
+    try { lo = (typeof S.ref._visualLowOff === 'function') ? S.ref._visualLowOff() : null; } catch (e) {}
+    if (lo === null || lo === undefined) {
+      try { lo = S.ref.boxMinOff(); } catch (e) { lo = null; }
+    }
+    if (restY <= -1e8) {
+      // No bottom sample over any support. The old code fell back to
+      // the centre pairing here (restY = topCentre − lo) — but that
+      // is exactly the phantom stamp: the centre (the body's origin)
+      // can be over a support while NO point of the body's bottom
+      // is, because the bottom samples are offset from the origin by
+      // the tilt × the bottom height. Stamping the centre top then
+      // holds the piece up on air (after5: gapGame 23-59 m, the
+      // stamped support underlies no sample at all). The correct
+      // answer when no bottom point touches a support is NO support
+      // — the piece rests on the floor. The centre fallback survives
+      // only when there are no bottom samples at all (no visual
+      // bottom available), where it is the only information there is.
+      if (!pts.length) {
+        if (lo === null || lo === undefined) continue;
+        restY = cands[0].topC - lo; restRef = cands[0].B.ref; restName = cands[0].B.name;
+      } else {
+        continue;
+      }
+    }
+    if (lo === null || lo === undefined) continue;
+    const stampTop = restY + lo;
+    if (stampTop > S.ref._supportTop) {
+      S.ref._supportTop = stampTop; S.ref._supportName = restName; S.ref._supportRef = restRef;
     }
   }
 }
@@ -964,8 +1182,26 @@ export function checkCarrierCollisions(G, ctx, dt) {
         // box and would be shoved off the wreck. Falls back to the box.
         const _uLow = (typeof U._visualLowOff === 'function') ? U._visualLowOff() : null;
         const uBottom = U.y + ((_uLow !== null && _uLow !== undefined) ? _uLow : U.boxMinOff());
-        const gap = uBottom - L.deckTopAt(U.x, U.z);
-        if (gap >= -0.5) { if (G.collContact) delete G.collContact[key]; continue; }
+        // v1.8.2 (contact): the stack gap is the minimum over the
+        // upper ship's bottom samples (lowest point + 3x3 bottom
+        // grid, bottomSamples) of (sample world y − support top under
+        // that sample), footprint-checked (supportTopAt) — the same
+        // visual-gap rule as the piece-pair resolver below. The old
+        // centre sample (deckTopAt at U.x/U.z) both stacked ships
+        // that were still falling and shoved off ships that were
+        // truly stacked, and the bare deckTopAt extrapolated the deck
+        // plane past the lower ship's edge. A gap >= -0.5 m at the
+        // contact point is a stack (skip, no push/damage); a larger
+        // negative gap, or no sample over the lower ship at all, is a
+        // collision, resolved below as before.
+        let stackGap = Infinity;
+        for (const p of bottomSamples(U)) {
+          const top = supportTopAt(L, p.x, p.y, p.z);
+          if (!Number.isFinite(top)) continue;
+          const g = p.y - top;
+          if (g < stackGap) stackGap = g;
+        }
+        if (stackGap >= -0.5) { if (G.collContact) delete G.collContact[key]; continue; }
       }
       // v1.6.8 friendly fire: sustained-contact accumulator. The
       // push-apart below clears the full overlap every substep (dt ≤
@@ -1207,19 +1443,64 @@ export function checkCarrierCollisions(G, ctx, dt) {
       itersUsed = iter + 1;
       let any = false;
       for (const [A, B] of candPairs) {
-        // Vertical interval check first (cheap reject).
+        // Vertical interval check first (cheap reject): the boxes are
+        // fat (rotor guards + the full vertical span), so this only
+        // rejects pairs that cannot possibly touch.
         const dy = B.y - A.y;
         const vHalf = A.halfH + B.halfH;
         if (Math.abs(dy) >= vHalf) continue;
         const sat = satOverlap(A, B);
         if (sat.separated) continue;
         const vDepth = vHalf - Math.abs(dy);
-        // Resolve along the axis of least penetration: a shallow
-        // vertical overlap means a landing / stacking contact (push
-        // apart in y); a shallow horizontal overlap means a side swipe.
+        // v1.8.2 (stuck ship): a vertical hit is decided on the VISUAL
+        // hulls, not the boxes. The box bottom sits ~13 m below the
+        // real hull (keel fin / rotor guards) and the box spans the
+        // full vertical extent, so two hulls still 24-40 m apart in
+        // visual space already overlap in box space and the resolver
+        // arrested the fall at that distance (stuck3 probe: vy -26.7
+        // -> -0.3 m/s in one substep while the visual gap was still
+        // 24.3 m). The visual gap is the minimum over the upper body's
+        // bottom samples (lowest point + 3x3 bottom grid, bottomSamples)
+        // of (bottom world y − support top under that point), footprint-
+        // checked (supportTopAt) so a point overhanging the lower body
+        // is skipped, not read off an extrapolated plane. A positive
+        // gap means the pair is visually clear and the falling body
+        // keeps falling — no push, no damage, no velocity change.
+        // A gap within the 1 m rest burial with the upper body's
+        // origin above the lower top is a landing / stacking contact
+        // (vertical push, depth = the true visual overlap, capped at
+        // the box depth so a deep box overlap never shoves a body by
+        // the box amount). A gap at/below the surface with the upper
+        // origin BELOW the lower top is a level side swipe (the bodies
+        // are at the same height, interleaved) — the horizontal axis
+        // is the right response, as before.
+        const hi = (dy >= 0) ? B : A, lo = (dy >= 0) ? A : B;
+        const bPts = bottomSamples(hi.ref);
+        let visGap = Infinity, visTop = null;
+        for (const p of bPts) {
+          const top = supportTopAt(lo.ref, p.x, p.y, p.z);
+          if (!Number.isFinite(top)) continue;
+          const g = (hi.y + p.off) - top;
+          if (g < visGap) { visGap = g; visTop = top; }
+        }
         let hit;
-        if (vDepth < sat.depth && (canMoveY(A) || canMoveY(B))) {
-          hit = { vertical: true, depth: vDepth, dir: dy >= 0 ? 1 : -1 };
+        if (bPts.length === 0) {
+          // No visual bottom available for this body: fall back to
+          // the pre-1.8.2 box decision (the old behaviour) rather
+          // than skipping a contact we cannot measure.
+          if (vDepth < sat.depth && (canMoveY(A) || canMoveY(B))) {
+            hit = { vertical: true, depth: vDepth, dir: dy >= 0 ? 1 : -1 };
+          } else {
+            hit = { nx: sat.nx, nz: sat.nz, depth: sat.depth };
+          }
+        } else if (visGap > 1) {
+          // Visually clear above the lower body: no contact this
+          // substep — the falling body keeps falling until true
+          // contact (or lands on the floor / water below).
+          continue;
+        } else if (visTop !== null && hi.y > visTop && (canMoveY(A) || canMoveY(B))) {
+          // Landing / stacking contact on the visual surfaces.
+          hit = { vertical: true, depth: Math.max(0, Math.min(vDepth, 1 - visGap)), dir: dy >= 0 ? 1 : -1 };
         } else {
           hit = { nx: sat.nx, nz: sat.nz, depth: sat.depth };
         }

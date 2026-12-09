@@ -9,24 +9,29 @@ import * as THREE from 'three';
 // v1.7.2: the seabed is UNEVEN now — one shared seeded noise function
 // floorY(x, z) drives BOTH the visible floor mesh and the sinking
 // physics, so a wreck rests exactly where the rendered seabed is.
-// Deepest -300 m, shallow shelves to -40 m (a capsized carrier on her
-// side stands ~68 m + island tall, so a -40 m shelf leaves her upper
-// works above the waterline). New seed each round, same seed for mesh
-// and physics within the round (setFloorSeed). SEA_FLOOR_Y is kept as
-// the DEEPEST point for code that needs a single reference depth;
-// nothing rests on the flat constant any more. v1.7.1's flat floor was
-// -250 m (was -90 m — Nicholas, 2026-12-01: the ocean looked shallow).
+// v1.8.2 (Nicholas, 2026-12-09: much more extreme peaks and depths,
+// on average deeper): deepest -600 m, shallow shelves to -20 m (still
+// below the surface — no islands; a capsized carrier on her side
+// stands ~68 m + island tall, so a -20 m shelf leaves her upper works
+// well above the waterline). Mean depth ~-264 m (was ~-156 m). New
+// seed each round, same seed for mesh and physics within the round
+// (setFloorSeed). SEA_FLOOR_Y is kept as the DEEPEST point for code
+// that needs a single reference depth; nothing rests on the flat
+// constant any more. v1.7.1's flat floor was -250 m (was -90 m —
+// Nicholas, 2026-12-01: the ocean looked shallow).
 // The intact hull's keel (-34 m) rests at -216 m on the old flat floor,
 // so a wreck came to rest well under the surface with the island top
 // (+34 m) still ~180 m down. The sink curves need no retiming beyond
 // the duration scaling in carrier.js (sinkDurScale): the descent RATES
-// are unchanged, only the time to the floor grows. Murk v1.8.0:
+// are unchanged, only the time to the floor grows — sinking to a
+// -600 m floor takes proportionally longer than to a -300 m floor,
+// as physics requires (Nicholas, 2026-12-09). Murk v1.8.0:
 // FogExp2 0.0025 keeps a wreck visible at ~200-300 m inspection
 // range (was 0.005: readable at 100 m, faint at 200 m, gone at
 // 300 m); the camera has no floor and follows a rested wreck to her
 // real depth (game.js cameraTarget).
-export const SEA_FLOOR_Y = -300; // deepest point (v1.7.2 uneven seabed)
-export const SEA_FLOOR_SHALLOW = -40; // shallowest shelf
+export const SEA_FLOOR_Y = -600; // deepest point (v1.8.2 extreme seabed)
+export const SEA_FLOOR_SHALLOW = -20; // shallowest shelf
 export const MAP_HALF = 8400; // v1.7.2: playable half-extent (was 4200) — minimap + spawn bounds; 2x linear, 4x the area
 export const FLOOR_SPAN = 12000; // v1.7.2: fixed floor mesh half-extent (beyond the minimap, so the floor never ends under a ship)
 export const STAGES = [
@@ -51,27 +56,29 @@ export const STAGES = [
 // its vertices with floorY(), and the sinking physics rests wrecks on
 // floorY() at their position, so the two can never disagree. Seeded
 // per round (setFloorSeed — game.js startGame, ?floorseed= for probes).
-// Shape (v1.7.3): the v1.7.2 macro fbm alone read as flat in play —
-// 3.5 km wavelength, gentle slopes (median 0.07 over 100 m, only
-// ~16 m of relief inside a 200 m underwater view), so Nicholas
-// could not see the randomness he asked for. v1.7.3 adds two
-// shorter-wavelength terms on top of the same macro base (shelves
-// and deeps, and the [-300, -40] clamps, are unchanged):
-//   - a RIDGED term at 700 m wavelength (±110 m): 1-|noise| per
+// Shape (v1.8.2): same generator family as v1.7.3 — macro fbm,
+// ridged crests, fine fbm — with the amplitudes roughly doubled and
+// the centre dropped, so the relief is ~2.1x and the mean depth
+// ~1.7x what v1.8.1 had, while the clamps move to [-600, -20]:
+//   - a RIDGED term at 700 m wavelength (±260 m): 1-n^2 per
 //     octave, so it builds sharp crests and ridges — peaks and
 //     canyons — instead of rolling hills;
-//   - a FINE fbm at 220 m wavelength (±28 m): ravine-scale detail.
-// Measured (Node replica, seeds 12345/777/20261202): slope over
-// 100 m median 0.12-0.14 / p90 0.27-0.28 / p99 0.37-0.41 (was
-// 0.06/0.12/0.20), relief inside a 200 m window median 32-36 m /
-// p90 54-58 m / p99 73-83 m (was 15-16 / ~30 / 40-51). Shelf
-// (≥-60 m) 2.5-11.0% (was 0.4-5.3%), deeps (≤-280 m) 4.1-11.6%
-// (was 5-15%), and the implosion gate (local floor < -100 m) still
-// covers 77-86% of the map (was 80-93%) — so beached wrecks,
-// abyssal plains and the implosion rule all survive the reshape.
-// The mesh is 768 segments (31.25 m cells) so the 220-330 m
-// features are actually represented instead of aliased (see
-// buildFloorMesh).
+//   - a FINE fbm at 220 m wavelength (±45 m): ravine-scale detail.
+// Measured (Node replica, seeds 12345/777/20261202/42/987654 —
+// the replica was validated against the live game on v1.8.1, where
+// it reproduced every aggregate exactly): slope over 100 m median
+// 0.22 / p90 0.44 / p99 0.67 (was 0.11/0.21/0.32), relief inside a
+// 200 m window median 62 m / p90 109 m / p99 158 m (was 30/52/76),
+// mean depth -264 m (was -156 m). Shelf (≥-60 m) 5.8% (was 12.3%),
+// deeps (≤-500 m) 3.5% (was 0%), and the implosion gate (local
+// floor < -100 m) covers 88.8% of the map (was 73.9%) — so beached
+// wrecks, abyssal plains and the implosion rule all survive the
+// reshape, just rarer on the shelves. The mesh is 768 segments
+// (31.25 m cells) so the 220-330 m features are actually
+// represented instead of aliased (see buildFloorMesh); the mesh-vs-
+// physics gap at 768 segments is p99 2.7 m / max 5.9 m (was
+// 1.7 / 4.8 m) — the rendered seabed still reads as the floor the
+// wrecks rest on.
 // Defined for every (x, z) — no edge, no bounds.
 let _floorSeed = 1;
 export function setFloorSeed(seed) { _floorSeed = (seed | 0) || 1; }
@@ -112,10 +119,10 @@ function _floorRidged(x, z) { // 2 octaves of 1-n^2, roughly [0, 1], mean ~0.667
   return v / norm;
 }
 export function floorY(x, z) {
-  const macro = _floorFbm(x / 3500, z / 3500);            // shelves/deeps, +/-260 m
-  const ridge = _floorRidged(x / 700, z / 700) - 0.667;   // mountain crests, +/-~37 m typical
-  const fine = _floorFbm(x / 220, z / 220);               // ravine detail, +/-28 m
-  const raw = -170 + 260 * macro + 110 * ridge + 28 * fine;
+  const macro = _floorFbm(x / 3500, z / 3500);            // shelves/deeps, +/-420 m
+  const ridge = _floorRidged(x / 700, z / 700) - 0.667;   // mountain crests, +/-~87 m typical
+  const fine = _floorFbm(x / 220, z / 220);               // ravine detail, +/-45 m
+  const raw = -300 + 420 * macro + 260 * ridge + 45 * fine;
   return Math.max(SEA_FLOOR_Y, Math.min(SEA_FLOOR_SHALLOW, raw));
 }
 export function floorSlope(x, z) { // gradient by central differences, 25 m step

@@ -214,13 +214,34 @@ export const DETONATION_FLOATING_GATE = 1.8;
 // v1.8.1 (bedding-in): a floor-resting wreck beds into the sediment
 // after her face and heading have converged — the lowest corner sinks
 // until the highest corner reads flush (excess 0). BED_MAX_M is the
-// hard cap on the additional embed beyond the standard 1.5 m snap:
-// the worst measured bridging excess is 9.4 m, so 12 m closes it
-// with headroom for seed variation while a 40-68 m tall section can
-// never vanish (12 m < own height). BED_RATE_M_S is the sink rate —
-// slow and heavy, like the 0.05 rad/s settle ease.
-export const BED_MAX_M = 12;
+// hard cap on the additional embed beyond the standard 1.5 m snap.
+// v1.8.1 set it to 12 m (the worst measured bridging excess then was
+// 9.4 m). v1.8.2 (extreme seabed): the steeper terrain needs more —
+// the corners protocol on the new seabed measured a 193 m segment
+// that bedded the full 12 m and still bridged 7.8 m (it needed
+// ~20 m), so the cap is 20 m. A 40-68 m tall section can still never
+// vanish (20 m < half its height), and the cap only binds for large
+// bridging pieces — a small piece beds only what its own excess
+// needs. BED_RATE_M_S is the sink rate — slow and heavy, like the
+// 0.05 rad/s settle ease.
+export const BED_MAX_M = 20;
 export const BED_RATE_M_S = 0.5;
+// v1.8.2 (draft / waterline): a whole carrier that reaches the surface
+// gently floats at her DRAFT — hull partially submerged — instead of
+// perching on her keel (the v1.8.2 draft2 probe: during the whole
+// float window the keel sat 0.6 m ABOVE the sea on average and the
+// deck 43.8 m above it). CARRIER_DRAFT_M is the keel submersion at
+// equilibrium, derived from displacement, not picked: the ship masses
+// 120,000 t (PHYSICS.MASS), so she displaces ~117,000 m³ of seawater
+// (1.025 t/m³); the model's waterplane is ~333 m × ~55 m mean beam ×
+// ~0.8 planform ≈ 14,600 m², and with a below-waterline block
+// coefficient of ~0.65 the submerged depth is 117,000 / (14,600 ×
+// 0.65) ≈ 12 m — the same figure a real 333 m supercarrier draws
+// (~12 m). At that draft the broad hull bottom (local −20) sits
+// essentially at the waterline and the keel fin / lift pods (local
+// −33.5) are 12 m under, as a real floating ship sits. The float
+// origin is therefore seaH + 21.5 m (33.5 − 12).
+export const CARRIER_DRAFT_M = 12;
 // v1.4.2 freefall model (see PHYSICS.FALL_*): gravity g = 9.81 m/s^2
 // exactly — a freefalling body starting from rest cannot accelerate
 // faster than g (drag only slows it). Drag is the drag equation,
@@ -2124,7 +2145,7 @@ export class BreakupPiece {
           this.state = 'sinking'; this.sinkT = 0; this._deepStartY = this.y;
           this._scaleSinkDurForFloor(); // v1.7.1: keep the sink speed, stretch the time
         } else {
-          this.state = 'floating'; this.floodF = 0; this._buoy = bp; this.vy = 0; // v1.7.7 §10: no stale fall velocity — bodyVel reads p.vy for pair-closing
+          this.state = 'floating'; this.floodF = 0; this._buoy = bp; this.vy = 0; this._floatT = 0; // v1.7.7 §10: no stale fall velocity — bodyVel reads p.vy for pair-closing; v1.8.2: float clock for the roll righting below
           this._floodSide = Math.sign(this.rollRate) || (this.roll >= 0 ? 1 : -1);
         }
       }
@@ -2156,14 +2177,25 @@ export class BreakupPiece {
         const visH = Math.max(1, visTopOff - broadLow);
         const draft = b.draft + this.floodF * (visH - b.draft);
         const targetY = seaH - draft - broadLow;
-        const dy = Math.max(-5 * dt, Math.min(5 * dt, targetY - this.y));
+        // v1.8.2 (draft): the initial settle to the equilibrium
+        // waterline is fast — a buoyant section dropped at the surface
+        // finds its waterline in ~1-2 s, it does not ride on its keel
+        // fin for ~5 s while a 5 m/s chase catches up from 20+ m above
+        // equilibrium (draft2 probe: the broad hull sat 10 m above the
+        // water at float entry). The rate is proportional when far (up
+        // to 20 m/s) and 5 m/s near equilibrium, so the slow flooding
+        // descent is untouched.
+        const errY = targetY - this.y;
+        const rateY = Math.max(5, Math.min(20, Math.abs(errY) * 0.5));
+        const dy = Math.max(-rateY * dt, Math.min(rateY * dt, errY));
         this.y += dy; this.group.position.y = this.y;
       } else {
         const boxH = Math.max(1, box.maxY - box.minY);
         const halfV = boxH / 2;
         const draft = b.draft + this.floodF * (boxH - b.draft);
         const err = (seaH + halfV - draft) - box.cy;
-        const dy = Math.max(-5 * dt, Math.min(5 * dt, err));
+        const rateY = Math.max(5, Math.min(20, Math.abs(err) * 0.5));
+        const dy = Math.max(-rateY * dt, Math.min(rateY * dt, err));
         this.y += dy; this.group.position.y = this.y;
       }
       // Horizontal drift decays in water; tumbling decays too.
@@ -2181,11 +2213,18 @@ export class BreakupPiece {
       // coupling while near the surface. A floating section also
       // RIGHTS itself toward level as the tumble dies — a 110 m piece
       // that touched corner-first at 60° roll must settle onto the
-      // water, not hang tilted for the rest of the round — so the
-      // impact roll decays and the chase runs at 0.10 rad/s, not the
-      // intact hull's 0.03.
+      // water, not hang tilted for the rest of the round.
+      // v1.8.2 (draft): the impact roll DECAYS with float time
+      // (τ = 8 s), not just with flooding — the old target kept
+      // impactRoll × (1 − floodF×0.5), so a piece born at 60° roll held
+      // ~45° for the minutes its flood took (stuck3 probe: a section
+      // floated at 58° roll for 85+ s, towering 100 m above the
+      // water). The flood-side list (≤ 0.35 rad) is kept — that is the
+      // physical list from asymmetric flooding — and the chase still
+      // runs at 0.10 rad/s.
+      this._floatT = (this._floatT || 0) + dt;
       const od = ctx.sea.getOceanDataAt(box.cx, box.cz, ctx.time);
-      const listTarget = this.impactRoll * (1 - this.floodF * 0.5) + (this._floodSide || 1) * 0.35 * this.floodF
+      const listTarget = this.impactRoll * Math.exp(-this._floatT / 8) + (this._floodSide || 1) * 0.35 * this.floodF
         + od.slopeX * 0.3 * (1 - this.floodF);
       const rollErr = listTarget - this.roll;
       this.roll += Math.max(-0.10 * dt, Math.min(0.10 * dt, rollErr));
@@ -2819,6 +2858,59 @@ export class BreakupPiece {
     }
     if (!isFinite(minOff)) return null;
     return { minOff, minVal, minX, minZ };
+  }
+  // v1.8.2 (contact): the VISUAL hull-bottom offset at one
+  // carrier-local (lx, lz) — the rotated heightfield value there, or
+  // null when the point is outside this piece's window or the field
+  // has no hull there. The support/rest machinery samples the support
+  // top under the piece's lowest point and bottom-face grid (not just
+  // its centre), and each sample needs its own visual offset — the box
+  // corner sits ~13 m below the real hull and would re-float the
+  // piece. Assemblies return null (their box IS the visual extent;
+  // the caller uses the box there).
+  visualBottomOffAt(lx, lz) {
+    if (this.assembly === 'pod' || this.assembly === 'island' || this.assembly === 'strip') return null;
+    const f = buildHullBottomField();
+    if (!f) return null;
+    const w = this._fieldWindow();
+    if (lx < w.xLo - 3 || lx > w.xHi + 3 || lz < w.zLo - 3 || lz > w.zHi + 3) return null;
+    const ix = Math.round((lx - f.x0) / f.dx), iz = Math.round((lz - f.z0) / f.dz);
+    if (ix < 0 || ix >= f.nx || iz < 0 || iz >= f.nz) return null;
+    const by = f.data[iz * f.nx + ix];
+    if (!isFinite(by)) return null;
+    const sh = this.fieldShift || { x: 0, y: 0, z: 0 };
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const px = lx + sh.x, py = by + sh.y, pz = lz + sh.z;
+    return m[1] * px + m[5] * py + m[9] * pz;
+  }
+  // v1.8.2 (contact): the WORLD position of the visual bottom point at
+  // carrier-local (lx, lz) — the full forward transform of the local
+  // bottom point (px, py, pz), not just its Y offset. The Y offset
+  // alone does not determine the world (x, z) of a tilted body (the
+  // local-Y axis has world-X/Z components), so a caller that needs the
+  // point's world (x, z) — the support pass, the pair resolver — must
+  // use this, not reconstruct the point from the offset.
+  visualBottomPointAt(lx, lz) {
+    if (this.assembly === 'pod' || this.assembly === 'island' || this.assembly === 'strip') return null;
+    const f = buildHullBottomField();
+    if (!f) return null;
+    const w = this._fieldWindow();
+    if (lx < w.xLo - 3 || lx > w.xHi + 3 || lz < w.zLo - 3 || lz > w.zHi + 3) return null;
+    const ix = Math.round((lx - f.x0) / f.dx), iz = Math.round((lz - f.z0) / f.dz);
+    if (ix < 0 || ix >= f.nx || iz < 0 || iz >= f.nz) return null;
+    const by = f.data[iz * f.nx + ix];
+    if (!isFinite(by)) return null;
+    const sh = this.fieldShift || { x: 0, y: 0, z: 0 };
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    const px = lx + sh.x, py = by + sh.y, pz = lz + sh.z;
+    return {
+      x: m[0] * px + m[4] * py + m[8] * pz + m[12],
+      y: m[1] * px + m[5] * py + m[9] * pz + m[13],
+      z: m[2] * px + m[6] * py + m[10] * pz + m[14],
+      off: m[1] * px + m[5] * py + m[9] * pz,
+    };
   }
   // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
   // below the piece origin at the live attitude — min over the
@@ -4006,6 +4098,18 @@ export class Helicarrier {
       // never read, so the first sinking frame teleported the ship
       // 40+ m down to the waterline (one-frame vy spike ~−835 m/s).
       this._sinkPrevY = this.y;
+      // v1.8.2 (draft / waterline): the draft equilibrium — the origin
+      // altitude at which the keel sits CARRIER_DRAFT_M under the local
+      // sea (broad hull at the waterline). The sinking branch eases
+      // from the contact altitude to this waterline over the first ~3 s
+      // of the sink (a gentle arrival settles to her draft as she
+      // floods), so the float window shows a ship IN the water, not
+      // perched on her keel. Computed from the live visual lowest
+      // offset, so a rolled arrival settles to its own waterline.
+      // Falls back to the contact altitude when the offset is
+      // unavailable (no settle — the old behaviour).
+      this._draftY = (lowOff !== null && lowOff !== undefined)
+        ? seaH - CARRIER_DRAFT_M - lowOff : this.y;
       // v1.7.1: the seabed moved to -250 m. Scale the sink duration by
       // the drop ratio so the sink SPEED is unchanged (the 24–38 s was
       // tuned against the -90 m floor) and only the time to the floor
@@ -6024,6 +6128,39 @@ export class Helicarrier {
     }
     return minOff;
   }
+  // v1.8.2 (contact): the VISUAL hull-bottom offset at one
+  // carrier-local (lx, lz) — the rotated heightfield value there, or
+  // null when the field has no hull there. Same single-point lookup
+  // as the piece's (carrier-local coords, full field, no shift).
+  visualBottomOffAt(lx, lz) {
+    const f = buildHullBottomField(this.template.group);
+    if (!f) return null;
+    const ix = Math.round((lx - f.x0) / f.dx), iz = Math.round((lz - f.z0) / f.dz);
+    if (ix < 0 || ix >= f.nx || iz < 0 || iz >= f.nz) return null;
+    const by = f.data[iz * f.nx + ix];
+    if (!isFinite(by)) return null;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    return m[1] * lx + m[5] * by + m[9] * lz;
+  }
+  // v1.8.2 (contact): the WORLD position of the visual bottom point at
+  // carrier-local (lx, lz) — see BreakupPiece.visualBottomPointAt.
+  visualBottomPointAt(lx, lz) {
+    const f = buildHullBottomField(this.template.group);
+    if (!f) return null;
+    const ix = Math.round((lx - f.x0) / f.dx), iz = Math.round((lz - f.z0) / f.dz);
+    if (ix < 0 || ix >= f.nx || iz < 0 || iz >= f.nz) return null;
+    const by = f.data[iz * f.nx + ix];
+    if (!isFinite(by)) return null;
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    return {
+      x: m[0] * lx + m[4] * by + m[8] * lz + m[12],
+      y: m[1] * lx + m[5] * by + m[9] * lz + m[13],
+      z: m[2] * lx + m[6] * by + m[10] * lz + m[14],
+      off: m[1] * lx + m[5] * by + m[9] * lz,
+    };
+  }
   // v1.7.2 (true sinking/rest): the VISUAL lowest hull point's offset
   // below the origin at the live attitude — min over the hull-bottom
   // heightfield of the rotated bottom height. Negative. Cached by
@@ -6044,19 +6181,28 @@ export class Helicarrier {
       this.group.updateWorldMatrix(true, false);
       const m = this.group.matrixWorld.elements;
       minOff = Infinity;
+      let minX = 0, minZ = 0;
       for (let iz = 0; iz < f.nz; iz++) {
         for (let ix = 0; ix < f.nx; ix++) {
           const by = f.data[iz * f.nx + ix];
           if (!isFinite(by)) continue;
           const lx = f.x0 + ix * f.dx, lz = f.z0 + iz * f.dz;
           const off = m[1] * lx + m[5] * by + m[9] * lz;
-          if (off < minOff) minOff = off;
+          if (off < minOff) {
+            minOff = off;
+            // v1.8.2 (contact): track the lowest point's world (x, z)
+            // too — the stack gate and the support pass measure the
+            // gap at the lowest point, not the centre.
+            minX = m[0] * lx + m[4] * by + m[8] * lz + this.x;
+            minZ = m[2] * lx + m[6] * by + m[10] * lz + this.z;
+          }
         }
       }
       if (!isFinite(minOff)) return null;
       this._visCache = this._visCache || {};
       this._visCache.roll = this.roll; this._visCache.pitch = this.pitch; this._visCache.heading = this.heading;
       this._visCache.lowOff = minOff;
+      this._visCache.lowX = minX; this._visCache.lowZ = minZ;
     }
     // v1.7.7: the ventral turret (not in the heightfield) — applied on
     // EVERY call, cached or not, because the core range can change
@@ -6066,7 +6212,17 @@ export class Helicarrier {
     if (!this._coreRange || (this._coreRange[0] <= 158 && this._coreRange[1] >= 134)) {
       this.group.updateWorldMatrix(true, false);
       const tOff = turretLowOff(this.group.matrixWorld.elements);
-      if (tOff < minOff) minOff = tOff;
+      if (tOff < minOff) {
+        minOff = tOff;
+        // v1.8.2 (contact): the turret is the lowest point — its world
+        // (x, z) is the bow's (local z ~ -146, the turret d-range
+        // midpoint). The cached lowX/lowZ are updated so the stack
+        // gate reads the gap under the turret, not under the keel.
+        const m = this.group.matrixWorld.elements;
+        this._visCache = this._visCache || {};
+        this._visCache.lowX = m[0] * 0 + m[4] * -21.1 + m[8] * -146 + this.x;
+        this._visCache.lowZ = m[2] * 0 + m[6] * -21.1 + m[10] * -146 + this.z;
+      }
     }
     return minOff;
   }
@@ -7118,6 +7274,102 @@ export class Helicarrier {
       this.group.position.set(this.x, this.y, this.z);
       this.group.rotation.set(this.pitch, -this.heading, this.roll);
     } else if (this.state === 'sinking') {
+      // v1.8.2 (S6 lift-out): a ship that touched the water under power
+      // is not committed to the seabed while she can still lift her own
+      // weight. The sinking branch previously never read throttle or
+      // lift at all, so a ship at 71% on FULL throttle (max lift 1.03x
+      // weight) sank at ~-1.5 m/s to the seabed while the player held
+      // FULL (probed: liftFrac 0.711, throttle 1.0, targetAlt 129, she
+      // sank -13.8 -> -73.5 m after the repair). Now, while she is
+      // still shallow (y > -60 m — the S6 screenshots show -28 and
+      // -43 m) and not mid-breakup, and her STEADY commanded lift
+      // exceeds her weight (throttle x liftFrac x 1.45 >= 1), she
+      // climbs back out on the flight climb model instead of following
+      // the sink curve. The gate uses the steady lift, not the spooled
+      // one: the 6 s spool would otherwise close the window before it
+      // opens (the spool needs ~15 s to cross 1.0 from 0.84, while the
+      // sink clock advances in the meantime), and the sputter is left
+      // out of the gate so it cannot flicker the decision at ~1 Hz.
+      // The 6 s rotor spool still runs here (same instant-down /
+      // exponential-up shape as in flight) and sets the climb RATE, so
+      // a throttle step develops gradually: she first arrests her
+      // sinking (vy -> 0), then climbs as the rotors spool up. The
+      // sink clock freezes while she climbs (she is not flooding
+      // further); only once her keel clears the surface does she
+      // return to 'alive', so the alive branch's _waterImpact never
+      // re-fires her into sinking. A ship whose steady lift is below
+      // her weight keeps the existing sink — settle to draft, then
+      // sink as she floods — she is holed, and floating at draft
+      // indefinitely would contradict the flooding model. (A ship at
+      // exactly hover, lift == 1, arrests her sink and holds at the
+      // surface: climb rate 0, neither sinking nor climbing.)
+      // v1.8.2 (S6 lift-out, rev 2): two corrections, both found by
+      // the v1.8.2 repro (V2a/V2b) after the first version went in.
+      // (1) LATCH. The first version re-evaluated the y > -60 gate
+      // every substep, so a ship that entered sinking fast (V2a:
+      // vy -97 m/s after a reactor-death fall; V2b: -72 m/s) dropped
+      // below -60 m while still arresting, the gate closed, and the
+      // sink curve snapped y back to the contact altitude (~+35 m)
+      // in ONE substep — and vy = (y - prevY)/dt then spiked to
+      // ~+1950 m/s, rocketing her to the 5000 m ceiling (V2b ended
+      // 'alive' at y 5000; V2a fell back and shattered at 232 m/s).
+      // The climb-out is now latched in _climbingOut: the y > -60
+      // gate is an ENTRY condition only, and once latched she stays
+      // in the climb-out until she recovers or her lift genuinely
+      // fails. (2) REACTOR GATE. A ship whose reactor is dead has
+      // no power for the rotors — the falling branch gives a damage
+      // fall zero lift (_fallZeroThrottle false), so a reactor-death
+      // fall must not climb out either. V2a's reactor burned to 0
+      // before the water; the first version let her climb out on pod
+      // lift alone. The gate now also requires zones.reactor.hp > 0.
+      // On lift failure mid-climb the sink curve is re-anchored to
+      // her current position (_sinkPrevY = y, sinkT = 0) so resuming
+      // the sink never snaps y back to the contact altitude.
+      const seaH0 = ctx.sea.waveHeight(this.x, this.z, ctx.time);
+      const liftSteady = this.throttle * this.liftFrac * PHYSICS.T_LIFT_MAX_RATIO;
+      const liftTarget0 = liftSteady * this._sputterFactor(ctx.time);
+      if (liftTarget0 < this._liftSpool) this._liftSpool = liftTarget0;
+      else this._liftSpool += (liftTarget0 - this._liftSpool) * (1 - Math.exp(-dt * Math.max(this.liftFrac, 0.05) / PHYSICS.ROTOR_SPOOL_TAU));
+      const reactorAlive = !this.zones || !this.zones.reactor || this.zones.reactor.hp > 0;
+      const liftOk = liftSteady >= 1.0 && reactorAlive;
+      if (this.breakState === 'none' && this.y > -60 && liftOk) this._climbingOut = true;
+      else if (this._climbingOut && (!liftOk || this.breakState !== 'none')) {
+        // Lift failed mid-climb (throttle cut, pods lost, reactor
+        // died): re-anchor the sink curve to where she is now, so the
+        // sink resumes from her current depth instead of snapping y
+        // back to the water-contact altitude.
+        this._climbingOut = false;
+        this._sinkPrevY = this.y;
+        this.sinkT = 0;
+      }
+      const climbingOut = !!this._climbingOut;
+      if (climbingOut) {
+        const climbOut = Math.max(0, ((this._liftSpool || 0) - 1) * PHYSICS.THROTTLE_CLIMB);
+        this.vy += (climbOut - this.vy) * (1 - Math.exp(-dt / PHYSICS.TAU_VY));
+        this.y += this.vy * dt;
+        const lowOff0 = this._visualLowOff();
+        const lowestY0 = this.y + (lowOff0 !== null && lowOff0 !== undefined ? lowOff0 : this.boxMinOff());
+        // v1.8.2 (S6 lift-out, flap fix): transition to 'alive' only
+        // once the keel is 8 m clear of the local sea — _waterImpact
+        // fires whenever the lowest point is within 2 m of the surface
+        // (its +2 m splash margin), so transitioning at keel-clear
+        // (lowestY > seaH) made the alive branch re-fire _waterImpact
+        // on the very next substep and flap sinking<->alive every
+        // substep (probed: ~140 transitions in 5.5 s, y creeping 36 ->
+        // 38 m). The 8 m margin clears the +2 m impact margin plus the
+        // largest plausible wave crest above the sampled sea height.
+        if (lowestY0 > seaH0 + 8) {
+          this.state = 'alive';
+          this._climbingOut = false;
+          // Safety net: vy at the transition is the climb rate
+          // (<= ~2 m/s in practice); if anything ever left it large,
+          // clamp it so she cannot rocket out of the water.
+          if (this.vy > 25) this.vy = 25;
+          if (this.vy < -25) this.vy = -25;
+          this.sinkT = 0; this._sinkFloodStage = 0;
+          this._sinkCookInit = false; this._floatCookInit = false; this._floatCookDone = false; this._sinkElapsed = 0;
+        }
+      }
       // Hurricane sinking sequence (30 s quadratic descent), only AFTER
       // the wreck is in the water — the fall above was gravity, not this.
       // v1.4.0 mass (audit F10): the old branch eased roll to a fixed
@@ -7126,7 +7378,7 @@ export class Helicarrier {
       // develops at ≤0.035 rad/s (≈2°/s) toward the damage-derived
       // sinkRollTarget, the hull rides the swell while near the surface
       // (wave coupling fades as she goes down), and vy = dy/dt.
-      this.sinkT += dt / (this._sinkDur || 30);
+      if (!climbingOut) this.sinkT += dt / (this._sinkDur || 30);
       const f = Math.min(1, this.sinkT);
       const waveH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
       const prevY = this.y;
@@ -7148,9 +7400,30 @@ export class Helicarrier {
       // fallback for any other entry into this branch.
       const startY = (this._sinkPrevY !== undefined && this._sinkPrevY !== null) ? this._sinkPrevY : this.impactY;
       const sinkDrop = Math.max(55, startY - sinkRestY + 5);
-      const sinkCurveY = startY - f * f * sinkDrop + waveH * (1 - f) * 0.8;
-      this.y = Math.max(sinkCurveY, sinkRestY);
-      this.vy = dt > 0 ? (this.y - prevY) / dt : 0;
+      let sinkCurveY = startY - f * f * sinkDrop + waveH * (1 - f) * 0.8;
+      // v1.8.2 (draft / waterline): settle to the draft waterline.
+      // The curve above starts at keel-touch (startY) and descends as
+      // f^2, so during the whole float window (the first 5-12 s, f ~
+      // 0.03-0.1) she sat perched with her keel at the surface and her
+      // deck ~44 m above it. A gentle arrival settles to her draft
+      // (_draftY, keel 12 m under, broad hull at the waterline) over
+      // the first ~3 s as she floods — smoothstep, ~5.5 m/s, no pop —
+      // and the curve then tracks the contact-anchored curve shifted
+      // down by the settle amount, so the drop, the duration and the
+      // descent speed are unchanged (the shift is absorbed in the
+      // sinkRestY clamp: she rests at f ≈ 0.97 instead of 1.0).
+      // Skipped when _draftY was not recorded (a non-water-impact
+      // entry into this branch) or is not below the contact altitude.
+      if (this._draftY !== undefined && this._draftY !== null && this._draftY < startY) {
+        const elapsed = (this.sinkT || 0) * (this._sinkDur || 30);
+        const s01 = Math.min(1, elapsed / 3);
+        const settleF = s01 * s01 * (3 - 2 * s01);
+        sinkCurveY -= (startY - this._draftY) * settleF;
+      }
+      if (!climbingOut) {
+        this.y = Math.max(sinkCurveY, sinkRestY);
+        this.vy = dt > 0 ? (this.y - prevY) / dt : 0;
+      }
       // v1.5.0 §4.2: flooding is a CASCADE, not a fill — the list
       // grows in steps as compartments flood (f = 0.25/0.5/0.75 each
       // add ~3.5° toward the damage side), and the trim is set by
@@ -7255,7 +7528,7 @@ export class Helicarrier {
       // its end) — visible and selectable for the rest of the round.
       // The old f>=1 pop hid her at -55 m. The rotation was already set
       // above, so the rest snap uses this frame's attitude.
-      if (sinkCurveY <= sinkRestY || this.sinkT >= 1.5) {
+      if (!climbingOut && (sinkCurveY <= sinkRestY || this.sinkT >= 1.5)) {
         this.state = 'rested';
         // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
         this._applyFloorSlope();
