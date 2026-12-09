@@ -195,8 +195,13 @@ export class WreckageField {
   // the models load. Two sides: enemy fragments use the crimson
   // livery on hull/island/deck_outer (mirroring applyEnemyLivery);
   // the deck texture and markings are untinted on both sides.
-  setTemplate(template) {
-    if (this._lib) return; // baked once
+  // v1.9.0: a second library for the battleship — setTemplate is
+  // called once per ship type (key 'heli' | 'hb'). Chunks are real
+  // slices of the ship that sank, so a battleship's field carries
+  // her own deck, hull, tower, turret and VLS-pod fragments.
+  setTemplate(template, key = 'heli') {
+    if (key === 'hb') { if (this._libHB) return; }
+    else if (this._lib) return; // baked once
     if (!template || !template.group) return;
     const group = template.group;
     const lib = [];
@@ -212,7 +217,21 @@ export class WreckageField {
     const scorchedMat = new THREE.MeshStandardMaterial({ color: 0x2e2c2a, roughness: 0.95, metalness: 0.2 }); // soot-darkened hull
     // Boxes are in template-local coords (x beam, z length, y up;
     // deck y ≈ −4.65..+0.86, keel ≈ −13, island top ≈ +22).
-    const SPECS = [
+    // v1.9.0: the battleship's boxes are her own measured extents —
+    // flat deck −3.69 fwd / +1.86 aft, superstructure x ±11, y −5..24,
+    // z −30..77, T1 turret z −130..−110, VLS pod row z −12..14.
+    const SPECS = key === 'hb' ? [
+      { name: 'deckA', src: 'deck_top', markings: true, box: [[-16, -7, -90], [16, 3, -60]] },
+      { name: 'deckB', src: 'deck_top', markings: true, box: [[-12, -2, 30], [12, 5, 55]] },
+      { name: 'deckC', src: 'deck_top', markings: true, box: [[-8, -7, -10], [8, 3, 8]] },
+      { name: 'hullPort', src: 'hull_', scorched: true, box: [[-36, -13, -50], [-22, -2, -20]] },
+      { name: 'hullStbd', src: 'hull_', box: [[22, -13, 50], [36, -2, 80]] },
+      { name: 'island', src: 'island', box: [[-11, -5, -30], [11, 24, 77]] },
+      { name: 'turret', src: 'turret_main', box: [[-10, -5, -130], [10, 12, -110]] },
+      { name: 'vlsPod', src: 'pod_msl', box: [[-13, -4, -12], [13, 10, 14]] },
+      { name: 'podDeck', src: 'deck_outer', box: [[-46, -7, 50], [-26, 3, 78]] },
+      { name: 'duct', src: 'hull_', box: [[28, -9, -88], [52, 1, -58]] },
+    ] : [
       { name: 'deckA', src: 'deck_top', markings: true, box: [[-16, -7, -90], [16, 3, -60]] },
       { name: 'deckB', src: 'deck_top', markings: true, box: [[-12, -7, 30], [12, 3, 55]] },
       { name: 'deckC', src: 'deck_top', markings: true, box: [[-8, -7, -10], [8, 3, 8]] },
@@ -248,8 +267,8 @@ export class WreckageField {
       }
     }
     if (!lib.length) { console.warn('wreckage: fragment library baked empty — chunks disabled'); return; }
-    this._lib = lib;
-    this.chunkMats = [...new Set(lib.flatMap(f => [...f.mats, ...f.matsEnemy]))];
+    if (key === 'hb') this._libHB = lib; else this._lib = lib; // v1.9.0
+    this.chunkMats = [...new Set([...(this._lib || []), ...(this._libHB || [])].flatMap(f => [...f.mats, ...f.matsEnemy]))]; // v1.9.0: both libraries
   }
   // Current the fields drift on: steady, ~0.3 m/s in Calm, a touch
   // faster as the stage wind rises (STAGES wind 5/10/15/20). The
@@ -321,7 +340,10 @@ export class WreckageField {
     const heading = opts.heading || 0;
     const along = opts.along || 120, across = opts.across || 35;
     const side = opts.side === 'enemy' ? 'enemy' : 'player';
-    const lib = this._lib || [];
+    // v1.9.0: a battleship's field comes from her own library (turret
+    // and VLS-pod fragments); a helicarrier's from hers. Falls back
+    // to the helicarrier library if the battleship one never baked.
+    const lib = opts.shipType === 'helibattleship' ? (this._libHB || this._lib || []) : (this._lib || []);
     if (!lib.length && !this._libWarned) {
       this._libWarned = true;
       console.warn('wreckage: no fragment library — spawning slick only, no chunks');

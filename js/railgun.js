@@ -46,6 +46,27 @@ export const VENTRAL_MOUNT_Z = -140;    // bow underside station (keel -17.2 m)
 export const VENTRAL_TRAIN_Y = -18.6;   // train origin, just below the keel
 export const VENTRAL_PIVOT = { x: 0, y: -21.1, z: -142 }; // elev origin (barrel pivot)
 export const VENTRAL_MUZZLE = { x: 0, y: -21.1, z: -158 }; // muzzle (per gun at x ±1.6)
+// v1.9.0: HELIBATTLESHIP main battery — Nicholas's direction
+// (2026-12-09 14:20 SGT), superseding the open re-balance: damage
+// SAME as the existing railgun, 40 per slug; reload SLIGHTLY faster,
+// 75 s per turret (vs 90 s existing, ~20% faster). All 3 barrels of
+// a turret fire together as one salvo per reload cycle, each turret
+// on its own cycle, staggered 15 s at the start so there is no
+// 12-gun alpha at t=0. Totals: a turret salvo is 3 x 40 = 120 if
+// all three slugs hit; a full four-turret broadside is up to 480.
+// Only two turrets bear at any bearing (forward pair forward, aft
+// pair aft), so the sustained rate is 6 barrels / 75 s = 3.2 dps
+// vs the helicarrier's 2 barrels / 90 s = 0.89 dps; all four
+// bearing (a crossing shot) is 6.4 dps. Slugs carry the same
+// v1.7.7 ventral-railgun visuals (beam, charge, muzzle, recoil).
+// The helicarrier's railgun and the heavy rocket numbers are
+// UNCHANGED.
+export const HB_RAILGUN_DMG = 40;       // per barrel (3-barrel salvo = 120)
+export const HB_TURRET_RELOAD = 75;     // s per turret (3-barrel salvo)
+export const HB_TURRET_STAGGER = 15;    // s between turrets' first readiness
+export const HB_ROCKET_VOLLEY = 4;      // rockets per volley (pods 0, 3, 8, 11)
+export const HB_ROCKET_VOLLEY_GAP = 0.6; // s between rockets in a volley
+export const HB_ROCKET_PODS = [0, 3, 8, 11]; // volley pods (sorted by z, then x): port bow, starboard bow, port stern, starboard stern
 export const ROCKET_RANGE = 4500;       // m
 export const ROCKET_SPEED = 200;        // m/s
 export const ROCKET_RELOAD = 90;        // s per carrier, one out at a time
@@ -82,7 +103,7 @@ const _v2 = new THREE.Vector3();
 const BEAM_COLOR = { player: 0x00ff44, enemy: 0xff2a1a };
 const BEAM_CORE_R = 1.6, BEAM_GLOW_R = 6;
 const BEAM_FADE = 0.4; // s after the slug dies
-const BEAM_MAX_PER_SYS = 8;
+const BEAM_MAX_PER_SYS = 16; // v1.9.0: a battleship salvo is 12 slugs — 8 beams would drop a third of them
 const _UP = new THREE.Vector3(0, 1, 0);
 const _beamV = new THREE.Vector3();
 const _beamDir = new THREE.Vector3();
@@ -144,7 +165,7 @@ function _firstShipOnSegment(ax, ay, az, bx, by, bz, ships, exclude) {
 }
 
 export class RailgunSlug {
-  constructor(from, dir, carrierVel, target, ctx, ships, shooter) {
+  constructor(from, dir, carrierVel, target, ctx, ships, shooter, dmg = RAILGUN_DMG) { // v1.9.0: dmg per slug (40 both types — HB barrel = ventral)
     this.x = from.x; this.y = from.y; this.z = from.z;
     this.px = from.x; this.py = from.y; this.pz = from.z;
     this.vx = dir.x * RAILGUN_MUZZLE_V + (carrierVel.x || 0);
@@ -158,6 +179,7 @@ export class RailgunSlug {
     // to the target alone if no list was supplied (target-only).
     this.ships = (ships && ships.length) ? ships : [target];
     this.shooter = shooter || null;
+    this.dmg = dmg; // v1.9.0
     this.hitShip = null; // v1.7.2: the carrier actually struck
     this.alive = true;
     this.t = 0;
@@ -198,12 +220,12 @@ export class RailgunSlug {
       this.hitPoint = { x: hx, y: hy, z: hz };
       const lx = struck === this.target ? (this.aimLx ?? hit.lx) : hit.lx;
       const lz = struck === this.target ? (this.aimLz ?? hit.lz) : hit.lz;
-      struck.damage(RAILGUN_DMG, lx, lz, false, this.ctx);
+      struck.damage(this.dmg, lx, lz, false, this.ctx); // v1.9.0: per-slug damage (40 HB barrel / 40 ventral)
       // v1.7.1: impact FX at the slug's RESOLVED hit point (the entry
       // point on the hull), not the step-end position. damage() already
       // fires hitFX at the deck point of the aim zone; this is the
-      // flash + fireball + debris + smoke AT the impact, scaled to a
-      // 40-damage hit — a burst, not a detonation. Pool-guarded like
+      // flash + fireball + debris + smoke AT the impact, scaled to
+      // the hit's damage — a burst, not a detonation. Pool-guarded like
       // the other v1.5 emitters. v1.7.2: the point is the ship actually
       // struck, so the beam (which freezes at hitPoint) ends there too.
       if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200 && this.ctx.vfx.liveSprites() < 300) {
@@ -277,7 +299,14 @@ export class HeavyRocket {
     const bx = clamp(l.lx, -34, 34), bz = clamp(l.lz, -166, 166);
     const blastKey = `rocket:${this.id}`;
     const hits = [];
-    for (const a of ZONE_ANCHORS) {
+    // v1.9.0: the blast falloff anchors are the TARGET's own
+    // (carrier.zoneAnchors) — the battleship's tower is centreline
+    // (bridge 0, 24), not the helicarrier's starboard island (20,
+    // 72). The old module-level ZONE_ANCHORS made a rocket landing
+    // on the battleship's tower miss her bridge entirely (74.7 m
+    // from the heli anchor, outside the 70 m blast).
+    const anchors = (tgt.zoneAnchors && tgt.zoneAnchors.length) ? tgt.zoneAnchors : ZONE_ANCHORS;
+    for (const a of anchors) {
       const d = Math.hypot(a.lx - bx, a.lz - bz);
       if (d <= ROCKET_BLAST_R) {
         const dmg = ROCKET_DMG_CENTRE - (ROCKET_DMG_CENTRE - ROCKET_DMG_RIM) * (d / ROCKET_BLAST_R);
@@ -365,6 +394,17 @@ export class HeavyRocket {
 export class RailgunSystem {
   constructor(carrier) {
     this.carrier = carrier;
+    // v1.9.0: turrets are the carrier's defs — one ventral mount for a
+    // helicarrier, four triple turrets for a battleship. Reload, train,
+    // elevation, recoil and charge state live on each HB def, so the
+    // turrets train, charge and fire independently. The VENTRAL mount
+    // keeps its state on THIS system (reloadT/trainYaw/elev/recoil/
+    // charge, alternating two-gun reloads exactly as before) — the
+    // v1.7.7 arc probes read and write guns.reloadT / guns.trainYaw /
+    // guns.elev directly, so those fields must stay the ventral
+    // turret's live state, not a copy.
+    this.turrets = carrier.turretDefs || [];
+    this.rocketQueue = []; // v1.9.0: battleship 4-rocket volley, staggered 0.6 s — [{at, podIdx, target}]
     // Alternating reloads: gun 0 ready at once, gun 1 four seconds later.
     this.reloadT = [0, RAILGUN_RELOAD / 2];
     this.rocketT = 20; // first rocket 20 s in (not at t=0)
@@ -372,10 +412,10 @@ export class RailgunSystem {
     this.target = null;        // railgun target (live enemy carrier)
     this.rocketTarget = null;  // rocket target (live enemy carrier)
     this.slugs = [];
-    this.trainYaw = 0;   // turret train, local rad (0 = bow)
-    this.elev = 0;       // barrel elevation, local rad
-    this.recoil = 0;     // 0..1 slide-back amount, eases to 0
-    this.charge = 0;     // v1.7.7: 0..1 charge-up glow, driven in update()
+    this.trainYaw = 0;   // turret train, local rad (0 = bow) — ventral mount's state
+    this.elev = 0;       // barrel elevation, local rad — ventral mount's state
+    this.recoil = 0;     // 0..1 slide-back amount, eases to 0 — ventral mount's state
+    this.charge = 0;     // v1.7.7: 0..1 charge-up glow, driven in update() — ventral mount's state
     this.shotsFired = 0;
     this.rocketsFired = 0;
     this.blasts = 0;     // rockets that detonated (probe accounting)
@@ -394,11 +434,27 @@ export class RailgunSystem {
   }
   get gunsLive() {
     const c = this.carrier;
-    return c.alive && c.deckFactor >= 0.3;
+    if (!c.alive || c.deckFactor < 0.3) return false;
+    // v1.9.0: a battleship with all four turrets destroyed is silent
+    // even with her deck intact — her guns ARE her turrets.
+    if (c.shipType === 'helibattleship') return (c.turrets || []).some(t => !t.dead);
+    return true;
+  }
+  // v1.9.0: a turret is dead when its damage zone is destroyed
+  // (carrier.turrets[def.idx].dead). The ventral mount has no zone.
+  _turretDead(def) {
+    if (def.kind !== 'hb') return false;
+    const t = this.carrier.turrets && this.carrier.turrets[def.idx];
+    return !!(t && t.dead);
   }
   // HUD status line (Air Ops): 'READY' / seconds to next gun / rocket timer.
   status() {
-    const nextGun = Math.min(this.reloadT[0], this.reloadT[1]);
+    // v1.9.0: next gun across ALL turrets — the ventral mount's two
+    // alternating guns, or the battleship's four turret reloads.
+    let nextGun = Math.min(this.reloadT[0], this.reloadT[1]);
+    for (const d of this.turrets) {
+      if (d.kind === 'hb' && !this._turretDead(d)) nextGun = Math.min(nextGun, d.reloadT[0]);
+    }
     return {
       railgun: !this.gunsLive ? 'SILENT' : (nextGun <= 0 ? 'READY' : Math.ceil(nextGun) + 's'),
       rocket: this.rocketT <= 0 ? 'READY' : Math.ceil(this.rocketT) + 's',
@@ -436,9 +492,18 @@ export class RailgunSystem {
   // own hull (ray-march + barrel sweep, carrier._ventralClear). A fixed
   // bearing limit would be a lie for a ventral gun: the limit is
   // elevation-by-bearing, and it is the hull that sets it.
-  _inArc(bearing, elev) {
+  _inArc(bearing, elev, def) {
     if (Math.abs(bearing) > (RAILGUN_ARC * Math.PI / 180)) return false;
     if (elev < (RAILGUN_ELEV_MIN * Math.PI / 180) || elev > (RAILGUN_ELEV_MAX * Math.PI / 180)) return false;
+    // v1.9.0: the clearance test is per turret — the ventral gun
+    // ray-marches the hull from below, a battleship turret from its
+    // deck pivot against the hull, the superstructure and its sister
+    // turrets. def defaults to the first turret (the ventral mount).
+    const d = def || this.turrets[0];
+    if (d && d.kind === 'hb') {
+      if (this.carrier && typeof this.carrier._hbClear === 'function') return this.carrier._hbClear(d, bearing, elev);
+      return true;
+    }
     if (this.carrier && typeof this.carrier._ventralClear === 'function') {
       return this.carrier._ventralClear(bearing, elev);
     }
@@ -464,7 +529,10 @@ export class RailgunSystem {
       const range = Math.hypot(t.x - c.x, t.y - c.y, t.z - c.z);
       if (range > RAILGUN_RANGE) continue;
       const { bearing, elev } = this._bearingElevTo(t.x, t.y, t.z);
-      const inArc = this._inArc(bearing, elev);
+      // v1.9.0: a target is in arc when ANY live turret can bear on
+      // it — a battleship's forward pair covers the bow, her aft pair
+      // the stern, and a target abeam may be in arc for none.
+      const inArc = this.turrets.some(d => !this._turretDead(d) && this._inArc(bearing, elev, d));
       let score = 0;
       if (focus === t) score += 20;
       if (inArc) score += 30;
@@ -488,7 +556,7 @@ export class RailgunSystem {
     // slug's own dispersion (±25 m across) can still put a teammate in
     // the way, and that is what the slug-blocking backstop is for.
     if (scored.length) {
-      const muzzle = this._muzzleWorld(0, _v);
+      const muzzle = this._muzzleWorld(this.turrets[0], 0, _v); // v1.9.0: first turret's muzzle (ventral gun 0 / HB turret 1 barrel 1)
       const friendlies = G.allCarriers.filter(o => o.side === c.side && o !== c && o.alive);
       let bestBlocked = null;
       for (const cand of scored) {
@@ -520,8 +588,15 @@ export class RailgunSystem {
       else this.rocketTarget = byRange[0].t;
     }
   }
-  _muzzleWorld(gunIdx, out) {
+  _muzzleWorld(def, gunIdx, out) {
     const c = this.carrier;
+    // v1.9.0: the muzzle is the def's barrel mesh — the ventral
+    // mount's gun 0/1, or a battleship turret's barrel 1/2/3. The
+    // train/elev groups are applied by getWorldPosition, so the
+    // muzzle tracks the turret as it trains.
+    if (def && def.muzzles && def.muzzles[gunIdx]) {
+      return def.muzzles[gunIdx].getWorldPosition(out || new THREE.Vector3());
+    }
     const tur = c.turret;
     if (tur && tur.muzzles && tur.muzzles[gunIdx]) {
       return tur.muzzles[gunIdx].getWorldPosition(out || new THREE.Vector3());
@@ -529,7 +604,7 @@ export class RailgunSystem {
     // Fallback: bow deck point (turret geometry not built — probes).
     return c.deckPoint(gunIdx === 0 ? -1.6 : 1.6, -150);
   }
-  _fireGun(gunIdx, ctx) {
+  _fireGun(def, gunIdx, ctx) {
     const c = this.carrier;
     const tgt = this.target;
     if (!tgt) return;
@@ -560,7 +635,7 @@ export class RailgunSystem {
     // aim point, so the aim point is where it lands.
     const aimL = tgt.localFromWorld(ax, az);
     const aimLx = clamp(aimL.lx, -34, 34), aimLz = clamp(aimL.lz, -166, 166);
-    const muzzle = this._muzzleWorld(gunIdx, _v);
+    const muzzle = this._muzzleWorld(def, gunIdx, _v);
     const dx = ax - muzzle.x, dy = ay - muzzle.y, dz = az - muzzle.z;
     const dl = Math.hypot(dx, dy, dz) || 1;
     const dir = _v2.set(dx / dl, dy / dl, dz / dl);
@@ -568,14 +643,18 @@ export class RailgunSystem {
       { x: muzzle.x, y: muzzle.y, z: muzzle.z },
       { x: dir.x, y: dir.y, z: dir.z },
       { x: c.vx || 0, y: c.vy || 0, z: c.vz || 0 },
-      tgt, ctx, this._ships, c);
+      tgt, ctx, this._ships, c, def.dmg);
     slug.aimLx = aimLx; slug.aimLz = aimLz; // damage zone (see above)
     this.slugs.push(slug);
-    this._spawnBeam(slug, gunIdx, ctx);
-    this.reloadT[gunIdx] = RAILGUN_RELOAD;
+    this._spawnBeam(slug, def, gunIdx, ctx);
+    // v1.9.0: the reload lands on the firing mount — the ventral
+    // mount's alternating gun slot, or the battleship turret's single
+    // salvo reload (all three barrels fire together, one reload).
+    if (def.kind === 'ventral') this.reloadT[gunIdx] = RAILGUN_RELOAD;
+    else def.reloadT[0] = def.reload;
     this.shotsFired++;
-    this.recoil = 1;
-    this.charge = 0; // charge-up glow discharges the moment the gun fires
+    if (def.kind === 'ventral') { this.recoil = 1; this.charge = 0; } // charge-up glow discharges the moment the gun fires
+    else { def.recoil = 1; def.charge = 0; }
     // Muzzle flash + tracer (v1.7.7: flash sprite bigger/brighter for the
     // ventral mount — the flash is the gun's visible signature from below).
     if (ctx.vfx && ctx.vfx.liveParticles() < 1200) {
@@ -598,7 +677,7 @@ export class RailgunSystem {
   // is removed by _updateBeams (fade expiry) or _removeBeam — no beam
   // outlives its slug by more than the fade, and materials are disposed
   // on removal (the cylinder geometry is shared, never disposed).
-  _spawnBeam(slug, gunIdx, ctx) {
+  _spawnBeam(slug, def, gunIdx, ctx) { // v1.9.0: def + gunIdx, so the beam tracks the firing turret's live muzzle
     const scene = ctx.scene || this._scene;
     if (!scene || !ctx.vfx) return;
     if (this.beams.length >= BEAM_MAX_PER_SYS) this._removeBeam(this.beams[0]);
@@ -617,7 +696,7 @@ export class RailgunSystem {
     head.scale.set(16, 16, 1);
     scene.add(core); scene.add(glow); scene.add(head);
     this.beams.push({
-      slug, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null,
+      slug, def, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null,
       start: new THREE.Vector3(slug.x, slug.y, slug.z),
       end: new THREE.Vector3(slug.x, slug.y, slug.z),
     });
@@ -635,7 +714,7 @@ export class RailgunSystem {
         // Start tracks the live muzzle (the firing ship moves); end is
         // the slug — the beam grows with the projectile. A dead firing
         // carrier keeps her last muzzle (the slug outlives her).
-        if (c.alive) { this._muzzleWorld(b.gunIdx, _beamV); b.start.copy(_beamV); }
+        if (c.alive) { this._muzzleWorld(b.def, b.gunIdx, _beamV); b.start.copy(_beamV); } // v1.9.0: per-turret muzzle
         b.end.set(b.slug.x, b.slug.y, b.slug.z);
         b.head.position.copy(b.end);
       } else if (b.fade === null) {
@@ -670,6 +749,18 @@ export class RailgunSystem {
     const c = this.carrier;
     const tgt = this.rocketTarget;
     if (!tgt) return;
+    // v1.9.0: the battleship fires a 4-rocket volley from her VLS
+    // pods (one rocket per pod, staggered 0.6 s) — the same heavy
+    // rocket, the same per-rocket damage, the same AD-interceptable
+    // path, the same 90 s reload. The helicarrier keeps her single
+    // stern launch, unchanged.
+    if (c.shipType === 'helibattleship') {
+      for (let k = 0; k < HB_ROCKET_VOLLEY; k++) {
+        this.rocketQueue.push({ at: G.time + k * HB_ROCKET_VOLLEY_GAP, podIdx: HB_ROCKET_PODS[k], target: tgt });
+      }
+      this.rocketT = ROCKET_RELOAD;
+      return;
+    }
     const from = c.deckPoint(0, 150);
     from.y += 2;
     const rocket = new HeavyRocket(from, tgt, ctx, this);
@@ -681,6 +772,48 @@ export class RailgunSystem {
       ctx.vfx.spawnSprite(from.x, from.y + 4, from.z, 0.8, 18, 18, 1, 0xffffff, 0.8);
     }
     if (ctx.audio && ctx.audio.rocketLaunch) ctx.audio.rocketLaunch();
+  }
+  // v1.9.0: one rocket of a queued volley, from the top of its VLS
+  // pod (cells top, 7.8 m above the pod group origin). The rocket is
+  // the same HeavyRocket the helicarrier fires — same damage, same
+  // AD path — only the launch point differs.
+  _launchVolleyRocket(entry, ctx, G) {
+    const c = this.carrier;
+    const tgt = entry.target;
+    if (!tgt || !tgt.alive) return;
+    const pod = c.mslPods && c.mslPods[entry.podIdx];
+    let from;
+    if (pod) {
+      // v1.9.0 fix: mslPods are plain LOCAL points ({x, y, z}, cell
+      // tops), not Object3Ds — the old getWorldPosition call threw on
+      // them. localPoint maps the carrier-local pod top to world.
+      from = c.localPoint(pod.x, pod.y, pod.z);
+    } else {
+      from = c.deckPoint(0, 150);
+      from.y += 2;
+    }
+    const rocket = new HeavyRocket(from, tgt, ctx, this);
+    G.missiles.push(rocket);
+    this.rocketsFired++;
+    if (ctx.vfx) {
+      ctx.vfx.burst(from.x, from.y, from.z, 16, [1, 1, 1], 5, 8);
+      ctx.vfx.spawnSprite(from.x, from.y + 4, from.z, 0.8, 18, 18, 1, 0xffffff, 0.8);
+    }
+    if (ctx.audio && ctx.audio.rocketLaunch) ctx.audio.rocketLaunch();
+  }
+  // v1.9.0: charge glow per turret. Ventral rails are gunmetal
+  // MeshStandardMaterial without emissive — the glow lerps their
+  // colour toward white. Battleship rails carry an emissive channel
+  // (their maps would hide a colour lerp), so the glow drives
+  // emissiveIntensity instead. chargeGlow sprites (ventral only)
+  // swell with the charge.
+  _applyCharge(def, charge) {
+    for (const m of (def.rails || [])) {
+      if (m.userData && m.userData.hbGlow) { m.emissiveIntensity = charge * 2.5; continue; }
+      if (!m.userData.base) m.userData.base = m.color.clone();
+      m.color.copy(m.userData.base).lerp(_chargeWhite, charge * 0.7);
+    }
+    for (const m of (def.chargeGlow || [])) m.opacity = 0.12 + 0.65 * charge;
   }
   update(dt, ctx, G) {
     const c = this.carrier;
@@ -718,19 +851,24 @@ export class RailgunSystem {
     if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
     // v1.7.7: a dead ship's rails go dark — the charge-up must not freeze
     // at its last value on a falling carrier (update returns below).
-    if (!c.alive && this.charge !== 0) {
+    if (!c.alive) {
       this.charge = 0;
-      if (c.turret) {
-        for (const m of (c.turret.rails || [])) { if (m.userData.base) m.color.copy(m.userData.base); }
-        for (const m of (c.turret.chargeGlow || [])) m.opacity = 0.12;
+      for (const def of this.turrets) {
+        if (def.kind !== 'ventral') def.charge = 0;
+        this._applyCharge(def, 0);
       }
     }
     if (!c.alive) return;
     for (let i = 0; i < 2; i++) this.reloadT[i] -= dt;
     this.rocketT -= dt;
     this.recoil = Math.max(0, this.recoil - dt * 2.5);
-    // Turret recoil slide (visual, driven from the system state).
-    if (c.turret && c.turret.slide) c.turret.slide.position.z = this.recoil * 1.2;
+    // v1.9.0: battleship turret reloads + recoil decay with the ventral mount's.
+    for (const def of this.turrets) {
+      if (def.kind === 'hb') {
+        def.reloadT[0] -= dt;
+        def.recoil = Math.max(0, def.recoil - dt * 2.5);
+      }
+    }
     this.fcT -= dt;
     if (this.fcT <= 0) {
       this.fcT = FC_TICK;
@@ -747,7 +885,13 @@ export class RailgunSystem {
     // targetable again — this is a live check, not a blacklist.
     if (this.target && !this.target.alive) this.target = null;
     if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
-    // Train the turret toward the railgun target (or the bow when idle).
+    // v1.9.0: train + charge + fire PER TURRET. The target bearing /
+    // elevation are ship-relative, so every turret aims at the same
+    // bearing; each turret slews, charges and fires on its own reload,
+    // and holds fire when ITS arc is blocked (a forward turret firing
+    // aft crosses the superstructure; an aft turret firing forward
+    // does the same). The ventral mount is def[0] with its state on
+    // this system (see constructor); HB turrets carry theirs on the def.
     let wantYaw = 0, wantElev = 0;
     if (this.target) {
       const range = Math.hypot(this.target.x - c.x, this.target.y - c.y, this.target.z - c.z);
@@ -759,41 +903,47 @@ export class RailgunSystem {
       wantYaw = bearing;
       wantElev = elev;
     }
-    const yawStep = TURRET_SLEW_YAW * dt;
-    this.trainYaw += clamp(angDiff(wantYaw, this.trainYaw), -yawStep, yawStep);
-    const elevStep = TURRET_SLEW_ELEV * dt;
-    this.elev += clamp(wantElev - this.elev, -elevStep, elevStep);
-    this.elev = clamp(this.elev, RAILGUN_ELEV_MIN * Math.PI / 180, RAILGUN_ELEV_MAX * Math.PI / 180);
-    if (c.turret) {
-      if (c.turret.train) c.turret.train.rotation.y = -this.trainYaw;
-      if (c.turret.elev) c.turret.elev.rotation.x = this.elev;
+    for (const def of this.turrets) {
+      if (this._turretDead(def)) continue;
+      const st = def.kind === 'ventral' ? this : def;
+      const angKey = def.kind === 'ventral' ? 'elev' : 'elevAng';
+      const yawStep = TURRET_SLEW_YAW * dt;
+      st.trainYaw += clamp(angDiff(wantYaw, st.trainYaw), -yawStep, yawStep);
+      const elevStep = TURRET_SLEW_ELEV * dt;
+      st[angKey] += clamp(wantElev - st[angKey], -elevStep, elevStep);
+      st[angKey] = clamp(st[angKey], RAILGUN_ELEV_MIN * Math.PI / 180, RAILGUN_ELEV_MAX * Math.PI / 180);
+      if (def.train) def.train.rotation.y = def.homeYaw - st.trainYaw;
+      if (def.elevGroup) def.elevGroup.rotation.x = def.elevSign * st[angKey];
+      // Recoil slide (visual, driven from the system state): the
+      // ventral mount slides its breech block; a battleship turret
+      // slides its whole elevation group back along the barrel axis.
+      if (def.slide) def.slide.position.z = st.recoil * 1.2;
+      else if (def.kind === 'hb' && def.elevGroup) def.elevGroup.position.z = def.recoilZ * st.recoil * 1.2;
+      // v1.7.7: charge-up glow — over the last 2 s before the next gun
+      // fires (target acquired, in arc, turret nearly on), the glowing
+      // rails brighten toward white and the muzzle glow swells. Purely
+      // visual: the fire itself, its timing and its damage are unchanged.
+      // A gun that never fires (no target, out of arc, deck wrecked) never
+      // charges, so the glow is an honest tell that a shot is coming.
+      let charge = 0;
+      const nextReload = def.kind === 'ventral' ? Math.min(this.reloadT[0], this.reloadT[1]) : def.reloadT[0];
+      if (this.gunsLive && this.target) {
+        const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL * 2
+          && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL * 2;
+        const tgtBE = this._bearingElevTo(this.target.x, this.target.y, this.target.z);
+        if (nextReload > 0 && nextReload < 2 && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev, def)) {
+          charge = 1 - nextReload / 2;
+        }
+      }
+      if (def.kind === 'ventral') this.charge = charge; else def.charge = charge;
+      this._applyCharge(def, charge);
     }
-    // v1.7.7: charge-up glow — over the last 2 s before the next gun
-    // fires (target acquired, in arc, turret nearly on), the glowing
-    // rails brighten toward white and the muzzle glow swells. Purely
-    // visual: the fire itself, its timing and its damage are unchanged.
-    // A gun that never fires (no target, out of arc, deck wrecked) never
-    // charges, so the glow is an honest tell that a shot is coming.
-    let charge = 0;
-    if (this.gunsLive && this.target) {
-      const nextReload = Math.min(this.reloadT[0], this.reloadT[1]);
-      const onTarget = Math.abs(angDiff(wantYaw, this.trainYaw)) < TURRET_AIM_TOL * 2
-        && Math.abs(wantElev - this.elev) < TURRET_AIM_TOL * 2;
-      const tgtBE = this._bearingElevTo(this.target.x, this.target.y, this.target.z);
-      if (nextReload > 0 && nextReload < 2 && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev)) {
-        charge = 1 - nextReload / 2;
-      }
-    }
-    this.charge = charge;
-    if (c.turret) {
-      const white = _chargeWhite;
-      for (const m of (c.turret.rails || [])) {
-        if (!m.userData.base) m.userData.base = m.color.clone();
-        m.color.copy(m.userData.base).lerp(white, charge * 0.7);
-      }
-      for (const m of (c.turret.chargeGlow || [])) {
-        m.opacity = 0.12 + 0.65 * charge;
-      }
+    // v1.9.0: a volley in flight completes even if the deck is wrecked
+    // mid-volley — the pods are not the deck. Drained before the
+    // gunsLive return below, which gates new fire only.
+    while (this.rocketQueue.length && G.time >= this.rocketQueue[0].at) {
+      const entry = this.rocketQueue.shift();
+      if (entry.target && entry.target.alive) this._launchVolleyRocket(entry, ctx, G);
     }
     if (!this.gunsLive) return; // deck wrecked — railguns silent (spec §1.2)
     // Fire when the turret is actually on target, in arc, in range —
@@ -802,11 +952,22 @@ export class RailgunSystem {
       const tgt = this.target;
       const range = Math.hypot(tgt.x - c.x, tgt.y - c.y, tgt.z - c.z);
       const { bearing, elev } = this._bearingElevTo(tgt.x, tgt.y, tgt.z);
-      const onTarget = Math.abs(angDiff(wantYaw, this.trainYaw)) < TURRET_AIM_TOL
-        && Math.abs(wantElev - this.elev) < TURRET_AIM_TOL;
-      if (tgt.alive && range <= RAILGUN_RANGE && this._inArc(bearing, elev) && onTarget) {
-        for (let i = 0; i < 2; i++) {
-          if (this.reloadT[i] <= 0) { this._fireGun(i, ctx); break; }
+      if (tgt.alive && range <= RAILGUN_RANGE) {
+        for (const def of this.turrets) {
+          if (this._turretDead(def)) continue;
+          const st = def.kind === 'ventral' ? this : def;
+          const angKey = def.kind === 'ventral' ? 'elev' : 'elevAng';
+          const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL
+            && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL;
+          if (!onTarget || !this._inArc(bearing, elev, def)) continue;
+          if (def.kind === 'ventral') {
+            for (let i = 0; i < 2; i++) {
+              if (this.reloadT[i] <= 0) { this._fireGun(def, i, ctx); break; }
+            }
+          } else if (def.reloadT[0] <= 0) {
+            // 3-barrel salvo: all three barrels fire together, one reload.
+            for (let b = 0; b < def.barrels; b++) this._fireGun(def, b, ctx);
+          }
         }
       }
     }

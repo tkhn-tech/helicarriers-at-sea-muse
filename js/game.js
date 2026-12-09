@@ -33,6 +33,21 @@ window.addEventListener('error', e => {
   if (el) { el.style.display = 'flex'; $('loadErrText').textContent = (e.message || e.error || 'unknown error') + '\n' + (e.filename || '') + ':' + (e.lineno || ''); }
 });
 
+// ---------- Freak waves (v1.9.0, Hurricane Fleet v11.8-v11.12 quality) ----------
+// One huge moving Gaussian crest + a breaking-face crest wall, Hurricane
+// weather only. Numbers re-derived in metres from Hurricane Fleet's
+// (amp 8u, radius 22u, speed 22 u/s; GAME_M 5.74 m/u -> amp 46 m,
+// radius 126 m, speed 126 m/s): a 46 m crest is ~8x the Hurricane Hs
+// (5.7 m) — a gamey exaggeration even for Hurricane Fleet — so the
+// crest here is 25 m (~4.4x Hs, ~2x the largest normal swell crest),
+// clearly taller than the swells and sharp enough to show foam
+// (the v11.9 rationale), still a plausible extreme rogue wave. The
+// wall is 3x the crest tall (Hurricane Fleet's proportion) and
+// effectively infinite (10 km), so the fleet cannot sail around it.
+// Speed 30 m/s already outruns the ships (~15 m/s at FLANK); the
+// wave is aimed at the flagship's PREDICTED position (v11.12).
+const FREAK_AMP = 25, FREAK_RADIUS = 120, FREAK_SPEED = 30, FREAK_LIFE = 60;
+
 // ---------- Scale decision (also in README) ----------
 // 1 unit = 1 m (Pandora metric). Helicarrier 333 m, F-18 18.79 m.
 // Hurricane ran 1 unit ≈ 5.74 m with jets at 16 units; every Hurricane
@@ -140,7 +155,7 @@ const G = {
   // v1.3.0
   paused: false, audio: null, airDefense: null,
   weatherProg: 'fixed', sailedDist: 0, lastFlagPos: null,
-  freakT: 45, freakMesh: null, lightningT: 12, flashT: 0, pendingThunder: 0,
+  freakT: 45, freakMesh: null, freakId: 0, lightningT: 12, flashT: 0, pendingThunder: 0,
   ccip: [], ccipMeshes: [],
   tacMode: null, tacKind: null, tacTarget: null, tacHoldPos: null, tacHoldUntil: 0,
   tacJetsIdx: -1, tacOrdIdx: -1,
@@ -245,10 +260,58 @@ function initScene() {
     scene.add(ring);
     G.ccipMeshes.push(ring);
   }
-  // v1.3.0 (D) freak-wave crest wall: a translucent wall that travels
-  // with the crest, oriented across its direction of travel.
-  const fwGeo = new THREE.PlaneGeometry(700, 20, 24, 1);
-  const fwMat = new THREE.MeshBasicMaterial({ color: 0xbfe3f0, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false });
+  // v1.9.0 (freak wave, Hurricane Fleet v11.10-v11.12 quality): the
+  // crest wall — a dedicated "wall of water" mesh. The Gerstner bump
+  // (sea.js freakHeightAt) drives the ships but is a smooth dome that
+  // blends into the Hurricane swells from the high chase camera, and
+  // the ocean mesh is too coarse where the wave spawns to resolve it.
+  // This mesh is the visible wall: 10 km wide (effectively infinite —
+  // the fleet cannot sail around its end), 3x the crest tall, with a
+  // breaking-wave profile (an S-curve: the base slopes BACK into the
+  // sea, the face is steep, the crest curls FORWARD, like a real wave)
+  // and a white foam crest, lit like the sea (not a flat unlit card).
+  // It is purely visual — the Gerstner bump still does the physics.
+  // Created once (hidden); the per-frame update positions it.
+  const fwGeo = new THREE.PlaneGeometry(10000, FREAK_AMP * 3, 64, 6);
+  {
+    const cg = fwGeo.attributes.position;
+    const ccol = new Float32Array(cg.count * 3);
+    const halfH = FREAK_AMP * 3 / 2;
+    for (let i = 0; i < cg.count; i++) {
+      const x = cg.getX(i), y = cg.getY(i); // x: -5000..5000, y: -37.5..37.5
+      const t = (y + halfH) / (FREAK_AMP * 3); // 0 at the base, 1 at the crest
+      // Breaking-wave profile (Hurricane Fleet proportions, in metres):
+      // the crest curls forward 0.62x the crest height, the base slopes
+      // back 0.375x; the crest line undulates gently along its length
+      // (a real wave crest is not a perfectly straight line) — a slow
+      // sine, wavelength ~980 m, growing toward the crest.
+      const und = Math.sin(x * 2 * Math.PI / 980) * 0.19 * FREAK_AMP * t;
+      const prof = Math.pow(t, 2.5) * 0.62 * FREAK_AMP - Math.pow(1 - t, 2) * 0.375 * FREAK_AMP;
+      cg.setY(i, y + und);
+      cg.setZ(i, prof);
+      // Mostly deep blue, with only the top 15% (t>=0.85) white foam,
+      // blended with a smoothstep so it reads as breaking foam, not a
+      // hard white band. (Hurricane Fleet v11.11: the gradient went
+      // white too early, so the visible part read as predominantly
+      // white; v11.48 foam tone 0.78/0.84/0.87.)
+      let r, g, b;
+      if (t < 0.85) {
+        const u = t / 0.85;
+        r = 0.05 + u * 0.10; g = 0.25 + u * 0.20; b = 0.45 + u * 0.20;
+      } else {
+        const u = (t - 0.85) / 0.15;
+        const s = u * u * (3 - 2 * u); // smoothstep
+        r = 0.15 + s * 0.63; g = 0.45 + s * 0.39; b = 0.65 + s * 0.22;
+      }
+      ccol[i * 3] = r; ccol[i * 3 + 1] = g; ccol[i * 3 + 2] = b;
+    }
+    fwGeo.setAttribute('color', new THREE.BufferAttribute(ccol, 3));
+    fwGeo.computeVertexNormals(); // the displaced profile needs fresh normals for the lit material
+  }
+  // A LIT water-like material (not flat unlit colour), so the crest
+  // shades like the sea — sun highlight on the face, the curl in
+  // shade. Roughness 0.25 (smooth, like water), metalness 0.
+  const fwMat = new THREE.MeshStandardMaterial({ vertexColors: true, transparent: false, roughness: 0.25, metalness: 0, side: THREE.DoubleSide, fog: true });
   G.freakMesh = new THREE.Mesh(fwGeo, fwMat);
   G.freakMesh.visible = false;
   scene.add(G.freakMesh);
@@ -279,13 +342,20 @@ function rederiveSlots(newFlag, fleet) {
     c.slot = { dx: ox * ch + oz * sn, dz: -ox * sn + oz * ch, dy: c.slot.dy };
   });
 }
-function spawnFleet(side, n, z0, heading) {
+// v1.9.0: bbCount — the first bbCount slots of the fleet are
+// HELIBATTLESHIPs (template G.models.hb, shipType 'helibattleship'),
+// the rest helicarriers. The flagship (slot 0) is a battleship
+// whenever bbCount >= 1, which is the menu default.
+function spawnFleet(side, n, z0, heading, bbCount = 0) {
   const fleet = [];
   // Spawn line along z, 450 m apart, so carriers never overlap.
   const offs = [[0, 0], [450, 450], [-450, -450], [0, 900], [450, 1350], [-450, 1350], [0, 1800], [450, 1800]]; // v1.6.8: 8 per side; 5-6 follow the v1.7.0 session-3 offsets — every pair >= 450 m apart
   for (let i = 0; i < n; i++) {
+    const isBB = i < bbCount;
     const c = new Helicarrier({
-      template: G.models.heli, side,
+      template: isBB ? G.models.hb : G.models.heli,
+      shipType: isBB ? 'helibattleship' : 'helicarrier',
+      side,
       name: (side === 'player' ? 'SHIELD-' : 'ENEMY-') + (i + 1),
       x: offs[i][0], z: z0 + offs[i][1],
       heading, alt: G.baseAlt,
@@ -497,39 +567,49 @@ function forceCollisionCourse(mode) {
 // escortControl (formation escorts). A partial change that left
 // escorts on the old instant model would read as a bug, so both paths
 // call this with their own ordered speed and rudder.
-//   rudder: slews at 8 deg/s toward target (was 40).
+//   rudder: slews at 8 deg/s toward target (was 40) — 5 deg/s on the
+//     battleship (v1.9.0 per-ship profile).
 //   spool: spoolSpeed (the ordered-speed state) slews toward the
 //     ordered speed at 0.45 m/s^2 up / 0.60 down (was a 6/10 clamp on
 //     forwardSpeed itself); forwardSpeed chases it with tau 4 s. Peak
 //     accel is therefore ~0.45 m/s^2 = T_FWD_MAX/m by construction.
 //     Stopping is ACTIVE reverse thrust, never drag (drag at 20 m/s is
 //     0.4 MN against 54 MN forward thrust — it would take ~1000 s).
+//     Battleship (v1.9.0): 0.30/0.40 m/s^2, tau 7 s.
 //   turn: omega_cmd = rudder x OMEGA_MAX x speedFactor x steering x
 //     lift-authority, capped by the coordinated-bank limit
 //     g*tan(10 deg)/max(|V|,6) — so turn rate FALLS with speed, the
 //     opposite of the old flat 6.9 deg/s. headingRate chases it with
 //     tau 6 s (yaw accel 0.0148 rad/s^2 from the measured 58.2 m lever).
+//     Battleship (v1.9.0): OMEGA_MAX 0.055 rad/s, tau 9 s.
 //     Bank is the RESULT: -atan(effectiveTurnRate*|V|/g), capped
-//     +-10 deg, lagged at tau 1.5 s; carrier.js renders roll =
-//     bank+list+heel. Astern turns the bow the opposite way at 25%
-//     (Hurricane rule).
+//     +-10 deg, lagged at tau 1.5 s (2.5 s battleship); carrier.js
+//     renders roll = bank+list+heel. Astern turns the bow the
+//     opposite way at 25% (Hurricane rule).
 function driveCarrierPhysics(c, dt, rudderDeg, orderedSpeed) {
   if (!c.alive) return;
-  // Rudder slew toward target.
-  const slew = PHYSICS.RUDDER_SLEW * dt;
+  // Rudder slew toward target (v1.9.0: per-ship — the battleship's
+  // rudder moves at 5 deg/s, the helicarrier's at 8).
+  const slew = c.rudderSlew * dt;
   c.rudderDeg += clamp(rudderDeg - c.rudderDeg, -slew, slew);
   c.rudder = c.rudderDeg / 35;
-  // Spool: ordered speed slews, forward speed chases with a lag.
-  const rate = orderedSpeed > c.spoolSpeed ? PHYSICS.SPOOL_UP : PHYSICS.SPOOL_DOWN;
+  // Spool: ordered speed slews, forward speed chases with a lag
+  // (v1.9.0: per-ship — the battleship slews 0.30/0.40 m/s^2 with a
+  // 7 s lag, the helicarrier 0.45/0.60 with 4 s: slower to get going,
+  // slower to stop, more way carried through a turn).
+  const rate = orderedSpeed > c.spoolSpeed ? c.spoolUp : c.spoolDown;
   c.spoolSpeed += clamp(orderedSpeed - c.spoolSpeed, -rate * dt, rate * dt);
-  c.forwardSpeed += (c.spoolSpeed - c.forwardSpeed) * (1 - Math.exp(-dt / PHYSICS.TAU_SPEED));
-  // Turn: bank-limited, lagged, authority scales with lift (§7.4).
+  c.forwardSpeed += (c.spoolSpeed - c.forwardSpeed) * (1 - Math.exp(-dt / c.tauSpeed));
+  // Turn: bank-limited, lagged, authority scales with lift (§7.4)
+  // (v1.9.0: per-ship — the battleship turns at 3.15 deg/s max with
+  // a 9 s yaw lag and 2.5 s bank lag, the helicarrier 5.2 deg/s with
+  // 6 s / 1.5 s: wider, lazier turns).
   const auth = 0.5 + 0.5 * c.liftFrac;
   const speedFactor = 0.15 + 0.85 * Math.min(1, Math.abs(c.forwardSpeed) / 12);
-  let omegaCmd = c.rudder * PHYSICS.OMEGA_MAX * speedFactor * c.steeringFactor * auth;
+  let omegaCmd = c.rudder * c.omegaMax * speedFactor * c.steeringFactor * auth;
   const omegaCap = GRAV * Math.tan(PHYSICS.BANK_MAX) / Math.max(Math.abs(c.forwardSpeed), 6);
   omegaCmd = clamp(omegaCmd, -omegaCap, omegaCap);
-  c.headingRate += (omegaCmd - c.headingRate) * (1 - Math.exp(-dt / PHYSICS.TAU_YAW));
+  c.headingRate += (omegaCmd - c.headingRate) * (1 - Math.exp(-dt / c.tauYaw));
   c.heading += c.headingRate * dt * (c.forwardSpeed >= 0 ? 1 : -0.25);
   c.yawRate = c.headingRate;
   // Bank from the ACTUAL turn rate and speed (Pandora lesson: bank is
@@ -543,7 +623,7 @@ function driveCarrierPhysics(c, dt, rudderDeg, orderedSpeed) {
   // at 4x the coordinated value. Steering/turn dynamics untouched.
   const turnRateEff = c.headingRate * (c.forwardSpeed >= 0 ? 1 : -0.25);
   const bankTarget = clamp(-Math.atan(turnRateEff * Math.abs(c.forwardSpeed) / GRAV), -PHYSICS.BANK_MAX, PHYSICS.BANK_MAX);
-  c.bank += (bankTarget - c.bank) * (1 - Math.exp(-dt / PHYSICS.TAU_ROLL));
+  c.bank += (bankTarget - c.bank) * (1 - Math.exp(-dt / c.tauRoll));
   const fx = Math.sin(c.heading), fz = -Math.cos(c.heading);
   c.vx = fx * c.forwardSpeed; c.vz = fz * c.forwardSpeed;
   c.x += c.vx * dt; c.z += c.vz * dt;
@@ -676,8 +756,9 @@ function escortControl(c, flag, dt) {
   const maxSpd = Math.max(6, stage.speed * c.engineFactor + 2);
   desSpeed = clamp(desSpeed, -maxSpd * 0.5, maxSpd);
   // v1.4.0: escorts drive through the same shared physics as flagships
-  // (spool 0.45/0.60, tau 4 s, bank-limited lagged turns) — their slot
-  // target becomes the ordered speed, not a direct speed clamp.
+  // (per-ship spool / lag / turn — the battleship escort turns and
+  // stops more slowly than a helicarrier escort) — their slot target
+  // becomes the ordered speed, not a direct speed clamp.
   driveCarrierPhysics(c, dt, rudderIn * 35, desSpeed);
   c.targetAlt = flag.targetAlt + c.slot.dy;
 }
@@ -798,9 +879,9 @@ function updateSteering(dt) {
     // v1.6.0 camera plan D1: no live selection — no steering orders in
     // any mode. Every surviving player carrier stops through the
     // shared physics (ordered speed 0, rudder 0), the same stop INDV
-    // already applies to non-selected ships (spool-down 0.60 m/s²,
-    // τ=4 s). Helm inputs do nothing until the player manually
-    // selects a live ship.
+    // already applies to non-selected ships (per-ship spool-down and
+    // speed lag — the battleship takes longer to stop). Helm inputs
+    // do nothing until the player manually selects a live ship.
     for (const c of G.playerFleet) if (c.alive) driveCarrierPhysics(c, dt, 0, 0);
   }
   // Enemy flagship holds a standoff ring on the player flagship
@@ -1127,7 +1208,12 @@ function zoneLine(c) {
   } else if (c.state === 'capsizing') {
     extra += `<br><span class="sink">💀 CAPSIZING — listing ${Math.round(Math.abs(c.list) * 57.3)}°</span>`;
   }
-  return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${fires ? '<br>' + fires : ''}${extra}`;
+  // v1.9.0: a battleship's turret HP rides on the zones line (T1–T4,
+  // 120 HP each — a dead turret reads ✕, like a dead pod).
+  const turretLine = c.shipType === 'helibattleship' && c.turrets
+    ? ' · ' + c.turrets.map((t, i) => `<b>T${i + 1}</b> ${t.dead ? '✕' : Math.round(t.hp / 120 * 100) + '%'}`).join(' ')
+    : '';
+  return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${turretLine}${fires ? '<br>' + fires : ''}${extra}`;
 }
 function carrierRowHTML(c, selectable) {
   const cls = 'carrierRow' + (G.selected === c ? ' sel' : '') + (c.state === 'gone' || c.state === 'rested' || c.state === 'sinking' ? ' dead' : '') + (G.camSpectate === c ? ' watch' : '');
@@ -1149,7 +1235,7 @@ function carrierRowHTML(c, selectable) {
   const hpText = G.camSpectate === c ? 'WATCHING' : c.state === 'alive' ? pct + '%' : c.state.toUpperCase();
   const ffNote = ffRecent ? ` · ⚠ FRIENDLY FIRE vs ${c.lastFriendlyWith}` : '';
   return `<div class="${cls}" data-cid="${c.id}">
-    <h4><span class="fic">${fic}</span><span class="fcode">${code}</span><span class="nm">${c.name}</span><span class="hp">${hpText}</span></h4>
+    <h4><span class="fic">${fic}</span><span class="fcode">${code}</span><span class="nm">${c.name}${c.shipType === 'helibattleship' ? ' · BB' : ' · CV'}</span><span class="hp">${hpText}</span></h4>
     <div class="fbar"><i class="${barCls}" style="width:${pct}%"></i></div>
     <div class="bar${hpCls}"><i style="width:${pct}%"></i></div>
     <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
@@ -1227,7 +1313,8 @@ function updateStatus() {
   const pods = s.pods.map(podDot).join('');
   const liftPct = Math.round(s.liftFrac * 100);
   const code = s.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
-  $('pillShip').innerHTML = `<b>🚢 ${code}</b> <span class="minibar"><i style="width:${liftPct}%"></i></span> ${liftPct}% · ${pods}`;
+  const typeTag = s.shipType === 'helibattleship' ? 'BB' : 'CV'; // v1.9.0
+  $('pillShip').innerHTML = `<b>🚢 ${code} · ${typeTag}</b> <span class="minibar"><i style="width:${liftPct}%"></i></span> ${liftPct}% · ${pods}`;
   $('pillNav').textContent =
     `⬍ ${Math.round(s.y)} (→${Math.round(s.targetAlt)}) · ➤ ${Math.abs(s.forwardSpeed).toFixed(0)}`;
   $('pillAir').textContent =
@@ -1381,12 +1468,13 @@ function drawMinimap() {
     g.beginPath(); g.moveTo(px(p.x) - 9, pz(p.z)); g.lineTo(px(p.x) + 9, pz(p.z)); g.stroke();
     g.lineWidth = 1;
   }
-  // Freak wave on the radar (v1.3.0 D): a pale arc at the crest.
+  // Freak wave on the radar (v1.9.0, Hurricane Fleet v11.8): a red
+  // pulsing dot, so the player can see where the wall of water is and
+  // turn into it (bow-on) or away.
   if (G.sea && G.sea.freak) {
     const fw = G.sea.freak;
-    g.strokeStyle = 'rgba(190,230,245,0.85)'; g.lineWidth = 3;
-    g.beginPath(); g.arc(px(fw.x), pz(fw.z), fw.radius / R * W, 0, Math.PI * 2); g.stroke();
-    g.lineWidth = 1;
+    g.fillStyle = '#ff5a4e';
+    g.beginPath(); g.arc(px(fw.x), pz(fw.z), 4 + Math.sin(G.time * 6) * 1.5, 0, Math.PI * 2); g.fill();
   }
   if (G.waypoint) {
     g.strokeStyle = '#ffd166'; g.lineWidth = 2;
@@ -1773,16 +1861,34 @@ function updateWeatherProgression(dt) {
     msg(`Weather worsening — ${STAGES[want].name} sea (${Math.round(G.sailedDist)} m sailed)`);
   }
 }
-// Freak wave (D, Hurricane v11.8-11.12): spawns only in Storm/Hurricane,
-// travels across the sea toward the flagship, threatens anything low.
+// Freak wave (v1.9.0, Hurricane Fleet v11.8-v11.12 quality): Hurricane
+// only, travels across the sea toward the flagship, threatens anything
+// at the surface. The crest is a Gaussian bump in the Gerstner field
+// (sea.js freakHeightAt — the ocean surface shows it and ships ride
+// it); the wall mesh is purely visual; the HIT is a line, not a
+// circle, so what you see is what hits you.
 function spawnFreakWave() {
   const flag = G.playerFleet.find(c => c.alive) || G.allCarriers.find(c => c.alive);
   if (!flag) return;
+  // v11.12: any direction — the bearing is uniform in [0, 2pi), so the
+  // wave can come from ahead, astern, or either beam. It is still aimed
+  // at the flagship's PREDICTED position, so it always arrives.
   const ang = Math.random() * Math.PI * 2;
-  const dist = 2500;
+  const dist = 1200 + Math.random() * 400; // 1200-1600 m out (arrives in 40-53 s at 30 m/s, inside the 60 s life)
   const sx = flag.x + Math.cos(ang) * dist, sz = flag.z + Math.sin(ang) * dist;
-  const toX = flag.x - sx, toZ = flag.z - sz, tl = Math.hypot(toX, toZ) || 1;
-  G.sea.freak = { x: sx, z: sz, dirX: toX / tl, dirZ: toZ / tl, amp: 14, radius: 120, speed: 30, age: 0, life: 60 };
+  const tArrive = dist / FREAK_SPEED;
+  const tx = flag.x + (flag.vx || 0) * tArrive, tz = flag.z + (flag.vz || 0) * tArrive;
+  const toX = tx - sx, toZ = tz - sz, tl = Math.hypot(toX, toZ) || 1;
+  G.freakId++;
+  G.sea.freak = { id: G.freakId, x: sx, z: sz, dirX: toX / tl, dirZ: toZ / tl, amp: FREAK_AMP, radius: FREAK_RADIUS, speed: FREAK_SPEED, age: 0, life: FREAK_LIFE };
+  // The warning stays LARGE (Hurricane Fleet v11.22): a centred banner,
+  // not the removed toast system (msg() is a no-op since v1.4.2).
+  const warn = $('freakWarn');
+  if (warn) {
+    warn.style.display = 'flex';
+    if (G._freakWarnTimer) clearTimeout(G._freakWarnTimer);
+    G._freakWarnTimer = setTimeout(() => { warn.style.display = 'none'; }, 6000);
+  }
   msg('⚠️ FREAK WAVE — a wall of water is coming! Low jets: climb!');
   if (G.audio) G.audio.alarm(G.time);
   // v1.4.0 (item 7, touch spec §5.2 H4): one buzz with the warning.
@@ -1793,23 +1899,80 @@ function spawnFreakWave() {
 }
 function updateFreakWave(dt, ctx) {
   const fw = G.sea.freak;
+  // Hurricane only (Hurricane Fleet v11.8: Hurricane + Huge waves).
+  // Storm no longer spawns freak waves — the wave is a hurricane
+  // phenomenon, and the Storm sea (Hs 4.3 m) has no business with a
+  // 25 m wall. Leaving Hurricane (stage change) clears an active wave.
   if (!fw) {
-    if (G.stage >= 2) {
+    if (G.stage === 3) {
       G.freakT -= dt;
       if (G.freakT <= 0) spawnFreakWave();
     }
     return;
   }
+  if (G.stage !== 3) { G.sea.freak = null; G.freakT = 45; return; }
   fw.age += dt;
   fw.x += fw.dirX * fw.speed * dt;
   fw.z += fw.dirZ * fw.speed * dt;
   if (fw.age > fw.life) { G.sea.freak = null; G.freakT = 45 + Math.random() * 30; return; }
+  // Line hit (Hurricane Fleet v11.12): the wave is infinitely long — a
+  // wall across the whole sea — so a surface ship is hit when the crest
+  // LINE reaches her, wherever she is along it. The hit is the
+  // along-track distance from the wave's centre; there is no
+  // cross-track limit, so the fleet cannot sail around the wave's end.
+  // Each wave hits a ship at most once (lastFreakId).
+  for (const c of G.allCarriers) {
+    if (c.state !== 'sinking' || c.lastFreakId === fw.id) continue;
+    const along = (c.x - fw.x) * fw.dirX + (c.z - fw.z) * fw.dirZ;
+    if (Math.abs(along) >= fw.radius) continue;
+    c.lastFreakId = fw.id;
+    // cos of the angle between the wave direction and the ship's axis
+    const fx = Math.sin(c.heading), fz = -Math.cos(c.heading);
+    const cosA = Math.abs(fw.dirX * fx + fw.dirZ * fz);
+    const seaH = G.sea.waveHeight(c.x, c.z, G.time);
+    if (cosA < 0.5) {
+      // Beam-on: she is rolled over and capsizes. Roll away from the
+      // wave side (Hurricane Fleet v11.34).
+      const side = Math.sign(fz * fw.dirX - fx * fw.dirZ) || 1;
+      c.startCapsize(ctx, { fromWater: true, side });
+      ctx.vfx.splash(c.x, seaH, c.z, 30);
+    } else {
+      // Bow/stern-on: swamped — she takes on water and survives, but
+      // only so many times (each swamping adds 0.3 flood and sinks
+      // her 15% faster; at flood 1.0 she goes down).
+      c.floodFrac = Math.min(1, (c.floodFrac || 0) + 0.3);
+      c._sinkDur = (c._sinkDur || 30) * 0.85;
+      if (c.zones && c.zones.deck) c.zones.deck.hp = Math.max(0, c.zones.deck.hp - 8);
+      ctx.vfx.splash(c.x, seaH, c.z, 25);
+    }
+  }
+  // Line hit for floating wreck pieces: beam-on rolls the piece away
+  // from the wave and shoves it along the wave's travel; bow-on floods
+  // it 0.3 further toward sinking.
+  for (const c of G.allCarriers) {
+    if (!c.pieces) continue;
+    for (const p of c.pieces) {
+      if (p.state !== 'floating' || p.lastFreakId === fw.id) continue;
+      const px = p.group.position.x, pz = p.group.position.z;
+      const along = (px - fw.x) * fw.dirX + (pz - fw.z) * fw.dirZ;
+      if (Math.abs(along) >= fw.radius) continue;
+      p.lastFreakId = fw.id;
+      const fx = Math.sin(p.heading || c.heading || 0), fz = -Math.cos(p.heading || c.heading || 0);
+      const cosA = Math.abs(fw.dirX * fx + fw.dirZ * fz);
+      if (cosA < 0.5) {
+        const side = Math.sign(fz * fw.dirX - fx * fw.dirZ) || 1;
+        p.rollRate = (p.rollRate || 0) + side * 0.5;
+        p.vx = (p.vx || 0) + fw.dirX * 5;
+        p.vz = (p.vz || 0) + fw.dirZ * 5;
+      } else {
+        p.floodF = Math.min(1, (p.floodF || 0) + 0.3);
+      }
+    }
+  }
   // Swamp check: a low jet caught by the crest is swamped/crashes.
-  // Carriers fly at >=150 m — the 14 m crest cannot reach them (safe
-  // by altitude, by design). Beam/bow rule, Hurricane-style: a jet
-  // flying INTO the wave face (head-on to its travel) is swamped at a
-  // lower crest than one running with it — here: any jet below the
-  // crest + 3 m inside 1.5 radii is caught.
+  // Carriers fly at >=150 m — the 25 m crest cannot reach them (safe
+  // by altitude, by design). Any jet below the crest + 3 m inside the
+  // crest is caught.
   for (const c of G.allCarriers) {
     if (!c.wing) continue;
     for (const s of c.wing.squadrons) for (const j of s.jets) {
@@ -2555,6 +2718,10 @@ function readMenu() {
   const seg = (id) => { const b = document.querySelector(`#${id} button.on`); return b ? b.dataset.v : null; };
   G.playerN = +(seg('segPlayerFleet') || 4);
   G.enemyN = +(seg('segEnemyFleet') || 4);
+  // v1.9.0: battleships per fleet (menu default 1/1, first slot) —
+  // clamped to the fleet size so a 1-ship fleet cannot pick 4.
+  G.playerBB = Math.min(+(seg('segPlayerBB') || 1), G.playerN);
+  G.enemyBB = Math.min(+(seg('segEnemyBB') || 1), G.enemyN);
   G.skill = seg('segSkill') || 'veteran';
   G.stage = +(seg('segStage') || 0);
   G.form = seg('segForm') || 'C';
@@ -2569,6 +2736,9 @@ function readMenu() {
 async function startGame() {
   readMenu();
   if (params.has('fleet')) G.playerN = G.enemyN = +params.get('fleet');
+  // v1.9.0: ?playerbb= / ?enemybb= pin the battleship count (probes).
+  if (params.has('playerbb')) G.playerBB = clamp(+params.get('playerbb') || 0, 0, G.playerN);
+  if (params.has('enemybb')) G.enemyBB = clamp(+params.get('enemybb') || 0, 0, G.enemyN);
   if (params.has('skill')) G.skill = params.get('skill');
   if (params.has('stage')) G.stage = params.get('stage') === 'hurricane' ? 3 : params.get('stage') === 'storm' ? 2 : params.get('stage') === 'rough' ? 1 : 0;
   if (params.has('weatherprog')) G.weatherProg = params.get('weatherprog');
@@ -2599,6 +2769,7 @@ async function startGame() {
   // v1.6.5: bake the wreckage fragment library from the carrier
   // template (idempotent — setTemplate bakes once).
   if (G.wreckage) G.wreckage.setTemplate(G.models.heli);
+  if (G.wreckage) G.wreckage.setTemplate(G.models.hb, 'hb'); // v1.9.0: battleship fragment library
   // v1.7.2: a fresh seabed every round — new seed for the mesh and the
   // physics alike (?floorseed= pins it for probes). Set before spawning
   // so the round's wrecks rest on this round's floor.
@@ -2609,8 +2780,8 @@ async function startGame() {
   // range (3500 m), so the opening salvo cannot fire at t=0 and the
   // fleets must close first while the jets get airborne. Spawn offsets
   // within each fleet are unchanged (450 m slots, up to 1800 m back).
-  G.playerFleet = spawnFleet('player', G.playerN, 2500, 0);
-  G.enemyFleet = spawnFleet('enemy', G.enemyN, -2500, Math.PI);
+  G.playerFleet = spawnFleet('player', G.playerN, 2500, 0, G.playerBB || 0);
+  G.enemyFleet = spawnFleet('enemy', G.enemyN, -2500, Math.PI, G.enemyBB || 0);
   G.allCarriers = [...G.playerFleet, ...G.enemyFleet];
   // v1.7.0: one fire-control system per carrier (player and AI alike).
   // NOT in spawnFleet — the menu-demo 2v2 fleets stay gunless.
@@ -2622,6 +2793,15 @@ async function startGame() {
   directorReset(); // v1.4.0 (item 3): fresh focus, assignments and wave clock
   G.selected = G.playerFleet[0];
   G.camFollow = G.selected;
+  // v1.9.0: the default throttle is the FLAGSHIP's hover. (Before
+  // the uprated rotors a battleship flagship at the 0.69 default sat
+  // below her 0.737 hover and slowly sank from spawn while the player
+  // had touched nothing; now both types hover at 0.69, but the
+  // assignment still reads the flagship so a damaged flagship holds
+  // at her own effective hover. The AI escorts already auto-hold at
+  // their own effective hover, game.js:717 — the selected ship is
+  // the one case that did not.)
+  G.throttle = G.selected.hoverThrottle;
   G.telegraphIdx = 1; // FULL
   for (const c of G.playerFleet) c.telegraphIdx = 1;
   bindInput();
@@ -2910,14 +3090,21 @@ function loop(now) {
   }
   G.washDebug = { vDiscHover: 325.5, vDiscFull: 392, h0: 76, sources: washSources.map(s => ({ x: +s.x.toFixed(1), z: +s.z.toFixed(1), strength: +s.strength.toFixed(4), radius: +s.radius.toFixed(1) })) };
   G.sea.update(G.time, G.paused ? rawDt : simDt, fx, fz, wakeShips, washSources);
-  // v1.3.0 (D) freak-wave crest wall follows the crest.
+  // v1.9.0 (freak wave, Hurricane Fleet v11.10-v11.12): the crest wall
+  // stands at the freak wave's position and faces the fleet. The base
+  // sits just below sea level (the wall is 3x the crest tall, centred
+  // at 1.24x the crest, so it spans -0.26x to 2.74x the crest — a wall
+  // rising ~1.7x the crest above the bump), the top at ~2.7x the crest,
+  // so it reads as a wall from the chase camera. The +Z face (the lean
+  // / curl) points along the wave's travel direction, so the fleet sees
+  // the breaking face coming at it. Purely visual — the Gerstner bump
+  // still does the physics.
   if (G.freakMesh) {
     const fw = G.sea.freak;
     if (fw) {
       G.freakMesh.visible = true;
-      G.freakMesh.position.set(fw.x, fw.amp * 0.5, fw.z);
-      G.freakMesh.rotation.y = Math.atan2(fw.dirX, fw.dirZ) + Math.PI / 2;
-      G.freakMesh.material.opacity = 0.3 + 0.2 * Math.sin(G.time * 2);
+      G.freakMesh.position.set(fw.x, fw.amp * 1.24, fw.z);
+      G.freakMesh.rotation.y = Math.atan2(fw.dirX, fw.dirZ);
     } else G.freakMesh.visible = false;
   }
   G.vfx.update(rawDt);
