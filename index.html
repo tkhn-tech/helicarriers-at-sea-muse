@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.2</title>
+<title>Helicarriers at Sea — v1.9.3</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -291,13 +291,12 @@
     #dockRight{right:8px;width:138px;gap:6px;top:calc(150px + env(safe-area-inset-top));}
     .teleBtn[data-short]{font-size:0;padding:5px 1px;}
     .teleBtn[data-short]::after{content:attr(data-short);font-size:9.5px;font-weight:700;letter-spacing:.03em;}
-    /* v1.4.1: the teleStep row is 3-across in a 132 px dock, so its
-       buttons are only ~33 px wide — below the 44 px floor. On phones
-       it becomes two rows: −/+ side by side (each ~60 px), mode full
-       width below. Same handlers, same step behaviour. */
+    /* v1.4.1: the teleStep row is 2-across in a 132 px dock, so its
+       buttons are only ~60 px wide — the −/+ pair side by side.
+       v1.9.3: the mode button is gone with FLEET/ANCHOR, so the row
+       is one row, not two. Same handlers, same step behaviour. */
     .teleStep{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
     .teleStep button{padding:5px 0;font-size:11px;min-height:44px;}
-    #modeBtn{grid-column:1 / 3;}
     #teleSub{font-size:9px;}
     #joy{left:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:180px;height:56px;}
     #joyKnob{width:40px;height:40px;margin:-20px 0 0 -20px;}
@@ -370,14 +369,12 @@
        behaviour). On short screens the telegraph is stepper-only —
        the −/+ buttons step through all 8 notches (same handlers),
        the notch name stays in the head — so the whole dock fits
-       without scrolling. No control is lost. The step row also goes
-       two-row here (same as phones): 3-across in a 132 px dock is
-       only ~31 px per button, below the 44 px floor. */
+       without scrolling. No control is lost. The step row is one
+       row here (v1.9.3: the mode button is gone with FLEET/ANCHOR). */
     .teleBtns{display:none;}
     .teleBtn{min-height:44px;}
     .teleStep{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
     .teleStep button{min-height:44px;}
-    #modeBtn{grid-column:1 / 3;}
     #joy{width:190px;height:52px;}
     #rudderReadout{bottom:calc(72px + env(safe-area-inset-bottom));}
     #hint{display:none;}
@@ -424,7 +421,6 @@
       <div class="teleStep">
         <button id="teleDn">−</button>
         <button id="teleUp">+</button>
-        <button id="modeBtn">FLEET</button>
       </div>
     </div>
   </div>
@@ -456,7 +452,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.2 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.3 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>

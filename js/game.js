@@ -95,7 +95,7 @@ const G = {
   renderer: null, scene: null, camera: null, sea: null, vfx: null, wreckage: null,
   models: null, started: false, time: 0, timeScale: 1,
   playerFleet: [], enemyFleet: [], allCarriers: [],
-  selected: null, mode: 'FLEET', // INDV | FLEET | ANCHOR
+  selected: null, // v1.9.3: no modes — the selected ship is player-driven, every other live ship is AI-driven
   stage: 0, form: 'C', skill: 'veteran', baseAlt: 550, enemyAI: 'auto', // v1.6.7: default cruise altitude 350 -> 550 m
   waypoint: null, targetMode: 'nearest', targetCarrier: null,
   bombs: [], missiles: [],
@@ -180,7 +180,7 @@ const G = {
   collCool: {}, grindCool: {}, scrapeCool: {}, // per-pair cooldowns (collisions.js)
   collidePair: null, // [a, b] carriers forced onto a collision course (?collide= / debug button)
   collideMode: null, // 'headon' | 'gentle' | 'drift'
-  enemyFlag: null, // (c) current live enemy flagship (role moves when it dies)
+  enemyFlag: null, // first live enemy carrier — the director's flagship premium (+8). updateSteering keeps it current; the role moves when she dies.
   endResult: null, // (e) 'win' | 'lose' | 'draw' — the DECIDED outcome, shown as information only (v1.6.2: the round never ends on its own; see checkOutcome/showOutcome). outcomeDismissed = the player tapped Keep playing for this result, so it is not re-shown unless the outcome changes.
   outcomeDismissed: false,
 };
@@ -347,17 +347,6 @@ function applyForm(fleet, formKey, flagship) {
     c.targetAlt = G.baseAlt + c.slot.dy;
   });
 }
-function rederiveSlots(newFlag, fleet) {
-  // Hurricane rederiveSlots (L2269): slots from current positions relative
-  // to the new flagship — stops the teleport scramble on command transfer.
-  // Extended with dy (altitude offset kept as-is).
-  fleet.forEach(c => {
-    if (c === newFlag) { c.slot = { dx: 0, dz: 0, dy: c.slot.dy }; return; }
-    const ox = c.x - newFlag.x, oz = c.z - newFlag.z;
-    const h = newFlag.heading, ch = Math.cos(h), sn = Math.sin(h);
-    c.slot = { dx: ox * ch + oz * sn, dz: -ox * sn + oz * ch, dy: c.slot.dy };
-  });
-}
 // v1.9.0: bbCount — the first bbCount slots of the fleet are
 // HELIBATTLESHIPs (template G.models.hb, shipType 'helibattleship'),
 // the rest helicarriers. The flagship (slot 0) is a battleship
@@ -382,7 +371,7 @@ function spawnFleet(side, n, z0, heading, bbCount = 0) {
   // flagship's neighbourhood (probe: ENEMY-1/2 grind at 127 m,
   // ENEMY-2/3 impact 12 m/s, 90 dmg). Slots are >= 450 m apart in
   // both formations, so spawning on them keeps the old no-overlap
-  // guarantee. The rotation is escortControl's slot-target rotation,
+  // guarantee. The rotation is the AI's station-target rotation,
   // so spawn == slot for every heading.
   const slots = FORM[G.form];
   const ch = Math.cos(heading), sn = Math.sin(heading);
@@ -428,162 +417,38 @@ function spawnFleet(side, n, z0, heading, bbCount = 0) {
 }
 
 // ---------- Steering (Hurricane Fleet §4, metric) ----------
-function drivenShips() {
-  const sel = G.selected;
-  if (!sel) return [];
-  if (G.mode === 'ANCHOR') return G.playerFleet.filter(c => c.alive && c !== sel);
-  return [sel].filter(c => c.alive);
-}
+// v1.9.3: the telegraph notch applies to the SELECTED ship only.
+// Every other live ship is AI-driven and sets her own notch every
+// frame (aiDrive). There is no driven set and no mode to consult.
 function setTelegraph(i) {
   G.telegraphIdx = clamp(i, 0, TELEGRAPH.length - 1);
-  // v1.6.0: the notch applies to the driven set only — in ANCHOR the
-  // command ship's notch is frozen at its pre-ANCHOR value (inert
-  // while held, preserved for ANCHOR exit); in FLEET this narrows the
-  // loop to the selected ship, which is behaviour-preserving because
-  // escorts never read telegraphIdx (escortControl uses flag speed).
-  for (const c of drivenShips()) c.telegraphIdx = G.telegraphIdx;
+  if (G.selected && G.selected.alive) G.selected.telegraphIdx = G.telegraphIdx;
   updateTeleBox();
 }
 function switchShip(next) {
   if (!next || !next.alive) return;
-  const prev = G.selected;
-  // v1.6.0: the waypoint belongs to the selected ship in FLEET/INDV
-  // but to the driven group in ANCHOR — Tab must not cancel the
-  // group's waypoint steering.
-  if (G.mode !== 'ANCHOR') G.waypoint = null;
   G.camSpectate = null; // v1.2.0: tapping another live ship exits spectate
-  rederiveSlots(next, G.playerFleet);
-  if (G.mode === 'ANCHOR') {
-    // New command ship becomes held (fresh capture); the departing
-    // ship joins the driven group on the group notch, with a fresh
-    // heading capture as the group-heading reference (her holdSpeed
-    // is unused while driven).
-    captureHold(next);
-    if (prev) { prev.telegraphIdx = G.telegraphIdx; captureHold(prev); }
-  } else {
-    if (prev) { next.telegraphIdx = prev.telegraphIdx; next.rudderDeg = next.rudder * 35; }
-    // v1.6.0 INDV: the ship Tabbed away from becomes held — fresh
-    // capture of her spool speed + heading at the Tab frame.
-    if (prev && G.mode === 'INDV') captureHold(prev);
-    clearHold(next);
-  }
-  // v1.4.0 (spec §12.1): spoolSpeed is the ordered-speed state and is
-  // NOT overwritten on transfer — the new flagship keeps its own spool
-  // and the spool slews to the (copied) telegraph at 0.45/0.60 m/s^2,
-  // so command transfer never lurches. (The old line set
-  // next.spoolSpeed = next.forwardSpeed, which would snap the ordered
-  // speed to the current speed.)
+  // v1.9.3 handover: the HUD controls reflect the NEW ship's CURRENT
+  // state exactly as the AI left it — telegraph notch, throttle,
+  // altitude target are READ from her, never copied onto her (the
+  // v1.6.0 reverse — copying the old ship's notch onto the new one —
+  // is gone). The ship switched away from keeps her own state, and
+  // the AI resumes from it with no capture and no snap: the spool
+  // slews smoothly to whatever the AI orders next. Rudder stick and
+  // pitch track are spring-return inputs, so they reset to neutral.
+  // The waypoint is NOT cleared on switch (v1.9.3): it belongs to the
+  // AI fleet, not to the selected ship — it stays until the fleet's
+  // AI ships arrive at it.
+  G.telegraphIdx = next.telegraphIdx;
+  G.throttle = next.throttle;
+  G.rudderInput = 0;
+  G.pitchTrack = 0;
   G.selected = next;
   G.camFollow = next;
   msg('Command: ' + next.name);
-  renderFleetPanels();
-}
-// v1.6.0 hold (INDV/ANCHOR): a held ship sails on in her previous
-// state — the ordered speed and heading captured at the moment she
-// becomes held — instead of being ordered to stop.
-// v1.9.2 (item 5, defect a): the captured speed is the ORDERED speed
-// (c.orderedSpeed — what her driver was ordering this frame), NOT
-// spoolSpeed. spoolSpeed is the transient the spool has reached so
-// far: capturing it froze a mid-spool value as the permanent order,
-// so a ship Tabbed/switched mid-spool never finished spooling —
-// measured: fleet at ALL STOP, FULL ordered, switch to INDV 8 game-s
-// in (flagship spool 3.52, escort spools 1.9 / -1.18 / 1.64): 60
-// game-s later the flagship was at 16.0 m/s while the escorts sat at
-// 3.75 / 0.55 / 3.91 m/s, falling 400–600 m behind — from the helm
-// they "seem to stop". Capturing the ordered speed lets the spool
-// FINISH (the v1.6.0 comment's actual intent: speed evolution is
-// exactly continuous). Fallback to spoolSpeed only for a ship that
-// has never been driven (orderedSpeed null). No write to forwardSpeed
-// / rudderDeg / telegraphIdx happens on any mode or selection change
-// (v11.44 no-snap rule).
-function captureHold(c) {
-  if (!c || !c.alive) return;
-  c.holdSpeed = (c.orderedSpeed != null) ? c.orderedSpeed : c.spoolSpeed;
-  c.holdHeading = c.heading;
-}
-function clearHold(c) { if (c) { c.holdSpeed = null; c.holdHeading = null; } }
-// Heading-hold rudder: steer back to the captured heading, same gain
-// shape as wpRudderFor (1.5x clamped to +-35 deg). Also the ANCHOR
-// group no-input rudder — a group ship's holdHeading is its heading
-// reference from when it joined the group (captured in setMode /
-// switchShip); if it is somehow unset, capture live rather than
-// steering on NaN.
-function holdRudderFor(c) {
-  if (c.holdHeading == null) captureHold(c);
-  let dh = c.holdHeading - c.heading;
-  dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return clamp(dh * 1.5, -1, 1) * 35;
-}
-function driveHeld(c, dt) {
-  if (!c.alive || c.holdSpeed == null || c.holdHeading == null) captureHold(c);
-  // v1.9.2 (item 5): a held ship's ordered speed IS her holdSpeed —
-  // record it, so a later capture (e.g. INDV -> ANCHOR) re-captures
-  // the same value instead of a stale driver order from before she
-  // was held.
-  c.orderedSpeed = c.holdSpeed;
-  driveCarrierPhysics(c, dt, holdRudderFor(c), c.holdSpeed);
-}
-// v1.6.0: mode entry hook — the old code flipped G.mode by direct
-// assignment with no capture at all. Holds are captured synchronously
-// here, before the first updateSteering() frame runs in the new mode.
-// Entering INDV: every ship that stops being helm/formation-driven
-// becomes held. Entering ANCHOR: the command ship becomes held and
-// the rest become the driven group (adopting the current group notch
-// so every group ship answers the telegraph uniformly). Entering
-// FLEET: all holds cleared — stale values must never be read later.
-function setMode(next) {
-  const prevMode = G.mode, sel = G.selected;
-  if (next === prevMode || !sel) { G.mode = next; updateTeleBox(); return; }
-  if (next === 'INDV') {
-    for (const c of G.playerFleet) if (c !== sel && c.alive) captureHold(c);
-    clearHold(sel);
-  } else if (next === 'ANCHOR') {
-    captureHold(sel);
-    // Group ships adopt the group notch and capture their heading as
-    // the group-heading reference (holdRudderFor) for the no-input,
-    // no-waypoint case; their holdSpeed is unused while driven.
-    for (const c of G.playerFleet) if (c !== sel && c.alive) { clearHold(c); c.telegraphIdx = G.telegraphIdx; captureHold(c); }
-  } else { // FLEET
-    for (const c of G.playerFleet) clearHold(c);
-  }
-  G.mode = next;
-  msg('Steering mode: ' + next + (next === 'ANCHOR' ? ' (command ship holds course, rest driven)' : next === 'INDV' ? ' (others hold course)' : ' (flagship + escorts)'));
   updateTeleBox();
-}
-function wpRudderFor(c) {
-  if (!G.waypoint) return 0;
-  const want = Math.atan2(G.waypoint.x - c.x, -(G.waypoint.z - c.z));
-  let dh = want - c.heading;
-  dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return clamp(dh * 1.5, -1, 1) * 35;
-}
-// Carrier keep-out: if another live carrier is inside 600 m, steer AWAY
-// from the nearest one instead of the ordered rudder. Applied only to
-// AI-driven hulls (enemy flagship, ANCHOR-mode ships) — never to the
-// player's helm. Escorts already keep 400 m in escortControl; this
-// closes the gap for flagships, which used to steam straight through
-// each other (min separation 26 m between 333 m hulls).
-// Opposite side ONLY (v1.4.0 item 3 fix): the old version counted
-// same-side carriers too, so the enemy flagship fled its OWN escorts —
-// they sit in 450 m formation slots, inside the 600 m trigger, and
-// trail the flagship wherever it goes. Measured in the director probe:
-// after ~330 game-s of clean ring-holding the flagship turned
-// south-east, away from the anchor, at FULL, and opened 1641 -> 3274 m
-// over 140 game-s while its escort stayed inside 600 m behind it —
-// a self-perpetuating flee loop. Same-side separation is the escorts'
-// own job (400 m push in escortControl); keep-out is for the enemy.
-function keepOutRudder(c, rudderDeg) {
-  let nearest = null, nd = 1e18;
-  for (const o of G.allCarriers) {
-    if (o === c || !o.alive || o.side === c.side) continue;
-    const d = Math.hypot(o.x - c.x, o.z - c.z);
-    if (d < nd) { nd = d; nearest = o; }
-  }
-  if (!nearest || nd >= 600) return rudderDeg;
-  const away = Math.atan2(c.x - nearest.x, -(c.z - nearest.z));
-  let dah = away - c.heading;
-  dah = ((dah + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return clamp(dah * 1.5, -1, 1) * 35;
+  syncThrottleUI();
+  renderFleetPanels();
 }
 // Collision debug hook (?collide=1|gentle|drift, or the debug-panel
 // button): force two carriers onto a collision course for verification.
@@ -631,14 +496,13 @@ function forceCollisionCourse(mode) {
   a.rudderDeg = 0; b.rudderDeg = 0;
   G.collidePair = [a, b]; G.collideMode = m;
   G.enemyAI = 'passive';
-  msg(`Collision course set (${m}): ${a.name} vs ${b.name} — keep-out disabled for this pair`);
+  msg(`Collision course set (${m}): ${a.name} vs ${b.name} — AI separation disabled for this pair`);
   return true;
 }
 // v1.4.0 flight physics (spec §5/§6) — ONE implementation shared by
-// driveCarrier (flagships, player helm, enemy AI, ANCHOR ships) and
-// escortControl (formation escorts). A partial change that left
-// escorts on the old instant model would read as a bug, so both paths
-// call this with their own ordered speed and rudder.
+// driveCarrier (player helm + AI, both sides). A partial change
+// that left the AI on the old instant model would read as a bug, so
+// both paths call this with their own ordered speed and rudder.
 //   rudder: slews at 8 deg/s toward target (was 40) — 5 deg/s on the
 //     battleship (v1.9.0 per-ship profile).
 //   spool: spoolSpeed (the ordered-speed state) slews toward the
@@ -715,219 +579,300 @@ function driveCarrier(c, dt, rudderDeg, isDriven) {
   const throttleFwd = 0.5 + 0.5 * (c.throttle / PHYSICS.THROTTLE_HOVER);
   const maxSpd = stage.speed * c.engineFactor * (1 - PHYSICS.TURN_LOSS * c.rudder * c.rudder) * throttleFwd;
   const ordered = frac * maxSpd;
-  // v1.9.2 (item 5): record the live order — captureHold reads this,
-  // not the transient spoolSpeed (see captureHold).
+  // v1.9.2 (item 5): record the live order — the AI and handover
+  // read this, not the transient spoolSpeed.
   c.orderedSpeed = ordered;
   driveCarrierPhysics(c, dt, rudderDeg, ordered);
 }
-function escortControl(c, flag, dt) {
-  if (!c.alive || !flag.alive) return;
-  let rudderIn, desSpeed, inAvoid = false; // inAvoid: post-impact window — orderedSpeed is NOT recorded then (see below)
-  // Post-impact avoidance window (NEW-1 fix): for 30 game-s after a
-  // carrier–carrier collision, this escort BACKS OFF the other hull
-  // instead of seeking its slot — otherwise slot-seeking slides it back
-  // along the flagship and re-contacts 2–3+ times at ~3–4 m/s, grinding
-  // the same zone down (drift probe: 19 events, 127 dmg/side, magazine
-  // destroyed). Astern, not a turn-away: a carrier turns at only
-  // ~4°/s at low speed, so steering away still points the bow at the
-  // other hull for seconds — and speeding up to turn made the
-  // re-contacts HARDER (first attempt: 5 events, 69 dmg/side, closing
-  // 5.4–6.0 m/s). Reversing pulls the bow straight out of contact at
-  // once (the bow was the contact point), while the rudder still swings
-  // it toward the away heading for when the window expires. The window
-  // refreshes on every further impact or grind tick, so it only expires
-  // once the pair is actually clear, and it clears early past 600 m
-  // separation. It never fires without a recent collision, so normal
-  // formation flying is untouched, and it never fights the 600 m
-  // keep-out rudder (escorts do not use it — this is their equivalent
-  // while avoiding). Only escorts run this branch: the player's selected
-  // ship keeps its helm, and the other carrier does the avoiding when
-  // the flagship itself was hit.
-  const o = c.avoidOther;
-  if (G.time < (c.avoidUntil || 0) && o && o.alive && Math.hypot(o.x - c.x, o.z - c.z) < 600) {
-    const away = Math.atan2(c.x - o.x, -(c.z - o.z));
-    let dah = away - c.heading;
-    dah = ((dah + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-    rudderIn = clamp(dah * 1.5, -1, 1);
-    // Back off astern at 6 m/s: the contact was at the bow, so reversing
-    // separates immediately even before the slow turn comes around.
-    // (The shared clamp below floors astern at -maxSpd/2; 6 is inside it.)
-    // v1.9.2 (item 5, B3): reverse ONLY if the water astern is clear.
-    // Blind reversing backed ENEMY-2 — grinding ENEMY-1 — straight
-    // into ENEMY-3 at 12 m/s closing, 90 dmg to each. If another live
-    // carrier sits within 500 m behind us, hold at 0 and let the
-    // rudder swing us away instead of backing into her.
-    let asternClear = true;
-    const bfx = Math.sin(c.heading), bfz = -Math.cos(c.heading);
-    for (const o2 of G.allCarriers) {
-      if (o2 === c || !o2.alive) continue;
-      const ddx = o2.x - c.x, ddz = o2.z - c.z;
-      if (ddx * bfx + ddz * bfz < 0 && Math.hypot(ddx, ddz) < 500) { asternClear = false; break; }
+// ---------- v1.9.3: autonomous movement AI ----------
+// FLEET/INDV/ANCHOR are gone: the selected ship is player-driven and
+// EVERY other live carrier on BOTH sides is driven by aiDrive, through
+// the SAME helm interface the player uses — telegraph notch, throttle,
+// targetAlt, rudder via driveCarrier — so handover is a pure display
+// of live state: taking over shows the notch/throttle/altitude the AI
+// left, and switching away resumes the AI from the player's last
+// state with no capture and no snap (the spool slews smoothly to any
+// new order).
+//
+// Stance bands — behaviour depends on ship state (Nicholas 2026-12-10):
+//   press    hpFrac >= 0.60 AND liftFrac >= 0.75 — close and engage
+//   caution  hpFrac >= 0.35 AND liftFrac >= 0.50 — hold the band, don't close
+//   pullback hpFrac <  0.35 OR  liftFrac <  0.50 — open the range, survive
+//   (plus: hoverThrottle > 1 — cannot hover at any throttle — is
+//   ALWAYS pullback, whatever the hull says: she is sinking and
+//   survival outranks everything. Probed B5, 2026-12-10.)
+// A ship that cannot hover at any throttle (hoverThrottle > 1) falls in
+// pullback via the liftFrac band; she sinks per physics and the AI
+// holds full throttle, which is also the S6 lift-out condition.
+//
+// Loose fleet coordination — exactly (a) and (b), no roles:
+//   (a) no same-side collisions: the separation override treats EVERY
+//       live hull (both sides, including the player's ship) as an
+//       obstacle, and targets are spread (fewest-attackers first, so
+//       the fleet never all chases one enemy).
+//   (b) loose spacing around a COMMON POINT: the player fleet's
+//       waypoint while one is set, else the centroid of the fleet's
+//       live ships (the player's ship included); the enemy fleet's
+//       centroid. Each ship holds a station = common point + her FORM
+//       slot offset rotated by the fleet's mean heading.
+// Weapons keep their existing autonomy (item 3): the AI's job is to
+// position the ship to bring them to bear — press orbits at 2200 m
+// (inside railgun 3500 / rocket 4500), caution at 3000 m — and the
+// directors still run the air wings. No damage, reload, range or
+// timing value changes anywhere in this version.
+const AI = {
+  REEVAL_S: 3,   // stance + target re-evaluation cadence (staggered per ship)
+  PRESS_RANGE: 2200,   // desired standoff, press (railgun 3500, rocket 4500)
+  CAUTION_RANGE: 3000, // desired standoff, caution
+  BAND: 400,     // orbit-band half-width around the desired range
+  HOME_R: 1400,  // inside this of her station, engage freely
+  HOME_BLEND: 600,     // blend distance beyond HOME_R
+  HOME_MAX: 2600,      // beyond this, home dominates entirely
+  PULLBACK_HOME_R: 2600,   // pullback ships may roam farther to retreat
+  PULLBACK_HOME_MAX: 4000,
+  SEP_R: 400,    // separation-override radius (v1.9.2 B2, ported)
+  ALT_PULLBACK: 250,   // pullback climbs above the station altitude
+  ALT_CAUTION: 100,    // caution rides slightly above it
+};
+
+function aiStance(c) {
+  // A ship that cannot hover at any throttle is sinking — she pulls
+  // back whatever her hull says (probed B5: 2 pods dead, lift 0.50,
+  // hoverThrottle 1.38 — the hp/lift bands alone left her 'caution',
+  // holding the 3000 m band while sinking into the sea). Full
+  // throttle is also the S6 lift-out condition, so pullback is the
+  // only stance that gives her a chance to recover.
+  if (c.hoverThrottle > 1) return 'pullback';
+  if (c.hpFrac < 0.35 || c.liftFrac < 0.50) return 'pullback';
+  if (c.hpFrac >= 0.60 && c.liftFrac >= 0.75) return 'press';
+  return 'caution';
+}
+function aiFleetOf(c) { return c.side === 'player' ? G.playerFleet : G.enemyFleet; }
+function aiFoesOf(c) { return c.side === 'player' ? G.enemyFleet : G.playerFleet; }
+function aiMeanHeading(fleet) {
+  let sx = 0, cz = 0, n = 0;
+  for (const o of fleet) if (o.alive) { sx += Math.sin(o.heading); cz += Math.cos(o.heading); n++; }
+  return n ? Math.atan2(sx, cz) : 0;
+}
+function aiCommonPoint(fleet, side) {
+  // Player fleet: the waypoint IS the common point while set.
+  // Enemy fleet: her own centroid (she has no waypoint).
+  if (side === 'player' && G.waypoint) return { x: G.waypoint.x, z: G.waypoint.z };
+  let x = 0, z = 0, n = 0;
+  for (const o of fleet) if (o.alive) { x += o.x; z += o.z; n++; }
+  return n ? { x: x / n, z: z / n } : { x: 0, z: 0 };
+}
+function aiStation(c, common, meanH) {
+  // v1.9.3: a lone ship IS her fleet's centroid, so her slot offset
+  // would chase a point that moves with her — no offset when alone.
+  const fleet = aiFleetOf(c);
+  let n = 0; for (const o of fleet) if (o.alive) n++;
+  if (n <= 1) return { x: common.x, z: common.z };
+  const ch = Math.cos(meanH), sn = Math.sin(meanH);
+  return {
+    x: common.x + c.slot.dx * ch - c.slot.dz * sn,
+    z: common.z + c.slot.dx * sn + c.slot.dz * ch,
+  };
+}
+function aiBlendHeading(a, b, w) {
+  let d = b - a;
+  d = ((d + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  return a + d * w;
+}
+function aiAngleDiff(a, b) {
+  // Same ±π normalisation steerPairAt inlines — there is no shared
+  // angleDiff helper in this tree (the old hold/wpRudderFor callers
+  // are gone with the modes); keep the AI self-contained.
+  let d = a - b;
+  return ((d + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+}
+function aiPickTarget(c) {
+  const foes = aiFoesOf(c).filter(o => o.alive);
+  if (!foes.length) return null;
+  const counts = new Map(foes.map(o => [o.id, 0]));
+  // Attackers: every live AI ship of our side counts against her
+  // current target; the player's ship counts against her nearest live
+  // foe, so the AI never piles onto the target the player is working.
+  const fleet = aiFleetOf(c);
+  for (const o of fleet) {
+    if (!o.alive || o === G.selected) continue;
+    if (o.ai && o.ai.target && o.ai.target.alive && counts.has(o.ai.target.id))
+      counts.set(o.ai.target.id, counts.get(o.ai.target.id) + 1);
+  }
+  if (c.side === 'player' && G.selected && G.selected.alive) {
+    let best = null, bd = 1e18;
+    for (const o of foes) {
+      const d = Math.hypot(o.x - G.selected.x, o.z - G.selected.z);
+      if (d < bd) { bd = d; best = o; }
     }
-    desSpeed = asternClear ? -6 : 0;
-    inAvoid = true;
-  } else {
-    c.avoidUntil = 0; c.avoidOther = null;
-    // Slot target rotated by flagship heading (Nicholas v11.15 rule: the
-    // escort takes its bearing from the flagship's heading and corrects
-    // independently).
-    const h = flag.heading, ch = Math.cos(h), sn = Math.sin(h);
-    const tx = flag.x + c.slot.dx * ch - c.slot.dz * sn;
-    const tz = flag.z + c.slot.dx * sn + c.slot.dz * ch;
-    const dx = tx - c.x, dz = tz - c.z;
-    const distToSlot = Math.hypot(dx, dz);
-    // Separation: live neighbours within 400 m push the target away.
-    // v1.9.2 (item 5, B2): also remember the NEAREST live hull — the
-    // push above only moves the slot target, and when the ±0.35 rad
-    // heading clamp below is saturated it cannot change the escort's
-    // heading at all, so an escort converging on its slot flew past
-    // the flagship at 127 m and ground her (probe t118–132). The
-    // nearest hull gets a full-authority heading override + a closing
-    // speed cap below. Settled formation never fires either (slots
-    // are >= 450 m apart).
-    let px = tx, pz = tz;
-    let near = null, nearD = 1e18;
-    for (const o2 of G.allCarriers) {
-      if (o2 === c || !o2.alive) continue;
-      const ox = c.x - o2.x, oz = c.z - o2.z;
-      const d = Math.hypot(ox, oz);
-      if (d < nearD) { nearD = d; near = o2; }
-      if (d < 400 && d > 1) { px += ox / d * (400 - d) * 0.6; pz += oz / d * (400 - d) * 0.6; }
-    }
-    const slotBrg = Math.atan2(px - c.x, -(pz - c.z));
-    // Desired heading. Two regimes, split on whether the flagship is
-    // turning (v1.4.0 §5.2 fix, verified by probe):
-    //  - Flagship TURNING (|headingRate| > ~1 deg/s): the slot swings at
-    //    up to omega*r (42 m/s for a 450 m slot at hard rudder) and
-    //    chasing its bearing with a 6 s yaw lag leaves the escort 60-80
-    //    deg behind and 1.1 km off after a 90 deg turn (and SHIELD-2
-    //    rammed the flagship at 16.1 m/s, 159 damage to both magazines).
-    //    So fly the flagship's heading — formation-keeping, let the slot
-    //    come to you.
-    //  - Flagship STEADY: the original law, flag.heading + clamp(slot
-    //    bearing, +-0.35). A wider clamp (1.2 rad) recovered a scattered
-    //    formation fully in 235 s but the escorts cut across the flagship
-    //    on their way back and rammed it (111 damage to a pod + a
-    //    magazine at 13.4 m/s closing); a 0.6 rad clamp was worse — the
-    //    error GREW to 1883 m, because an escort flying 34 deg off can't
-    //    match the flagship's along-track speed even at max catch-up.
-    //    So the clamp stays tight: after a hard turn the formation
-    //    stalls ~800 m off and needs manual recovery (Tab), which is
-    //    the safe failure — no self-damage. The turn scatter itself
-    //    (~1.2 km) is geometric, not a tuning issue: the slots swing at
-    //    42-82 m/s while escorts top out at ~25 m/s (Calm, v1.9.2 cap).
-    let desHeading = flag.heading;
-    if (distToSlot > 6) {
-      let dh = slotBrg - flag.heading;
-      dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-      if (Math.abs(flag.headingRate) > 0.02) {
-        desHeading = flag.heading;
+    if (best) counts.set(best.id, counts.get(best.id) + 1);
+  }
+  let pick = foes[0], pickScore = 1e18;
+  for (const o of foes) {
+    const d = Math.hypot(o.x - c.x, o.z - c.z);
+    const score = counts.get(o.id) * 10000 + d; // fewest attackers first, nearest breaks ties
+    if (score < pickScore) { pickScore = score; pick = o; }
+  }
+  return pick;
+}
+function aiTelegraphFor(c, desiredMs) {
+  // Nearest notch to the desired ordered speed, never astern for the
+  // AI (the post-impact avoid branch orders astern directly, not
+  // through the telegraph). Uses the ship's OWN max speed — a BB's
+  // notch means the same fraction of HER speed.
+  const stage = STAGES[G.stage];
+  const throttleFwd = 0.5 + 0.5 * (c.throttle / PHYSICS.THROTTLE_HOVER);
+  const maxSpd = Math.max(6, stage.speed * c.engineFactor * throttleFwd);
+  let best = 5, bestErr = 1e18;
+  for (let i = 0; i <= 5; i++) {
+    const err = Math.abs(TELEGRAPH[i].frac * maxSpd - desiredMs);
+    if (err < bestErr) { bestErr = err; best = i; }
+  }
+  return best;
+}
+function aiDrive(c, dt) {
+  if (!c.alive) return;
+  if (!c.ai) c.ai = { target: null, stance: 'caution', reevalAt: 0, orbitDir: (c.id % 2 === 0) ? 1 : -1 };
+  const ai = c.ai;
+  const fleet = aiFleetOf(c);
+  const foes = aiFoesOf(c);
+  // --- Re-evaluate stance + target every few seconds (staggered) ---
+  if (G.time >= ai.reevalAt) {
+    ai.reevalAt = G.time + AI.REEVAL_S + (c.id % 5) * 0.3;
+    ai.stance = aiStance(c);
+    if (ai.target && !ai.target.alive) ai.target = null;
+    ai.target = aiPickTarget(c);
+  }
+  // --- Common point + station ---
+  const common = aiCommonPoint(fleet, c.side);
+  const meanH = aiMeanHeading(fleet);
+  const station = aiStation(c, common, meanH);
+  // --- Desired heading + speed from stance/target ---
+  let desHeading = c.heading, desSpeed = 0;
+  const tgt = ai.target;
+  if (tgt) {
+    const dx = tgt.x - c.x, dz = tgt.z - c.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const toTgt = Math.atan2(dx, -dz);
+    if (ai.stance === 'pullback') {
+      // Open the range: steer directly away from the NEAREST live foe.
+      let nd = 1e18, near = tgt;
+      for (const o of foes) if (o.alive) {
+        const d = Math.hypot(o.x - c.x, o.z - c.z);
+        if (d < nd) { nd = d; near = o; }
+      }
+      desHeading = Math.atan2(c.x - near.x, -(c.z - near.z));
+      desSpeed = nd > 4000 ? 12 : 22; // far enough: hold station speed, don't flee forever
+    } else {
+      const band = ai.stance === 'press' ? AI.PRESS_RANGE : AI.CAUTION_RANGE;
+      if (dist > band + AI.BAND) {
+        // Close in — pure pursuit with an intercept lead (same lead
+        // term as the collision debug course: aim where she will be).
+        const closing = Math.max(1, -((tgt.vx - c.vx) * dx + (tgt.vz - c.vz) * dz) / dist);
+        const tClose = dist / closing;
+        desHeading = Math.atan2(dx + tgt.vx * tClose, -(dz + tgt.vz * tClose));
+        desSpeed = ai.stance === 'press' ? 20 : 14;
+      } else if (dist < band - AI.BAND) {
+        desHeading = Math.atan2(c.x - tgt.x, -(c.z - tgt.z));
+        desSpeed = ai.stance === 'press' ? 18 : 16;
       } else {
-        desHeading = flag.heading + clamp(dh, -0.35, 0.35);
+        // In the band — orbit the target (tangent heading, per-ship
+        // direction so the fleet circles both ways).
+        desHeading = toTgt + (Math.PI / 2) * ai.orbitDir;
+        desSpeed = ai.stance === 'press' ? 14 : 12;
       }
     }
-    // v1.9.2 (item 5, B2): inside 400 m of a live hull, steer AWAY
-    // from her with full authority — no ±0.35 rad clamp, no
-    // fly-the-flagship's-heading regime. The clamp is what let the
-    // escort slide across the flagship's line; the away bearing is
-    // the only heading that opens the gap.
-    if (near && nearD < 400) desHeading = Math.atan2(c.x - near.x, -(c.z - near.z));
-    let dh = desHeading - c.heading;
-    dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-    rudderIn = clamp(dh * 1.5, -1, 1);
-    if (distToSlot < 25) rudderIn *= 0.7;
-    // Speed: mirror the flagship + bounded catch-up on the ALONG-TRACK
-    // error only. v1.4.0 §5.2 fix, verified by probe: the old law used the
-    // UNSIGNED distance — desSpeed = flag.fwd + clamp((dist-20)*0.05, +-3)
-    // — so an escort AHEAD of its slot sped up and fell further behind.
-    // SHIELD-3 used to spawn 900 m ahead of its slot (spawn z-450 vs
-    // slot z+450) and its error grew 900 -> 2750 m in 900 game-s under
-    // the old law (v1.9.2 spawns escorts on their slots — see
-    // spawnFleet — but a scattered escort still converges the same
-    // way); SHIELD-2 hunted
-    // +-130-170 m around its slot and grazed the flagship's stern once
-    // per weave cycle, cutting flagship speed 16 -> ~11.5 m/s each time
-    // (collisions.js velocity deflection applies to any approaching
-    // contact, even a no-damage graze); SHIELD-2/4 then collided at
-    // ~t600 and their engines zones were destroyed (maxSpd clamps to
-    // 6 m/s), so they fell behind at 10 m/s forever. Lateral error is
-    // the rudder's job, not the throttle's; the gain is lowered 0.05 ->
-    // 0.02 per §5.2 (with a 4 s speed lag the old gain overshoots).
-    //   alongErr > 0: escort ahead of its slot -> slow down.
-    const fx = Math.sin(h), fz = -Math.cos(h);
-    const alongErr = (c.x - tx) * fx + (c.z - tz) * fz;
-    desSpeed = flag.forwardSpeed - clamp(alongErr * 0.02, -3, 3);
-    if (flag.forwardSpeed < 1 && distToSlot < 30) desSpeed = 0;
-    // v1.9.2 (item 5, B2): never close on a neighbour. The speed law
-    // above keys only on slot error, so nothing ever braked an escort
-    // for a hull in front of it. Inside 400 m of the nearest live
-    // hull, if the gap is shrinking and our heading has a component
-    // toward her, cap the ordered speed so our velocity component
-    // toward her does not exceed hers — match her, don't run her
-    // down. (Measured case: ENEMY-2 at 127 m abeam the flagship,
-    // closing 2.9 m/s — this caps her 13 m/s order to ~4.7 m/s while
-    // the heading override above turns her away.) Floored at 0:
-    // opposed headings stop us instead of ordering astern.
-    if (near && nearD < 400 && nearD > 1) {
-      const ux = (c.x - near.x) / nearD, uz = (c.z - near.z) / nearD; // o -> c
-      const cfx = Math.sin(c.heading), cfz = -Math.cos(c.heading);
-      const ofx = Math.sin(near.heading), ofz = -Math.cos(near.heading);
-      const toward = cfx * -ux + cfz * -uz; // our heading's component toward o
-      if (toward > 0.2) {
-        const closing = c.forwardSpeed * toward - near.forwardSpeed * (ofx * -ux + ofz * -uz);
-        if (closing > 0) desSpeed = Math.min(desSpeed, Math.max(0, near.forwardSpeed * (ofx * -ux + ofz * -uz) / toward));
-      }
+  } else {
+    // No live foes: hold station, slow orbit around the common point.
+    desHeading = Math.atan2(station.x - c.x, -(station.z - c.z));
+    desSpeed = 8;
+  }
+  // --- Home bias: stay loosely around the station ---
+  const dStation = Math.hypot(station.x - c.x, station.z - c.z);
+  const homeR = ai.stance === 'pullback' ? AI.PULLBACK_HOME_R : AI.HOME_R;
+  const homeMax = ai.stance === 'pullback' ? AI.PULLBACK_HOME_MAX : AI.HOME_MAX;
+  if (dStation > homeR) {
+    const w = Math.min(1, (dStation - homeR) / (homeMax - homeR));
+    const homeH = Math.atan2(station.x - c.x, -(station.z - c.z));
+    desHeading = aiBlendHeading(desHeading, homeH, w);
+    if (w >= 1) desSpeed = Math.max(desSpeed, 14);
+  }
+  // --- Post-impact avoid window (ported from escortControl, v1.9.2
+  // fix 2): after a same-side impact, back off astern — ONLY if the
+  // water behind is clear, else the impact happens again in reverse.
+  // An emergency reflex, not a command — but it IS the live order, so
+  // record it. ---
+  if (c.avoidUntil > G.time) {
+    const behind = { x: -Math.sin(c.heading), z: Math.cos(c.heading) };
+    const backIsClear = !G.allCarriers.some(o => {
+      if (o === c || !o.alive) return false;
+      const dx = o.x - c.x, dz = o.z - c.z, d = Math.hypot(dx, dz);
+      return d < 250 && (dx * behind.x + dz * behind.z) / d > 0.5;
+    });
+    if (backIsClear) {
+      const headingTo = Math.atan2(c.avoidOther.x - c.x, -(c.avoidOther.z - c.z));
+      const rudderDeg = clamp(aiAngleDiff(headingTo, c.heading) * 1.5, -1, 1) * 35;
+      c.orderedSpeed = -6;
+      driveCarrierPhysics(c, dt, rudderDeg, -6);
+      return;
+    }
+    c.avoidUntil = 0; // not clear: give up on backing, drive normally (separation will steer her)
+  }
+  // --- Separation: never close on any live hull — both sides, and
+  // the player's ship (ported from the v1.9.2 B2 override). Full
+  // authority: the away-heading replaces the desired heading, and
+  // the closing-speed cap keeps our velocity toward her below hers.
+  let near = null, nearD = 1e18;
+  for (const o of G.allCarriers) {
+    if (o === c || !o.alive) continue;
+    const d = Math.hypot(o.x - c.x, o.z - c.z);
+    if (d < nearD) { nearD = d; near = o; }
+  }
+  if (near && nearD < AI.SEP_R) {
+    desHeading = Math.atan2(c.x - near.x, -(c.z - near.z));
+    const ux = (c.x - near.x) / nearD, uz = (c.z - near.z) / nearD;
+    const cfx = Math.sin(c.heading), cfz = -Math.cos(c.heading);
+    const ofx = Math.sin(near.heading), ofz = -Math.cos(near.heading);
+    const toward = cfx * -ux + cfz * -uz;
+    if (toward > 0.2) {
+      const oToward = ofx * -ux + ofz * -uz;
+      const closing = c.forwardSpeed * toward - near.forwardSpeed * oToward;
+      if (closing > 0) desSpeed = Math.min(desSpeed, Math.max(0, near.forwardSpeed * oToward / toward));
     }
   }
-  const stage = STAGES[G.stage];
-  // v1.9.2 (item 5, B4): the cap must cover the flagship's real max.
-  // driveCarrier multiplies the flagship's speed by throttleFwd (up
-  // to 1.2246 at full throttle), so at FLANK + full throttle she
-  // orders 24.5 m/s in Calm — but the old cap (stage.speed + 2 = 22)
-  // pinned escorts at exactly 22.00 while the flagship sailed on at
-  // 24.5, falling behind 2.5 m/s (measured pre-fix). ×1.25 clears
-  // the 1.2246 throttle factor with a small margin; the cap is a
-  // ceiling, never a target — desSpeed still mirrors the flagship.
-  const maxSpd = Math.max(6, stage.speed * c.engineFactor * 1.25);
-  desSpeed = clamp(desSpeed, -maxSpd * 0.5, maxSpd);
-  // v1.4.0: escorts drive through the same shared physics as flagships
-  // (per-ship spool / lag / turn — the battleship escort turns and
-  // stops more slowly than a helicarrier escort) — their slot target
-  // becomes the ordered speed, not a direct speed clamp.
-  // v1.9.2 (item 5): record the live order for captureHold — but NOT
-  // out of the post-impact window: the avoid-astern order is an
-  // emergency reflex, not a command, and capturing it would hold the
-  // ship reversing forever. And the recorded order is the FLAGSHIP's
-  // ordered speed, not this escort's desSpeed: desSpeed mirrors the
-  // flagship's CURRENT speed (flag.forwardSpeed ± catch-up), so
-  // recording it would still freeze a mid-spool transient — the
-  // flagship finishes spooling to 19.6 while the escort holds the
-  // 3.5 m/s she was mirroring at the switch. The fleet's order is
-  // the flagship's ordered speed; the ±3 catch-up is a formation
-  // transient that dies with the formation. Clamped to the escort's
-  // own maxSpd, so a crippled escort (engines down, cap 6 m/s) still
-  // holds 6, not the flagship's 19.6.
-  if (!inAvoid) c.orderedSpeed = (flag.orderedSpeed != null) ? clamp(flag.orderedSpeed, -maxSpd * 0.5, maxSpd) : desSpeed;
-  driveCarrierPhysics(c, dt, rudderIn * 35, desSpeed);
-  c.targetAlt = flag.targetAlt + c.slot.dy;
+  // --- Altitude + throttle: hold the station altitude (slot dy),
+  // pullback climbs, caution rides slightly above. Hover throttle is
+  // the floor for a controlled descent — never below it. A ship that
+  // cannot hover at any throttle gets full power (also S6 lift-out).
+  const altOff = ai.stance === 'pullback' ? AI.ALT_PULLBACK : ai.stance === 'caution' ? AI.ALT_CAUTION : 0;
+  const desAlt = clamp(G.baseAlt + c.slot.dy + altOff, 200, 5000);
+  c.targetAlt = desAlt;
+  const hov = c.hoverThrottle;
+  const dy = desAlt - c.y;
+  if (hov > 1) c.throttle = 1;
+  else if (dy > 30) c.throttle = Math.min(1, hov + 0.15);
+  else c.throttle = hov;
+  c.pitchInput = clamp(dy * 0.005, -0.25, 0.25);
+  // --- Drive through the shared helm interface ---
+  const rudderDeg = clamp(aiAngleDiff(desHeading, c.heading) * 1.5, -1, 1) * 35;
+  c.telegraphIdx = aiTelegraphFor(c, desSpeed);
+  driveCarrier(c, dt, rudderDeg, true);
 }
 function updateSteering(dt) {
-  // v1.6.0 camera no-hop: there is no auto-transfer any more —
-  // selection stays on a destroyed ship and the camera stays on her
-  // wreck until the player manually Tabs / taps another ship. The
-  // steering block below is therefore gated on a LIVE selection
-  // (camera plan D1): with no live selection, every surviving player
-  // carrier stops through the shared physics, uniformly in all modes.
-  // Nothing here re-derives a flagship — that would be a transfer by
-  // another name. The pitch/throttle block below is deliberately NOT
-  // gated on alive (v1.4.1 recoverable zero-throttle fall: a falling
-  // ship with live pods must stay helmable, or recovery is impossible).
-  // v1.2.0 pitch: spring-return track + ArrowUp/Down combine into one
-  // pitch command on the selected carrier, every frame. The track and
-  // the rudder each own their pointer, so both can be driven at once.
-  // v1.4.0 throttle: the collective-style throttle track (or Shift+W/S,
-  // or +/- keys) sets rotor strength on the selected carrier, every
-  // frame — same pattern as pitch, an independent input, not a mode.
+  // v1.9.3: FLEET/INDV/ANCHOR are gone — one state only. The selected
+  // ship is player-driven (manual rudder + telegraph + throttle +
+  // pitch, and she IGNORES the waypoint entirely); EVERY other live
+  // carrier on BOTH sides is driven by aiDrive below, through the
+  // same helm interface the player uses (telegraph notch, throttle,
+  // targetAlt, rudder via driveCarrier). Handover is a pure display
+  // of live state: switchShip syncs the HUD globals from the new
+  // ship, and the AI resumes from the player's last state with no
+  // capture and no snap (the spool slews smoothly to any new order).
+  // v1.6.0 camera no-hop is preserved: a destroyed selected ship
+  // stays selected until the player manually Tabs / taps another
+  // ship — but the surviving ships are AI-driven either way (the old
+  // no-live-selection stop is gone: with no live selection there is
+  // no helm, but the fleet still fights).
   if (G.selected) {
     const keyPitch = (G.keys['ArrowUp'] ? 1 : 0) + (G.keys['ArrowDown'] ? -1 : 0);
     G.selected.pitchInput = clamp(G.pitchTrack + keyPitch, -1, 1);
@@ -944,9 +889,9 @@ function updateSteering(dt) {
     if (hov <= 1 && c.throttle < hov) c.throttle = hov;
   }
   // Collision debug course (?collide= / debug button): the pair steers
-  // at each other with fixed rudder/telegraph, bypassing the keep-out
-  // rudder and the formation controller entirely — otherwise the
-  // avoidance steering would defeat the forced meeting. Pair members
+  // at each other with fixed rudder/telegraph, bypassing the AI
+  // controller entirely — otherwise the avoidance steering would
+  // defeat the forced meeting. Pair members
   // are skipped by every normal steering branch below so no carrier is
   // driven twice in one frame. Released after the first impact (loop()).
   const inCollidePair = c => G.collidePair && G.collidePair.includes(c);
@@ -982,112 +927,38 @@ function updateSteering(dt) {
     }
   }
   const sel = G.selected;
+  // Player helm: manual rudder only. The waypoint belongs to the AI
+  // fleet now — the selected ship ignores it entirely and stays fully
+  // manual (no waypoint rudder, no waypoint-cancel on manual helm).
   if (sel && sel.alive) {
     const manualRudder = Math.abs(G.rudderInput) > 0.02 || G.keys['ArrowLeft'] || G.keys['ArrowRight'] || G.keys['a'] || G.keys['d'];
-    if (manualRudder && G.waypoint) { G.waypoint = null; msg('Waypoint cancelled — manual helm'); }
     const rudderKeys = (G.keys['ArrowLeft'] || G.keys['a'] ? -1 : 0) + (G.keys['ArrowRight'] || G.keys['d'] ? 1 : 0);
-    const rudderTarget = manualRudder ? (G.rudderInput !== 0 ? G.rudderInput * 35 : rudderKeys * 35) : (G.waypoint ? wpRudderFor(sel) : 0);
-    if (G.mode === 'FLEET') {
-      if (!inCollidePair(sel)) driveCarrier(sel, dt, rudderTarget, true);
-      for (const c of G.playerFleet) if (c !== sel && c.alive && !inCollidePair(c)) escortControl(c, sel, dt);
-    } else if (G.mode === 'INDV') {
-      if (!inCollidePair(sel)) driveCarrier(sel, dt, rudderTarget, true);
-      // v1.6.0 (INDV/ANCHOR fix): non-selected ships sail on in their
-      // previous state — captured spool speed + heading-hold rudder —
-      // instead of being ordered to stop (the v1.4.0 audit-F1 stop).
-      for (const c of G.playerFleet) if (c !== sel && c.alive && !inCollidePair(c)) driveHeld(c, dt);
-    } else { // ANCHOR: command ship holds course, the rest are driven together
-      for (const c of G.playerFleet) {
-        if (inCollidePair(c)) continue;
-        if (c === sel) { driveHeld(c, dt); continue; }
-        // Driven group: manual rudder steers the whole group in
-        // parallel (same target on every ship); otherwise each ship
-        // steers to the shared waypoint per-ship; otherwise each ship
-        // holds the heading it had when it joined the group.
-        let r;
-        if (manualRudder) r = rudderTarget;
-        else if (G.waypoint) r = wpRudderFor(c);
-        else r = holdRudderFor(c);
-        driveCarrier(c, dt, keepOutRudder(c, r), true);
-      }
-    }
-    if (G.waypoint) {
-      // v1.6.0: arrival is measured off the driven set — in ANCHOR
-      // the nearest alive driven ship, in FLEET/INDV the selected
-      // ship (the old check measured the command ship, which never
-      // sails to the waypoint in ANCHOR, so it could never clear).
-      let d = 1e18;
-      if (G.mode === 'ANCHOR') {
-        for (const c of G.playerFleet) if (c !== sel && c.alive) d = Math.min(d, Math.hypot(G.waypoint.x - c.x, G.waypoint.z - c.z));
-      } else {
-        d = Math.hypot(G.waypoint.x - sel.x, G.waypoint.z - sel.z);
-      }
-      if (d < 100) { G.waypoint = null; msg('Waypoint reached'); }
-    }
-  } else {
-    // v1.6.0 camera plan D1: no live selection — no steering orders in
-    // any mode. Every surviving player carrier stops through the
-    // shared physics (ordered speed 0, rudder 0), the same stop INDV
-    // already applies to non-selected ships (per-ship spool-down and
-    // speed lag — the battleship takes longer to stop). Helm inputs
-    // do nothing until the player manually selects a live ship.
-    // v1.9.2 (item 5): record the stop as the live order, so a later
-    // captureHold reads 0 rather than a stale pre-death order.
-    for (const c of G.playerFleet) if (c.alive) { c.orderedSpeed = 0; driveCarrierPhysics(c, dt, 0, 0); }
+    const rudderTarget = manualRudder ? (G.rudderInput !== 0 ? G.rudderInput * 35 : rudderKeys * 35) : 0;
+    if (!inCollidePair(sel)) driveCarrier(sel, dt, rudderTarget, true);
   }
-  // Enemy flagship holds a standoff ring on the player flagship
-  // (v1.4.0 item 3) — Hurricane's close-to-band-then-circle, rescaled:
-  // outside 1400+250 m close in at FULL, inside 1400-250 m open the
-  // range, inside the band circle the target (tangent heading, direction
-  // alternating per carrier). STANDARD in the band / opening, as in
-  // Hurricane. The old code steamed straight at the player flagship at
-  // FULL until the hulls met. Escorts still follow the flagship's
-  // formation slots, so the whole enemy fleet orbits with her.
-  const eFlag = G.enemyFleet.find(c => c.alive);
-  if (eFlag) {
-    // (c) Enemy side: when their flagship dies the flag role passes to
-    // the next live carrier, and slots are re-derived around it (as for
-    // the player) so the escorts keep their formation instead of
-    // steering at stale offsets — they never sit frozen.
-    if (G.enemyFlag !== eFlag) {
-      if (G.enemyFlag) rederiveSlots(eFlag, G.enemyFleet);
-      G.enemyFlag = eFlag;
+  // AI fleet: every other live carrier, both sides, same model.
+  // The enemy-flagship premium for director scoring (+8) is the
+  // first live enemy carrier — the role moves when she dies.
+  G.enemyFlag = G.enemyFleet.find(c => c.alive) || null;
+  for (const c of G.allCarriers) {
+    if (!c.alive || c === sel || inCollidePair(c)) continue;
+    aiDrive(c, dt);
+  }
+  // Waypoint: the player fleet's common point while set. It clears
+  // when the fleet's AI ships have arrived — centroid of the live
+  // player AI ships within 250 m. The selected ship never counts
+  // (she ignores the waypoint) and never clears it. 250 m, not the
+  // old 100 m, because the waypoint is a loose operating area for a
+  // spread fleet, not a pinpoint for one flagship.
+  if (G.waypoint) {
+    let x = 0, z = 0, n = 0;
+    for (const c of G.playerFleet) if (c.alive && c !== sel) { x += c.x; z += c.z; n++; }
+    if (n) {
+      const d = Math.hypot(G.waypoint.x - x / n, G.waypoint.z - z / n);
+      if (d < 250) { G.waypoint = null; msg('Waypoint reached'); }
     }
-    const pFlag = G.playerFleet.find(c => c.alive);
-    if (pFlag) {
-      directorEvaluate(G.time);
-      const D = G.director;
-      // The ring is anchored on the player FLAGSHIP (first live player
-      // carrier) — the fleet's position — not on the strike focus
-      // target: the focus rotates between ships as damage accumulates,
-      // and a ring that chased it would swing the whole fleet around
-      // every 35 s instead of holding. Strikes still go to the focus
-      // target (director assignments); the carriers hold the ring
-      // around the flagship while the jets do the hunting.
-      const anchor = pFlag;
-      if (!D.circleDir.has(eFlag.id)) {
-        const idx = G.enemyFleet.indexOf(eFlag);
-        D.circleDir.set(eFlag.id, idx % 2 === 0 ? 1 : -1);
-      }
-      const dx = anchor.x - eFlag.x, dz = anchor.z - eFlag.z;
-      const d = Math.hypot(dx, dz) || 1;
-      const toTgt = Math.atan2(dx, -dz);
-      let desH;
-      if (d > DIRECTOR_OPT_RANGE + DIRECTOR_BAND) desH = toTgt; // too far — close in
-      else if (d < DIRECTOR_OPT_RANGE - DIRECTOR_BAND) desH = toTgt + Math.PI; // too close — open the range
-      else desH = toTgt + (Math.PI / 2) * D.circleDir.get(eFlag.id); // in the band — circle the target
-      let dh = desH - eFlag.heading;
-      dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-      const rud = keepOutRudder(eFlag, clamp(dh * 1.5, -1, 1) * 35);
-      if (!inCollidePair(eFlag)) eFlag.telegraphIdx = d > DIRECTOR_OPT_RANGE + DIRECTOR_BAND ? 1 : 2; // FULL to close, STANDARD to hold/circle
-      if (!inCollidePair(eFlag)) driveCarrier(eFlag, dt, rud, true);
-      for (const c of G.enemyFleet) if (c !== eFlag && c.alive && !inCollidePair(c)) escortControl(c, eFlag, dt);
-    }
-  } else {
-    G.enemyFlag = null;
   }
 }
-
 // ---------- Camera (Pandora OrbitCamera helpers, ported) ----------
 // orbitCameraPosition: yaw 0 = south (+Z), positive yaw -> +X.
 // applyCameraFloor: clear the sea under the camera (+3) and under the
@@ -1432,7 +1303,6 @@ function updateTeleBox() {
   // v1.4.1: icon readouts — speed ➤, rudder ⎋, mode as icon + code.
   $('teleSub').textContent = (s ? `➤ ${Math.abs(s.forwardSpeed).toFixed(0)} · ⎋ ${Math.round(s.rudderDeg)}°` : '—');
   $('rudderReadout').textContent = '↔ ' + (s ? Math.round(s.rudderDeg) + '°' : '0°');
-  $('modeBtn').textContent = G.mode === 'FLEET' ? '▦ FLEET' : G.mode === 'INDV' ? '◉ INDV' : '⚓ ANCHOR';
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b => b.classList.toggle('on', +b.dataset.idx === G.telegraphIdx));
 }
 function updateStatus() {
@@ -2706,11 +2576,6 @@ function bindInput() {
   // action with no remaining control is laying smoke by hand.
   $('teleUp').addEventListener('click', () => setTelegraph(G.telegraphIdx - 1));
   $('teleDn').addEventListener('click', () => setTelegraph(G.telegraphIdx + 1));
-  $('modeBtn').addEventListener('click', () => {
-    // v1.6.0: mode changes go through setMode() — holds are captured
-    // synchronously at entry; never flip G.mode directly.
-    setMode(G.mode === 'FLEET' ? 'INDV' : G.mode === 'INDV' ? 'ANCHOR' : 'FLEET');
-  });
   $('btnAgain').addEventListener('click', () => location.reload());
   // v1.6.2: the round ends only when Nicholas ends it — 🏁 End round
   // in the top bar shows the end card (the decided outcome, or the
@@ -3128,7 +2993,7 @@ function stepSim(dt) {
   for (const c of G.allCarriers) if (c.guns) c.guns.update(dt, ctx, G);
   checkCarrierCollisions(G, ctx, dt);
   // Release a forced collision course after the first impact: normal
-  // steering (incl. the 600 m keep-out) takes over so the carriers
+  // steering (incl. the AI separation override) takes over so the carriers
   // separate instead of ramming each other again on the next frame.
   if (G.collidePair && G.collLog.some(e => (e.kind === 'impact' || e.kind === 'catastrophic') &&
       G.collidePair.some(c => c.id === e.aId) && G.collidePair.some(c => c.id === e.bId))) {

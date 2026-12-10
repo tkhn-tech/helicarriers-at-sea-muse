@@ -22,9 +22,9 @@
 // tapered-circle test understated hull length by 5.3 m an end; see
 // checkCarrierCollisions.) It covers player-player,
 // player-enemy and enemy-enemy pairs, including formation neighbours
-// and head-on meetings. The 600 m keep-out rudder (game.js) is prevention,
-// NOT this system: collisions are still detected and resolved when
-// carriers do meet.
+// and head-on meetings. The AI separation override (game.js, v1.9.3) is
+// prevention, NOT this system: collisions are still detected and resolved
+// when carriers do meet.
 //
 // v1.6.8 friendly fire: same-side pairs are named in the message and
 // the log (FRIENDLY FIRE, with the side) and stamped on both carriers
@@ -156,11 +156,11 @@ function logCollision(G, entry) {
 // Post-impact avoidance (NEW-1 fix): each live carrier steers clear of
 // the other for AVOID_WINDOW game-s after a collision. Set on every
 // impact and grind tick, so the window only expires once the pair is
-// actually clear. Read by escortControl in game.js — escorts only, so
-// the player's selected ship is never steered, and the 600 m keep-out
-// rudder still governs driven flagships. Without this, the struck
-// escort's slot-seeking slides it back along the flagship and
-// re-contacts 2–3+ times at ~3–4 m/s, grinding the same zone down.
+// actually clear. Read by aiDrive in game.js (v1.9.3: the AI controller
+// for every non-selected ship, both sides) — the player's selected ship
+// is never steered by it. Without this, the struck ship's station-seeking
+// slides it back along the other ship and re-contacts 2–3+ times at
+// ~3–4 m/s, grinding the same zone down.
 function markAvoidance(a, b, t) {
   if (a.alive) { a.avoidUntil = t + AVOID_WINDOW; a.avoidOther = b; }
   if (b.alive) { b.avoidUntil = t + AVOID_WINDOW; b.avoidOther = a; }

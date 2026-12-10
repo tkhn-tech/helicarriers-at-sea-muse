@@ -3428,21 +3428,16 @@ export class Helicarrier {
     this.rudderDeg = 0;
     this.telegraphIdx = 5; // ALL STOP
     this.spoolSpeed = 0;
-    // v1.9.2 (item 5, defect a): orderedSpeed = the speed the ship's
-    // CURRENT driver is ordering this frame — driveCarrier's telegraph
-    // ordered speed, escortControl's desSpeed, or a held ship's
-    // holdSpeed (each driver writes it every frame it runs). It is the
-    // ship's real "last command": spoolSpeed is only the TRANSIENT the
-    // spool has reached so far, so capturing spoolSpeed as the hold
-    // froze a mid-spool value forever (v1.6.0's "finishing a spool she
-    // was already on" never happened — the spool chases the frozen
-    // value, so the slew term is zero at capture). Null = never driven.
+    // v1.9.2 (item 5, defect a) / v1.9.3: orderedSpeed = the speed the
+    // ship's CURRENT driver is ordering this frame — driveCarrier's
+    // telegraph ordered speed, or the AI controller's desired speed
+    // (each driver writes it every frame it runs). It is the ship's
+    // real "last command": spoolSpeed is only the TRANSIENT the spool
+    // has reached so far. Null = never driven. The v1.6.0 hold
+    // (holdSpeed/holdHeading, FLEET/INDV/ANCHOR) is gone with the
+    // modes in v1.9.3 — handover is now a pure display of this live
+    // state, and the AI resumes from it with no capture.
     this.orderedSpeed = null;
-    // v1.6.0 hold (INDV/ANCHOR): the ordered speed + heading captured
-    // at the moment a ship becomes held, so she sails on in her
-    // previous state instead of being ordered to stop. Null = not held.
-    this.holdSpeed = null;
-    this.holdHeading = null;
     // v1.4.0 flight-physics states (spec §9): headingRate/pitchRate are
     // lagged rate states, bank is the coordinated-turn result (never an
     // input), spoolSpeed is the ordered-speed state (see game.js).
