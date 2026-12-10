@@ -6,7 +6,7 @@ import { Sea, STAGES, MAP_HALF } from './sea.js';
 import { VFX, P_MAX, S_MAX } from './vfx.js';
 import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js';
 import { checkCarrierCollisions, soliditySnapshot } from './collisions.js';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact } from './jets.js';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js';
 import { GameAudio } from './audio.js';
 import { AirDefenseSystem } from './airdefense.js';
 import { RailgunSystem } from './railgun.js'; // v1.7.0: bow railguns + heavy rockets
@@ -362,26 +362,67 @@ function rederiveSlots(newFlag, fleet) {
 // HELIBATTLESHIPs (template G.models.hb, shipType 'helibattleship'),
 // the rest helicarriers. The flagship (slot 0) is a battleship
 // whenever bbCount >= 1, which is the menu default.
+// v1.9.2 (BB air wing removal, Nicholas 2026-12-10): a
+// HELIBATTLESHIP has NO air wing — no AirWing object is created for
+// her at all (wing stays null, as initialised in carrier.js), so
+// every existing `c.wing` null-guard — both directors, autoAirOps,
+// the wing update loop, the HUD totals/rows, air defence, CCIP,
+// the freak-wave swamp check — already excludes her from CAP,
+// strikes and recalls, and the fleet totals count helicarriers only.
+// canLaunch (carrier.js) is also false for BBs, so no future caller
+// can launch from one even if a wing ever existed.
 function spawnFleet(side, n, z0, heading, bbCount = 0) {
   const fleet = [];
-  // Spawn line along z, 450 m apart, so carriers never overlap.
-  const offs = [[0, 0], [450, 450], [-450, -450], [0, 900], [450, 1350], [-450, 1350], [0, 1800], [450, 1800]]; // v1.6.8: 8 per side; 5-6 follow the v1.7.0 session-3 offsets — every pair >= 450 m apart
+  // v1.9.2 (item 5, defect b/B1): spawn ON the formation slots,
+  // rotated by the fleet heading — the old fixed world offsets put
+  // escorts up to 900 m ahead of their slots (player SHIELD-3) and,
+  // for the enemy fleet (heading π mirrors the offsets), up to 1800 m
+  // ahead (ENEMY-4) — so escorts spent minutes converging at flag∓3
+  // on a ±0.35 rad heading clamp, flying straight through the
+  // flagship's neighbourhood (probe: ENEMY-1/2 grind at 127 m,
+  // ENEMY-2/3 impact 12 m/s, 90 dmg). Slots are >= 450 m apart in
+  // both formations, so spawning on them keeps the old no-overlap
+  // guarantee. The rotation is escortControl's slot-target rotation,
+  // so spawn == slot for every heading.
+  const slots = FORM[G.form];
+  const ch = Math.cos(heading), sn = Math.sin(heading);
   for (let i = 0; i < n; i++) {
     const isBB = i < bbCount;
+    let ox = 0, oz = 0;
+    if (i > 0) {
+      const s = slots[i - 1] || [0, 450 * i, 0];
+      ox = s[0] * ch - s[1] * sn;
+      oz = s[0] * sn + s[1] * ch;
+    }
     const c = new Helicarrier({
       template: isBB ? G.models.hb : G.models.heli,
       shipType: isBB ? 'helibattleship' : 'helicarrier',
       side,
       name: (side === 'player' ? 'SHIELD-' : 'ENEMY-') + (i + 1),
-      x: offs[i][0], z: z0 + offs[i][1],
+      x: ox, z: z0 + oz,
       heading, alt: G.baseAlt,
     });
     G.scene.add(c.group);
-    const wing = new AirWing(c, G.models.jet, side, side === 'enemy' ? SKILLS[G.skill] : null);
-    wing._fleet = fleet; // set properly below (fleet ref shared)
+    // v1.9.2: no wing for a HELIBATTLESHIP (see spawnFleet header) —
+    // she has no air wing, so nothing to park on her deck either.
+    if (!isBB) {
+      const wing = new AirWing(c, G.models.jet, side, side === 'enemy' ? SKILLS[G.skill] : null);
+      wing._fleet = fleet; // set properly below (fleet ref shared)
+      // v1.9.2 (G4): park the wing's jets visibly on the deck at spawn —
+      // decks were EMPTY until the first launch. Also covers the attract
+      // demo fleets (spawnFleet serves both), which is the point there too.
+      wing.parkJets(G.scene);
+    }
     fleet.push(c);
   }
-  fleet.forEach(c => { c.wing._fleet = fleet.concat(side === 'player' ? G.enemyFleet : G.playerFleet); });
+  // v1.9.2: a wing's rehome list holds only carriers WITH wings.
+  // findOtherCarrier (jets.js) picks the first live same-side entry,
+  // so a wingless HELIBATTLESHIP must never be in it: rehomeTo
+  // no-ops without a wing, and the dying heli's squadrons would stick
+  // in 'rtb' (or circle in 'divert' past t 30) retrying a rehome that
+  // can never complete. _fleet is read only by findOtherCarrier.
+  const winged = fleet.concat(side === 'player' ? G.enemyFleet : G.playerFleet).filter(c => c.wing);
+  fleet.forEach(c => { if (c.wing) c.wing._fleet = winged; });
   applyForm(fleet, G.form, fleet[0]);
   return fleet;
 }
@@ -439,15 +480,25 @@ function switchShip(next) {
 }
 // v1.6.0 hold (INDV/ANCHOR): a held ship sails on in her previous
 // state — the ordered speed and heading captured at the moment she
-// becomes held — instead of being ordered to stop. Capture records
-// spoolSpeed (the ORDERED-speed state, not forwardSpeed), so the
-// spool slew term is zero at capture and the ship's speed evolution
-// is exactly continuous, including finishing a spool she was already
-// on. No write to spoolSpeed / forwardSpeed / rudderDeg / telegraphIdx
-// happens on any mode or selection change (v11.44 no-snap rule).
+// becomes held — instead of being ordered to stop.
+// v1.9.2 (item 5, defect a): the captured speed is the ORDERED speed
+// (c.orderedSpeed — what her driver was ordering this frame), NOT
+// spoolSpeed. spoolSpeed is the transient the spool has reached so
+// far: capturing it froze a mid-spool value as the permanent order,
+// so a ship Tabbed/switched mid-spool never finished spooling —
+// measured: fleet at ALL STOP, FULL ordered, switch to INDV 8 game-s
+// in (flagship spool 3.52, escort spools 1.9 / -1.18 / 1.64): 60
+// game-s later the flagship was at 16.0 m/s while the escorts sat at
+// 3.75 / 0.55 / 3.91 m/s, falling 400–600 m behind — from the helm
+// they "seem to stop". Capturing the ordered speed lets the spool
+// FINISH (the v1.6.0 comment's actual intent: speed evolution is
+// exactly continuous). Fallback to spoolSpeed only for a ship that
+// has never been driven (orderedSpeed null). No write to forwardSpeed
+// / rudderDeg / telegraphIdx happens on any mode or selection change
+// (v11.44 no-snap rule).
 function captureHold(c) {
   if (!c || !c.alive) return;
-  c.holdSpeed = c.spoolSpeed;
+  c.holdSpeed = (c.orderedSpeed != null) ? c.orderedSpeed : c.spoolSpeed;
   c.holdHeading = c.heading;
 }
 function clearHold(c) { if (c) { c.holdSpeed = null; c.holdHeading = null; } }
@@ -465,6 +516,11 @@ function holdRudderFor(c) {
 }
 function driveHeld(c, dt) {
   if (!c.alive || c.holdSpeed == null || c.holdHeading == null) captureHold(c);
+  // v1.9.2 (item 5): a held ship's ordered speed IS her holdSpeed —
+  // record it, so a later capture (e.g. INDV -> ANCHOR) re-captures
+  // the same value instead of a stale driver order from before she
+  // was held.
+  c.orderedSpeed = c.holdSpeed;
   driveCarrierPhysics(c, dt, holdRudderFor(c), c.holdSpeed);
 }
 // v1.6.0: mode entry hook — the old code flipped G.mode by direct
@@ -659,11 +715,14 @@ function driveCarrier(c, dt, rudderDeg, isDriven) {
   const throttleFwd = 0.5 + 0.5 * (c.throttle / PHYSICS.THROTTLE_HOVER);
   const maxSpd = stage.speed * c.engineFactor * (1 - PHYSICS.TURN_LOSS * c.rudder * c.rudder) * throttleFwd;
   const ordered = frac * maxSpd;
+  // v1.9.2 (item 5): record the live order — captureHold reads this,
+  // not the transient spoolSpeed (see captureHold).
+  c.orderedSpeed = ordered;
   driveCarrierPhysics(c, dt, rudderDeg, ordered);
 }
 function escortControl(c, flag, dt) {
   if (!c.alive || !flag.alive) return;
-  let rudderIn, desSpeed;
+  let rudderIn, desSpeed, inAvoid = false; // inAvoid: post-impact window — orderedSpeed is NOT recorded then (see below)
   // Post-impact avoidance window (NEW-1 fix): for 30 game-s after a
   // carrier–carrier collision, this escort BACKS OFF the other hull
   // instead of seeking its slot — otherwise slot-seeking slides it back
@@ -693,7 +752,20 @@ function escortControl(c, flag, dt) {
     // Back off astern at 6 m/s: the contact was at the bow, so reversing
     // separates immediately even before the slow turn comes around.
     // (The shared clamp below floors astern at -maxSpd/2; 6 is inside it.)
-    desSpeed = -6;
+    // v1.9.2 (item 5, B3): reverse ONLY if the water astern is clear.
+    // Blind reversing backed ENEMY-2 — grinding ENEMY-1 — straight
+    // into ENEMY-3 at 12 m/s closing, 90 dmg to each. If another live
+    // carrier sits within 500 m behind us, hold at 0 and let the
+    // rudder swing us away instead of backing into her.
+    let asternClear = true;
+    const bfx = Math.sin(c.heading), bfz = -Math.cos(c.heading);
+    for (const o2 of G.allCarriers) {
+      if (o2 === c || !o2.alive) continue;
+      const ddx = o2.x - c.x, ddz = o2.z - c.z;
+      if (ddx * bfx + ddz * bfz < 0 && Math.hypot(ddx, ddz) < 500) { asternClear = false; break; }
+    }
+    desSpeed = asternClear ? -6 : 0;
+    inAvoid = true;
   } else {
     c.avoidUntil = 0; c.avoidOther = null;
     // Slot target rotated by flagship heading (Nicholas v11.15 rule: the
@@ -705,11 +777,21 @@ function escortControl(c, flag, dt) {
     const dx = tx - c.x, dz = tz - c.z;
     const distToSlot = Math.hypot(dx, dz);
     // Separation: live neighbours within 400 m push the target away.
+    // v1.9.2 (item 5, B2): also remember the NEAREST live hull — the
+    // push above only moves the slot target, and when the ±0.35 rad
+    // heading clamp below is saturated it cannot change the escort's
+    // heading at all, so an escort converging on its slot flew past
+    // the flagship at 127 m and ground her (probe t118–132). The
+    // nearest hull gets a full-authority heading override + a closing
+    // speed cap below. Settled formation never fires either (slots
+    // are >= 450 m apart).
     let px = tx, pz = tz;
+    let near = null, nearD = 1e18;
     for (const o2 of G.allCarriers) {
       if (o2 === c || !o2.alive) continue;
       const ox = c.x - o2.x, oz = c.z - o2.z;
       const d = Math.hypot(ox, oz);
+      if (d < nearD) { nearD = d; near = o2; }
       if (d < 400 && d > 1) { px += ox / d * (400 - d) * 0.6; pz += oz / d * (400 - d) * 0.6; }
     }
     const slotBrg = Math.atan2(px - c.x, -(pz - c.z));
@@ -733,7 +815,7 @@ function escortControl(c, flag, dt) {
     //    stalls ~800 m off and needs manual recovery (Tab), which is
     //    the safe failure — no self-damage. The turn scatter itself
     //    (~1.2 km) is geometric, not a tuning issue: the slots swing at
-    //    42-82 m/s while escorts top out at 22 m/s.
+    //    42-82 m/s while escorts top out at ~25 m/s (Calm, v1.9.2 cap).
     let desHeading = flag.heading;
     if (distToSlot > 6) {
       let dh = slotBrg - flag.heading;
@@ -744,6 +826,12 @@ function escortControl(c, flag, dt) {
         desHeading = flag.heading + clamp(dh, -0.35, 0.35);
       }
     }
+    // v1.9.2 (item 5, B2): inside 400 m of a live hull, steer AWAY
+    // from her with full authority — no ±0.35 rad clamp, no
+    // fly-the-flagship's-heading regime. The clamp is what let the
+    // escort slide across the flagship's line; the away bearing is
+    // the only heading that opens the gap.
+    if (near && nearD < 400) desHeading = Math.atan2(c.x - near.x, -(c.z - near.z));
     let dh = desHeading - c.heading;
     dh = ((dh + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
     rudderIn = clamp(dh * 1.5, -1, 1);
@@ -752,8 +840,11 @@ function escortControl(c, flag, dt) {
     // error only. v1.4.0 §5.2 fix, verified by probe: the old law used the
     // UNSIGNED distance — desSpeed = flag.fwd + clamp((dist-20)*0.05, +-3)
     // — so an escort AHEAD of its slot sped up and fell further behind.
-    // SHIELD-3 spawns 900 m ahead of its slot (spawn z-450 vs slot z+450)
-    // and its error grew 900 -> 2750 m in 900 game-s; SHIELD-2 hunted
+    // SHIELD-3 used to spawn 900 m ahead of its slot (spawn z-450 vs
+    // slot z+450) and its error grew 900 -> 2750 m in 900 game-s under
+    // the old law (v1.9.2 spawns escorts on their slots — see
+    // spawnFleet — but a scattered escort still converges the same
+    // way); SHIELD-2 hunted
     // +-130-170 m around its slot and grazed the flagship's stern once
     // per weave cycle, cutting flagship speed 16 -> ~11.5 m/s each time
     // (collisions.js velocity deflection applies to any approaching
@@ -767,14 +858,56 @@ function escortControl(c, flag, dt) {
     const alongErr = (c.x - tx) * fx + (c.z - tz) * fz;
     desSpeed = flag.forwardSpeed - clamp(alongErr * 0.02, -3, 3);
     if (flag.forwardSpeed < 1 && distToSlot < 30) desSpeed = 0;
+    // v1.9.2 (item 5, B2): never close on a neighbour. The speed law
+    // above keys only on slot error, so nothing ever braked an escort
+    // for a hull in front of it. Inside 400 m of the nearest live
+    // hull, if the gap is shrinking and our heading has a component
+    // toward her, cap the ordered speed so our velocity component
+    // toward her does not exceed hers — match her, don't run her
+    // down. (Measured case: ENEMY-2 at 127 m abeam the flagship,
+    // closing 2.9 m/s — this caps her 13 m/s order to ~4.7 m/s while
+    // the heading override above turns her away.) Floored at 0:
+    // opposed headings stop us instead of ordering astern.
+    if (near && nearD < 400 && nearD > 1) {
+      const ux = (c.x - near.x) / nearD, uz = (c.z - near.z) / nearD; // o -> c
+      const cfx = Math.sin(c.heading), cfz = -Math.cos(c.heading);
+      const ofx = Math.sin(near.heading), ofz = -Math.cos(near.heading);
+      const toward = cfx * -ux + cfz * -uz; // our heading's component toward o
+      if (toward > 0.2) {
+        const closing = c.forwardSpeed * toward - near.forwardSpeed * (ofx * -ux + ofz * -uz);
+        if (closing > 0) desSpeed = Math.min(desSpeed, Math.max(0, near.forwardSpeed * (ofx * -ux + ofz * -uz) / toward));
+      }
+    }
   }
   const stage = STAGES[G.stage];
-  const maxSpd = Math.max(6, stage.speed * c.engineFactor + 2);
+  // v1.9.2 (item 5, B4): the cap must cover the flagship's real max.
+  // driveCarrier multiplies the flagship's speed by throttleFwd (up
+  // to 1.2246 at full throttle), so at FLANK + full throttle she
+  // orders 24.5 m/s in Calm — but the old cap (stage.speed + 2 = 22)
+  // pinned escorts at exactly 22.00 while the flagship sailed on at
+  // 24.5, falling behind 2.5 m/s (measured pre-fix). ×1.25 clears
+  // the 1.2246 throttle factor with a small margin; the cap is a
+  // ceiling, never a target — desSpeed still mirrors the flagship.
+  const maxSpd = Math.max(6, stage.speed * c.engineFactor * 1.25);
   desSpeed = clamp(desSpeed, -maxSpd * 0.5, maxSpd);
   // v1.4.0: escorts drive through the same shared physics as flagships
   // (per-ship spool / lag / turn — the battleship escort turns and
   // stops more slowly than a helicarrier escort) — their slot target
   // becomes the ordered speed, not a direct speed clamp.
+  // v1.9.2 (item 5): record the live order for captureHold — but NOT
+  // out of the post-impact window: the avoid-astern order is an
+  // emergency reflex, not a command, and capturing it would hold the
+  // ship reversing forever. And the recorded order is the FLAGSHIP's
+  // ordered speed, not this escort's desSpeed: desSpeed mirrors the
+  // flagship's CURRENT speed (flag.forwardSpeed ± catch-up), so
+  // recording it would still freeze a mid-spool transient — the
+  // flagship finishes spooling to 19.6 while the escort holds the
+  // 3.5 m/s she was mirroring at the switch. The fleet's order is
+  // the flagship's ordered speed; the ±3 catch-up is a formation
+  // transient that dies with the formation. Clamped to the escort's
+  // own maxSpd, so a crippled escort (engines down, cap 6 m/s) still
+  // holds 6, not the flagship's 19.6.
+  if (!inAvoid) c.orderedSpeed = (flag.orderedSpeed != null) ? clamp(flag.orderedSpeed, -maxSpd * 0.5, maxSpd) : desSpeed;
   driveCarrierPhysics(c, dt, rudderIn * 35, desSpeed);
   c.targetAlt = flag.targetAlt + c.slot.dy;
 }
@@ -898,7 +1031,9 @@ function updateSteering(dt) {
     // already applies to non-selected ships (per-ship spool-down and
     // speed lag — the battleship takes longer to stop). Helm inputs
     // do nothing until the player manually selects a live ship.
-    for (const c of G.playerFleet) if (c.alive) driveCarrierPhysics(c, dt, 0, 0);
+    // v1.9.2 (item 5): record the stop as the live order, so a later
+    // captureHold reads 0 rather than a stale pre-death order.
+    for (const c of G.playerFleet) if (c.alive) { c.orderedSpeed = 0; driveCarrierPhysics(c, dt, 0, 0); }
   }
   // Enemy flagship holds a standoff ring on the player flagship
   // (v1.4.0 item 3) — Hurricane's close-to-band-then-circle, rescaled:
@@ -1534,7 +1669,7 @@ function directorScoreTarget(tgt, from, noise) {
   s += (1 - tgt.hpFrac) * 70; // damaged first
   s += (1 - tgt.liftFrac) * 30; // crippled lift
   if (tgt.fires.length) s += 15;
-  if (!tgt.canLaunch) s += 10; // deck too damaged to strike back
+  if (tgt.deckFactor < 0.3) s += 10; // deck too damaged to strike back with aircraft
   if (tgt === G.selected) s += 8; // flagship premium — small, not dominant
   let allyD = 1e9;
   for (const p of G.playerFleet) {
@@ -1618,7 +1753,7 @@ function directorReset() {
 function enemyDirector(dt) {
   if (G.enemyAI !== 'auto') return; // v1.6.2: no G.over any more — the director keeps running after the outcome is decided, so surviving jets and the AI keep doing whatever they do with no enemy left
   const D = G.director;
-  const aliveE = G.enemyFleet.filter(c => c.alive && c.wing);
+  const aliveE = G.enemyFleet.filter(c => c.alive && c.wing); // v1.9.2: wingless ships (HELIBATTLESHIPs) never launch
   const aliveP = G.playerFleet.filter(c => c.alive);
   if (!aliveE.length || !aliveP.length) { D.waveActive = false; return; }
   directorEvaluate(G.time);
@@ -1680,7 +1815,7 @@ function playerDirectorScoreTarget(tgt, from, noise) {
   s += (1 - tgt.hpFrac) * 70; // damaged first
   s += (1 - tgt.liftFrac) * 30; // crippled lift
   if (tgt.fires.length) s += 15;
-  if (!tgt.canLaunch) s += 10; // deck too damaged to strike back
+  if (tgt.deckFactor < 0.3) s += 10; // deck too damaged to strike back with aircraft
   if (tgt === G.enemyFlag) s += 8; // enemy flagship premium — small, not dominant
   let allyD = 1e9;
   for (const e of G.enemyFleet) {
@@ -1751,7 +1886,7 @@ function playerDirectorReset() {
 }
 function playerDirector(dt) {
   const D = G.playerDirector;
-  const aliveP = G.playerFleet.filter(c => c.alive && c.wing);
+  const aliveP = G.playerFleet.filter(c => c.alive && c.wing); // v1.9.2: wingless ships (HELIBATTLESHIPs) never launch
   const aliveE = G.enemyFleet.filter(c => c.alive);
   if (!aliveP.length || !aliveE.length) { D.waveActive = false; return; }
   playerDirectorEvaluate(G.time);
@@ -1802,6 +1937,10 @@ function playerDirector(dt) {
 //       whose wing is exhausted, stands its patrol down. Before
 //       v1.9.1 CAP was player-only and manual (a button toggle), and
 //       the enemy director never ordered it — now both sides fly it.
+//       v1.9.2: HELIBATTLESHIPs have no wing, so the `!c.wing`
+//       guard below skips them entirely — they never fly CAP — and
+//       canLaunch is false for them as well, so no future caller
+//       can launch from one.
 //       Note the accepted CAP trade-off (v1.6.8): CAP jets mostly die
 //       on station to AD, so auto-CAP burns jets on both sides; the
 //       enemy's strike volume drops as its jets are spent on patrols.
@@ -2046,14 +2185,9 @@ function spawnFreakWave() {
   const toX = tx - sx, toZ = tz - sz, tl = Math.hypot(toX, toZ) || 1;
   G.freakId++;
   G.sea.freak = { id: G.freakId, x: sx, z: sz, dirX: toX / tl, dirZ: toZ / tl, amp: FREAK_AMP, radius: FREAK_RADIUS, speed: FREAK_SPEED, age: 0, life: FREAK_LIFE };
-  // The warning stays LARGE (Hurricane Fleet v11.22): a centred banner,
-  // not the removed toast system (msg() is a no-op since v1.4.2).
-  const warn = $('freakWarn');
-  if (warn) {
-    warn.style.display = 'flex';
-    if (G._freakWarnTimer) clearTimeout(G._freakWarnTimer);
-    G._freakWarnTimer = setTimeout(() => { warn.style.display = 'none'; }, 6000);
-  }
+  // v1.9.2: the freak-wave warning banner is gone — no on-screen
+  // warning of any kind (msg() is a no-op since v1.4.2). The audio
+  // alarm and the H4 haptic below stay.
   msg('⚠️ FREAK WAVE — a wall of water is coming! Low jets: climb!');
   if (G.audio) G.audio.alarm(G.time);
   // v1.4.0 (item 7, touch spec §5.2 H4): one buzz with the warning.
@@ -2846,7 +2980,8 @@ function readMenu() {
   G.playerN = +(seg('segPlayerFleet') || 4);
   G.enemyN = +(seg('segEnemyFleet') || 4);
   // v1.9.0: battleships per fleet (menu default 1/1, first slot) —
-  // clamped to the fleet size so a 1-ship fleet cannot pick 4.
+  // clamped to the fleet size so a 1-ship fleet cannot pick 8.
+  // v1.9.2: picker cap raised 4 → 8 per side.
   G.playerBB = Math.min(+(seg('segPlayerBB') || 1), G.playerN);
   G.enemyBB = Math.min(+(seg('segEnemyBB') || 1), G.enemyN);
   G.skill = seg('segSkill') || 'veteran';
@@ -2985,6 +3120,10 @@ function stepSim(dt) {
   const ctx = makeCtx();
   for (const c of G.allCarriers) c.update(dt, ctx);
   for (const c of G.allCarriers) if (c.wing) c.wing.update(dt, ctx);
+  // v1.9.2 (G6): GLOBAL mid-air collisions, once per step across all
+  // wings (Hurricane L7297-7327) — the old per-wing loop never checked
+  // cross-wing pairs or patrol/intercept states.
+  checkJetCollisionsGlobal(G.allCarriers, ctx);
   // v1.7.0: railguns + heavy rockets (one fire-control per carrier).
   for (const c of G.allCarriers) if (c.guns) c.guns.update(dt, ctx, G);
   checkCarrierCollisions(G, ctx, dt);

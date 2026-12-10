@@ -429,6 +429,12 @@ export class RailgunSystem {
     this.holds = 0;        // v1.7.2: fire-control ticks where the best target was blocked by a teammate
     this.fullHolds = 0;    // v1.7.2: ticks where every in-range foe was blocked, so no shot at all
     this.lastHold = null;  // v1.7.2: {t, target, blocker} of the latest hold (probe accounting)
+    // v1.9.2 item 4: railgun shots a helicarrier held because her air
+    // wing was still alive — one count per distinct ready-period
+    // (rising edge, not per frame), so the number reads as shots
+    // suppressed, not frames held. BBs never hold, so theirs stays 0.
+    this.railgunHeldShots = 0;
+    this._heldReady = false; // rising-edge latch for railgunHeldShots
     this._ships = null;    // v1.7.2: G.allCarriers, cached per update() for slugs
     this._scene = null;  // v1.7.1: set in update() from ctx.scene
   }
@@ -439,6 +445,33 @@ export class RailgunSystem {
     // even with her deck intact — her guns ARE her turrets.
     if (c.shipType === 'helibattleship') return (c.turrets || []).some(t => !t.dead);
     return true;
+  }
+  // v1.9.2 item 4: HELICARRIERS hold their railguns until their air
+  // wings are spent — until then they rely on their air wings to attack.
+  // "Spent" means wing.remaining === 0: NO aircraft left at all. The
+  // wing's remaining starts at 12 and decrements ONLY when a jet is
+  // actually LOST (jets.js AirWing.onJetLost); launching does not
+  // decrement it, so jets on deck, airborne, or returning still count
+  // — a carrier whose jets are all airborne but alive has NOT run out.
+  // availableToLaunch() (remaining − airborne) would be the wrong test:
+  // it reads 0 while the whole wing is airborne. Rehomed jets count
+  // toward the RECEIVING carrier's wing (rehomeTo adds them to her
+  // remaining), so the gate reads the firing carrier's OWN wing, never
+  // the fleet's. A carrier that loses her wing mid-round starts firing
+  // from that point — this is a live per-frame check, not a latch.
+  // HELIBATTLESHIPs have no wing (c.wing is null) and are NEVER gated:
+  // their turrets fire on the normal cycle. The null-guard below is
+  // load-bearing — a wingless ship must fire, not hold forever.
+  // The gate covers the railgun ONLY: the heavy rocket is untouched
+  // (same file, separate block below), and fire control still picks a
+  // target and the turret still trains while held, so the first shot
+  // after the wing is spent fires without a re-aim delay. Reloads
+  // keep ticking while held, so the guns are ready when the hold lifts.
+  _railgunHeld() {
+    const c = this.carrier;
+    if (c.shipType === 'helibattleship') return false;
+    const w = c.wing;
+    return !!w && w.remaining > 0;
   }
   // v1.9.0: a turret is dead when its damage zone is destroyed
   // (carrier.turrets[def.idx].dead). The ventral mount has no zone.
@@ -927,7 +960,11 @@ export class RailgunSystem {
       // charges, so the glow is an honest tell that a shot is coming.
       let charge = 0;
       const nextReload = def.kind === 'ventral' ? Math.min(this.reloadT[0], this.reloadT[1]) : def.reloadT[0];
-      if (this.gunsLive && this.target) {
+      // v1.9.2 item 4: a held railgun never charges — the glow is the
+      // honest tell that a shot is coming, and no shot is coming while
+      // the wing is alive. (BB turrets are never held, so theirs is
+      // unaffected.)
+      if (this.gunsLive && this.target && !this._railgunHeld()) {
         const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL * 2
           && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL * 2;
         const tgtBE = this._bearingElevTo(this.target.x, this.target.y, this.target.z);
@@ -948,11 +985,17 @@ export class RailgunSystem {
     if (!this.gunsLive) return; // deck wrecked — railguns silent (spec §1.2)
     // Fire when the turret is actually on target, in arc, in range —
     // and the target is still alive (v1.7.2: never shoot a falling ship).
+    // v1.9.2 item 4: a helicarrier whose air wing is still alive does
+    // NOT fire — the shot is suppressed here, at the single fire
+    // decision, and counted (rising edge) in railgunHeldShots. The
+    // heavy rocket below is NOT gated. BB turrets are never held.
     if (this.target) {
       const tgt = this.target;
       const range = Math.hypot(tgt.x - c.x, tgt.y - c.y, tgt.z - c.z);
       const { bearing, elev } = this._bearingElevTo(tgt.x, tgt.y, tgt.z);
       if (tgt.alive && range <= RAILGUN_RANGE) {
+        const held = this._railgunHeld();
+        let wouldFire = false; // a ready, aimed, in-arc gun suppressed by the hold
         for (const def of this.turrets) {
           if (this._turretDead(def)) continue;
           const st = def.kind === 'ventral' ? this : def;
@@ -962,14 +1005,27 @@ export class RailgunSystem {
           if (!onTarget || !this._inArc(bearing, elev, def)) continue;
           if (def.kind === 'ventral') {
             for (let i = 0; i < 2; i++) {
-              if (this.reloadT[i] <= 0) { this._fireGun(def, i, ctx); break; }
+              if (this.reloadT[i] <= 0) {
+                if (held) wouldFire = true;
+                else this._fireGun(def, i, ctx);
+                break;
+              }
             }
           } else if (def.reloadT[0] <= 0) {
             // 3-barrel salvo: all three barrels fire together, one reload.
-            for (let b = 0; b < def.barrels; b++) this._fireGun(def, b, ctx);
+            if (held) wouldFire = true;
+            else for (let b = 0; b < def.barrels; b++) this._fireGun(def, b, ctx);
           }
         }
+        // Rising edge only: a held gun stays ready frame after frame,
+        // so per-frame counting would inflate suppressed shots.
+        if (wouldFire && !this._heldReady) this.railgunHeldShots++;
+        this._heldReady = wouldFire;
+      } else {
+        this._heldReady = false;
       }
+    } else {
+      this._heldReady = false;
     }
     // Rocket: same fire control, no arc (VLS fires over the stern), range only —
     // and the same live-target rule (v1.7.2: never shoot a falling ship).

@@ -282,14 +282,36 @@ export class AirBomb {
     this.x = x; this.y = y; this.z = z; this.vx = vx; this.vy = vy; this.vz = vz;
     this.target = target; this.ctx = ctx; this.alive = true; this.t = 0;
     this.by = by || null; // e.g. 'player/leader' — carried into bombStats.log for per-jet attribution
+    // v1.9.2 (G3, Hurricane L6579-6585): a visible bomb body. The bomb
+    // was invisible — only the splash/damage marked it. Procedural dark
+    // bomb (sphere scaled long, nose along velocity), same shape as
+    // Hurricane's; removed on resolve. Pure visual, ballistics untouched.
+    this.group = null;
+    if (ctx && ctx.scene) {
+      const body = new THREE.Mesh(new THREE.SphereGeometry(0.7, 8, 6),
+        new THREE.MeshStandardMaterial({ color: 0x2a2f33, metalness: 0.5, roughness: 0.5 }));
+      body.scale.set(1, 1, 1.6);
+      this.group = new THREE.Group();
+      this.group.add(body);
+      this.group.position.set(x, y, z);
+      ctx.scene.add(this.group);
+    }
+  }
+  remove() {
+    if (this.group && this.ctx && this.ctx.scene) { this.ctx.scene.remove(this.group); this.group = null; }
+    this.alive = false;
   }
   update(dt) {
     if (!this.alive) return;
     this.t += dt;
     this.vy -= 9.81 * dt; // AirBomb ballistics: g = 9.81 (Hurricane used 15 in game units)
     this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt;
+    if (this.group) {
+      this.group.position.set(this.x, this.y, this.z);
+      this.group.lookAt(this.x + this.vx, this.y + this.vy, this.z + this.vz);
+    }
     const tgt = this.target;
-    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.alive = false; return; } // v1.6.0 Item 2: a floor wreck is dead too
+    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.remove(); return; } // v1.6.0 Item 2: a floor wreck is dead too
     const deckY = tgt.deckTopY();
     const l0 = tgt.localFromWorld(this.x, this.z);
     // Only resolve a deck hit while the bomb is over/near the deck
@@ -304,15 +326,15 @@ export class AirBomb {
         this.ctx.vfx.splash(this.x, Math.max(seaH, deckY), this.z, 12);
         this.ctx.bombLog && this.ctx.bombLog(false, l.lz, l.lx, this.by);
       }
-      this.alive = false; return;
+      this.remove(); return;
     }
     const seaH = this.ctx.sea.waveHeight(this.x, this.z, this.ctx.time);
     if (this.y <= seaH) {
       this.ctx.vfx.splash(this.x, seaH, this.z, 10);
       this.ctx.bombLog && this.ctx.bombLog(false, 999, 999, this.by);
-      this.alive = false;
+      this.remove();
     }
-    if (this.t > 30) this.alive = false;
+    if (this.t > 30) this.remove();
   }
 }
 
@@ -323,11 +345,28 @@ export class AntiShipMissile {
     const ax = (Math.random() - 0.5) * 0.7 * 333, az = (Math.random() - 0.5) * 0.7 * 70;
     this.aimAlong = ax; this.aimAcross = az;
     this.trailT = 0;
+    // v1.9.2 (G3, Hurricane L6448-6454): a visible missile body —
+    // white cylinder, nose along velocity — the ASM was only a trail
+    // of particles. Removed on resolve. Pure visual.
+    this.group = null;
+    if (ctx && ctx.scene) {
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 4, 6),
+        new THREE.MeshStandardMaterial({ color: 0xcccccc, metalness: 0.7, roughness: 0.35 }));
+      body.rotation.x = Math.PI / 2;
+      this.group = new THREE.Group();
+      this.group.add(body);
+      this.group.position.set(x, y, z);
+      ctx.scene.add(this.group);
+    }
+  }
+  remove() {
+    if (this.group && this.ctx && this.ctx.scene) { this.ctx.scene.remove(this.group); this.group = null; }
+    this.alive = false;
   }
   // v1.3.0: intercepted by CIWS/SAM — geyser splash, no damage dealt.
   splash() {
     if (!this.alive) return;
-    this.alive = false;
+    this.remove();
     const seaH = this.ctx.sea.waveHeight(this.x, this.z, this.ctx.time);
     this.ctx.vfx.splash(this.x, Math.max(seaH, this.y), this.z, 12);
   }
@@ -335,7 +374,7 @@ export class AntiShipMissile {
     if (!this.alive) return;
     this.t += dt;
     const tgt = this.target;
-    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.alive = false; return; } // v1.6.0 Item 2: a floor wreck is dead too
+    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.remove(); return; } // v1.6.0 Item 2: a floor wreck is dead too
     // Lead 0.5 s, aim point recomputed every frame on the target's
     // CURRENT heading (the ASM aim logic was sound in Hurricane — keep it).
     const fx = Math.sin(tgt.heading), fz = -Math.cos(tgt.heading);
@@ -343,8 +382,24 @@ export class AntiShipMissile {
     const px = tgt.x + tgt.vx * 0.5 + fx * this.aimAlong + rx * this.aimAcross;
     const pz = tgt.z + tgt.vz * 0.5 + fz * this.aimAlong + rz * this.aimAcross;
     const py = tgt.y;
-    const dx = px - this.x, dy = py - this.y, dz = pz - this.z;
+    const dh = Math.hypot(px - this.x, pz - this.z);
+    // v1.9.2 (G2, Hurricane L6478-6494): SEA-SKIM profile. The missile
+    // used to steer straight at the target deck and cross the sky at
+    // ~550 m. Now it dives to a sea skim (seaH + 8 m) for the transit
+    // and climbs to the deck only in the last 1000 m — Hurricane's
+    // skim + terminal pop-up, stretched because OUR target flies at
+    // 350-550 m (a 60 m pop-up to a 550 m deck is geometrically
+    // impossible; Hurricane's target sits at sea level). The climb
+    // gradient over the last 1000 m is ~30 deg, inside the 2.5 rad/s
+    // turn authority. Speed 260, turn rate, damage 25 and the d < 18
+    // detonation (to the TRUE aim point) are unchanged; AD ranges are
+    // horizontal-only, so a low missile changes no AD exposure.
+    const seaH0 = this.ctx.sea.waveHeight(this.x, this.z, this.ctx.time);
+    const skimY = seaH0 + 8;
+    const wantY = dh > 1000 ? skimY : skimY + (py - skimY) * (1 - dh / 1000);
+    const dx = px - this.x, dy = wantY - this.y, dz = pz - this.z;
     const d = Math.hypot(dx, dy, dz) || 0.001;
+    const dTrue = Math.hypot(px - this.x, py - this.y, pz - this.z) || 0.001;
     // Turn authority 2.5 rad/s toward the aim point.
     const sp = MISSILE_SPEED;
     const ux = dx / d, uy = dy / d, uz = dz / d;
@@ -356,20 +411,24 @@ export class AntiShipMissile {
     const nl = Math.hypot(nx, ny, nz) || 1;
     this.vx = nx / nl * sp; this.vy = ny / nl * sp; this.vz = nz / nl * sp;
     this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt;
+    if (this.group) {
+      this.group.position.set(this.x, this.y, this.z);
+      this.group.lookAt(this.x + this.vx, this.y + this.vy, this.z + this.vz);
+    }
     this.trailT -= dt;
     if (this.trailT <= 0) {
       this.trailT = 0.05;
       this.ctx.vfx.spawnParticle(this.x, this.y, this.z, 0, 0, 0, 0.5, 1, 0.8, 0.5, 0);
     }
-    if (d < 18) {
+    if (dTrue < 18) {
       const l = tgt.localFromWorld(this.x, this.z);
       tgt.damage(MISSILE_DMG, l.lx, l.lz, true, this.ctx);
-      this.alive = false; return;
+      this.remove(); return;
     }
-    if (this.t > 30 || d > 9000) {
+    if (this.t > 30 || dTrue > 9000) {
       const seaH = this.ctx.sea.waveHeight(this.x, this.z, this.ctx.time);
       this.ctx.vfx.splash(this.x, seaH, this.z, 8);
-      this.alive = false;
+      this.remove();
     }
   }
 }
@@ -381,6 +440,8 @@ export class FighterJet {
     this.id = ++_jetSeq;
     this.wing = wing;
     this.group = template.group.clone(true);
+    // v1.9.2 (G8): per-jet handle on the GLB stores pack (see syncStores).
+    this._weaponPack = this.group.getObjectByName('Weapon_pack') || null;
     this.x = 0; this.y = 0; this.z = 0; this.vx = 0; this.vy = 0; this.vz = 0;
     this.heading = 0; this.pitch = 0; this.roll = 0; this.speed = 0;
     this.stalled = false; this.stallSide = 1; this.omegaSm = 0; this.turnSide = 1;
@@ -547,6 +608,14 @@ export class FighterJet {
   syncModel() {
     this.group.position.set(this.x, this.y, this.z);
     this.group.rotation.set(this.pitch, -this.heading, this.roll);
+    this.syncStores();
+  }
+  // v1.9.2 (G8): the GLB's Weapon_pack is a full stores load (missiles
+  // + bombs on racks). It was always visible — a CAP jet (ordnance 0)
+  // and a jet that had dropped everything still showed a full load.
+  // Stores show iff the jet actually carries ordnance. Pure visual.
+  syncStores() {
+    if (this._weaponPack) this._weaponPack.visible = this.ordnance > 0;
   }
   // v1.5.0 jets (Tier A, R3/R6/R8): zone-local offsets (metres, nose -Z,
   // +x starboard) so damage smoke/fire emit from the hit zone, not the
@@ -980,6 +1049,21 @@ export class FighterJet {
     // so 'climb' is the in-flight marker. Spin-out/crash/deck branches
     // above already returned.
     const airborne = this.state === 'climb';
+    // v1.9.2 (G1, Hurricane L6369-6379): a stalled jet that reaches the
+    // sea is lost. steerJetTo applies no altitude floor while stalled
+    // (a stalled wing has no lift to hold it up), and no flight path
+    // checked the sea before — a jet stalling low fell through the
+    // surface and could recover underwater (baseline probe: y 30 m,
+    // 60 m/s stalled to y -51 m, still stalled). Recovery is only
+    // "speed > 78 AND above the sea".
+    if (airborne && this.stalled) {
+      const seaH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
+      if (this.y <= seaH) {
+        this.crash('stalled into the sea', ctx);
+        this.syncModel();
+        return;
+      }
+    }
     if (airborne && !this.stalled) {
       const spd = Math.hypot(this.vx, this.vy, this.vz);
       // M2: 65-78 m/s buffet band — roll shake + white wingtip puffs
@@ -1038,7 +1122,21 @@ export class FighterJet {
   }
 }
 
-const CATAPULTS = [{ x: -6, z0: 110, z1: -110 }, { x: 6, z0: 110, z1: -110 }];
+// v1.9.2 (G5, Hurricane L6049-6085): BOW catapults. The old tracks ran
+// the whole deck (z0 110 stern → z1 -110 bow, 220 m, a ≈ 12.8 m/s²,
+// ~5.9 s stroke — a deck run, not a catapult shot). The bow tracks are
+// 90 m (z0 -20 → z1 -110), a = 75²/(2·90) ≈ 31 m/s², ~2.4 s to
+// 75 m/s — Hurricane's ~2 s punch, and a real ~90 m / ~2.5 s stroke.
+// Launch speed 75 and the 12 s catapult reservation are unchanged.
+const CATAPULTS = [{ x: -6, z0: -20, z1: -110 }, { x: 6, z0: -20, z1: -110 }];
+// v1.9.2 (G4): deck PARK SPOTS, per squadron [leader, wingman], deck-local
+// (bow -lz). Port side, clear of the island (lx 9..32, lz 47..98), the
+// catapult tracks (x ±6), the wire (-8, 120) and the outboard lift pods
+// (|x| ~58, r 19). Jet half-span 6.8 m, half-length ~9.4 m.
+const PARK_SPOTS = {
+  1: [{ x: -24, z: -30 }, { x: -24, z: -110 }],
+  2: [{ x: -24, z: 30 }, { x: -24, z: 110 }],
+};
 const WIRE = { x: -8, z: 120 };
 // CATAPULT_CLEAR_S — catapult/climb-out reservation, game seconds. A
 // launch reserves the wing's catapults until the flight is clear of the
@@ -1063,11 +1161,23 @@ export class AirSquadron {
     // v1.4.0 (item 5) CAP: patrol orbit clock, harassment count from
     // CAP gunfire this sortie, and the jet currently being intercepted.
     this.patT = 0; this.capHits = 0; this.interceptTarget = null;
+    // v1.9.2 (G6): intercept-breakoff grace — game time when this
+    // squadron last left 'intercept'. The global mid-air check exempts
+    // a squadron for 5 s after breakoff (see checkJetCollisionsGlobal).
+    this._interceptEndT = -1e9; this._now = 0;
   }
   get leader() { return this.jets[0]; }
   get wingman() { return this.jets[1]; }
   get homeCarrier() { return this.wing.carrier; }
   get aliveJets() { return this.jets.filter(j => !['crashed', 'sinking', 'spinout', 'slideoff', 'carrierCrash'].includes(j.state)); }
+
+  // v1.9.2 (G4): park one jet on its squadron spot, visible on deck.
+  _parkJet(j, i, carrier) {
+    const spots = PARK_SPOTS[this.id] || PARK_SPOTS[1];
+    const sp = spots[i % spots.length];
+    j.placeOnDeck(carrier, sp.x, sp.z);
+    j.group.visible = true;
+  }
 
   launch(loadout, target, ctx) {
     if (this.state !== 'deckReady' && this.state !== 'launchQueued') return false;
@@ -1094,7 +1204,13 @@ export class AirSquadron {
       if (i >= n) {
         // A jet NOT flying this sortie stays as it is. A dead jet is
         // never silently reset to 'deck' here — that was a resurrection.
-        if (j.state !== 'crashed' && j.state !== 'sinking') { j.state = 'deck'; j.group.visible = false; }
+        // v1.9.2 (G4): it stays PARKED on the deck, visible — it was
+        // hidden until its next launch.
+        if (j.state !== 'crashed' && j.state !== 'sinking') {
+          j.state = 'deck';
+          if (!j.deckLocal) this._parkJet(j, i, carrier);
+          j.group.visible = true;
+        }
         continue;
       }
       if (j.state === 'crashed' || j.state === 'sinking') {
@@ -1136,6 +1252,7 @@ export class AirSquadron {
     this.state = 'launchQueued'; this.t = 0;
   }
   recall() {
+    if (this.state === 'intercept') this._interceptEndT = this._now; // v1.9.2 (G6): recall mid-intercept still needs the breakoff grace
     if (this.state === 'launchQueued') {
       this.state = 'deckReady'; this.queuedLoadout = null; this.queuedTarget = null;
       return;
@@ -1272,6 +1389,7 @@ export class AirSquadron {
     };
   }
   update(dt, ctx) {
+    this._now = ctx.time; // v1.9.2 (G6): game time for recall()'s breakoff grace
     // v1.3.0 (B): a spinning-out jet is as dead as a crashed one for
     // sortie purposes — the wingman takes the lead, and a squadron with
     // no live jets aborts. Spin-out jets are never steered.
@@ -1339,8 +1457,9 @@ export class AirSquadron {
           if (j.state !== 'catapult') return;
           if (j.catT < 0) { j.catT += dt; if (j.catT < 0) { allClimbing = false; return; } j.catT = 0; }
           j.catT += dt;
-          const a = JET_CATAPULT_SPEED * JET_CATAPULT_SPEED / (2 * 220);
-          const along = Math.min(220, 0.5 * a * j.catT * j.catT);
+          const trackLen = Math.abs(CATAPULTS[i].z1 - CATAPULTS[i].z0);
+          const a = JET_CATAPULT_SPEED * JET_CATAPULT_SPEED / (2 * trackLen);
+          const along = Math.min(trackLen, 0.5 * a * j.catT * j.catT);
           const spd = Math.min(JET_CATAPULT_SPEED, a * j.catT);
           const p = carrier.deckPoint(CATAPULTS[i].x, CATAPULTS[i].z0 - along);
           j.x = p.x; j.y = p.y + 2.4; j.z = p.z;
@@ -1349,7 +1468,7 @@ export class AirSquadron {
           j.vx = fx * spd; j.vz = fz * spd; j.vy = 0;
           j.speed = spd;
           if (Math.random() < dt * 8) ctx.vfx.spawnParticle(j.x, j.y - 1, j.z, 0, 1, 0, 0.8, 0.9, 0.9, 0.9, 0.5);
-          if (along >= 220 || j.catT >= 6) {
+          if (along >= trackLen || j.catT >= 6) {
             j.state = 'climb'; j.vy = 12; j.pitch = 0.35;
           } else allClimbing = false;
         });
@@ -1431,6 +1550,15 @@ export class AirSquadron {
           if (dOwn > CAP_BREAKOFF_RANGE) breakOff = true;
         }
         if (breakOff || !carrier || !carrier.alive) {
+          // v1.9.2 (G6): BREAKOFF GRACE. The interceptor has been
+          // steered onto its target's exact position by pure pursuit,
+          // so at breakoff the pair is metres apart — and the commonest
+          // breakoff is the target going to 'egress' after its attack.
+          // Without a grace period the very next global mid-air check
+          // kills both jets (measured: all 4 mid-airs in a 250 s round
+          // were CAP-interceptor vs egressing strike jet at t=47).
+          // The 5 s grace lets the pair separate (patrol/rtb vs egress).
+          this._interceptEndT = ctx.time;
           if (!carrier || !carrier.alive) { this.state = 'rtb'; this.t = 0; this.patLeg = 0; }
           else { this.state = 'patrol'; this.t = 0; }
           this.interceptTarget = null;
@@ -1559,7 +1687,18 @@ export class AirSquadron {
           const aim = { x: tgt.x + ux * 600, y: tgt.deckTopY() + 200, z: tgt.z + uz * 600 };
           steerJetTo(L, aim, 100, JET_ATTACK_SPEED, dt, { flight: true, seaH, pullout: true, attack: true });
           this._formFly(W, L, dt, ctx, JET_ATTACK_SPEED, seaH);
-          if (Math.random() < dt * 6) for (let i = 0; i < 3; i++) ctx.vfx.spawnParticle(L.x, L.y, L.z, (Math.random() - 0.5) * 6, -2, (Math.random() - 0.5) * 6, 0.5, 1, 0.6, 0.2, 0);
+          // v1.9.2 (G7, Hurricane L6949-6960): pull-out flares on BOTH
+          // jets, gold-white at ~0.15 s cadence. Was leader-only orange
+          // particles at a random rate. A squadron timer, NOT the jet's
+          // flareT — setting that would decoy SAMs (0.4) and change AD
+          // outcomes; these flares are visual only.
+          this._pullFlareT = (this._pullFlareT || 0) - dt;
+          if (this._pullFlareT <= 0) {
+            this._pullFlareT = 0.15;
+            for (const j of this.aliveJets) {
+              for (let i = 0; i < 3; i++) ctx.vfx.spawnParticle(j.x, j.y, j.z, (Math.random() - 0.5) * 4, -2 - Math.random() * 2, (Math.random() - 0.5) * 4, 0.6, 1, 0.85, 0.4, 0);
+            }
+          }
           if (this.t > 3) { this.state = 'egress'; this.t = 0; }
         }
         break;
@@ -1691,7 +1830,7 @@ export class AirSquadron {
           // Only jets that actually trapped come back. A crashed jet
           // stays dead here too — its slot is refilled from the wing
           // pool at the next launch, never silently revived (c).
-          this.jets.forEach(j => { if (j.state === 'taxi' || j.state === 'rearm') { j.ordnance = 2; j.hp = 100; j.state = 'deck'; j.group.visible = false; for (const k in j.zones) j.zones[k].hp = j.zones[k].max; j.fire = null; j.spinOut = false; j.rollBias = 0; j.speedMul = 1; j.turnMul = 1; } });
+          this.jets.forEach(j => { if (j.state === 'taxi' || j.state === 'rearm') { j.ordnance = 2; j.hp = 100; j.state = 'deck'; j.group.visible = true; for (const k in j.zones) j.zones[k].hp = j.zones[k].max; j.fire = null; j.spinOut = false; j.rollBias = 0; j.speedMul = 1; j.turnMul = 1; } }); // v1.9.2 (G4): rearmed jets stay PARKED and VISIBLE on the deck at their rollout spot — they were hidden until the next launch.
         }
         break;
       }
@@ -1811,6 +1950,22 @@ export class AirWing {
     // Player-only in practice — the enemy director never orders CAP.
     this.capOn = false;
     carrier.wing = this;
+  }
+  // v1.9.2 (G4, Hurricane L1673-1693 + L6354): PARKED JETS. A wing's
+  // jets sit visibly on the deck between sorties — Hurricane's decks
+  // always show parked jets (7 baked into the carrier model + the
+  // squadron jets at DECK_PARK). Our decks were EMPTY until a launch.
+  // Parked jets ride the deck via rideDeck (state 'deck'), slide off
+  // if she sinks and ride her down if she falls — the existing deck-jet
+  // paths, now with a deckLocal set from the start.
+  parkJets(scene) {
+    for (const s of this.squadrons) {
+      s.jets.forEach((j, i) => {
+        if (j.state !== 'deck') return;
+        s._parkJet(j, i, this.carrier);
+        if (scene) scene.add(j.group);
+      });
+    }
   }
   airborneCount() {
     let n = 0;
@@ -2054,31 +2209,73 @@ export class AirWing {
         this.launchCAP(ctx);
       }
     }
-    // Mid-air collisions (Hurricane L7168): flying jets within 10 m crash.
-    // Same-squadron pairs are EXEMPT: a leader + wingman fly as one
-    // formation (slot 25–150 m), and the leader turns into the wingman's
-    // slot at rtb waypoints and in the attack pullout — the leader is
-    // steered to fixed waypoints with no awareness of the wingman, so at
-    // the sim's dt the pair can tunnel through the reactive 60 m
-    // separation in a single frame (measured: 29.7 m → 7.2 m in one
-    // 0.2 s step, both dead). A formation collision is a modelling
-    // artifact, not a game event the player can control or prevent; the
-    // rule still applies to every cross-squadron pair in the wing
-    // (cross-wing pairs were never checked — this loop is per wing).
-    const flying = [];
-    for (const s of this.squadrons) for (const j of s.jets) if (['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'divert'].includes(j.state)) flying.push({ j, s });
-    for (let i = 0; i < flying.length; i++) for (let k = i + 1; k < flying.length; k++) {
-      const a = flying[i], b = flying[k];
-      if (a.s === b.s) continue;
-      const aj = a.j, bj = b.j;
-      const d2 = (aj.x - bj.x) ** 2 + (aj.y - bj.y) ** 2 + (aj.z - bj.z) ** 2;
-      if (d2 < 100) {
-        const mx = (aj.x + bj.x) / 2, my = (aj.y + bj.y) / 2, mz = (aj.z + bj.z) / 2;
-        ctx.vfx.burst(mx, my, mz, 30, [1, 0.6, 0.2], 8, 4);
-        // v1.3.0 (B): collision losses go through the spin-out fall,
-        // not an instant vanish.
-        aj.startSpinOut(ctx, 'mid-air collision'); bj.startSpinOut(ctx, 'mid-air collision');
-      }
+    // Mid-air collisions now run GLOBALLY (checkJetCollisionsGlobal,
+    // called once per step from game.js) — the old per-wing loop never
+    // checked cross-wing pairs.
+  }
+}
+
+// ---------------- Global mid-air collisions (v1.9.2, G6) ----------------
+// Hurricane L7297-7327 checks EVERY flying jet pair, across wings,
+// within 10 m. Helicarriers' old loop was per wing and missed
+// patrol/intercept states and every cross-wing pair (probe-confirmed:
+// opposite-wing jets held 5 m apart for 3.2 s never collided, while a
+// same-wing control pair collided in 0.8 s). Same-squadron pairs stay
+// EXEMPT: a leader + wingman fly as one formation (slot 25-150 m),
+// and the leader turns into the wingman's slot at rtb waypoints and
+// in the attack pullout — the leader is steered to fixed waypoints
+// with no awareness of the wingman, so at the sim's dt the pair can
+// tunnel through the reactive 60 m separation in a single frame
+// (measured: 29.7 m → 7.2 m in one 0.2 s step, both dead). A formation
+// collision is a modelling artifact, not a game event the player can
+// control or prevent.
+// One more exemption: pairs where EITHER jet's squadron is in
+// 'intercept' are skipped. A CAP jet in pure pursuit is steered onto
+// its target's position by design; without this, every successful
+// intercept would end in a mutual ram — turning the accepted CAP
+// trade-off (CAP jets die to AD on station) into CAP jets dying by
+// ramming their own targets, and strike jets dying to rams. That is a
+// balance change, not a parity fix, so intercept geometry stays a
+// modelling artifact. Intercepting jets are still checked against
+// non-intercepting jets only via this skip — i.e. not at all while
+// intercepting; a CAP jet on patrol (not intercepting) is checked
+// normally.
+// BREAKOFF GRACE (same hole, one step later): the commonest breakoff
+// is the target going to 'egress' after its attack — at which point
+// the interceptor is STILL metres from it, and the next global check
+// would kill both (measured: all 4 mid-airs in a 250 s round were
+// CAP-interceptor vs egressing strike jet). So a squadron stays exempt
+// for 5 game-s after leaving 'intercept' (_interceptEndT, set on
+// breakoff and on recall mid-intercept); the pair separates in that
+// time (patrol/rtb vs egress, diverging at up to ~280 m/s).
+// The outcome stays Helicarriers' spin-out fall (v1.3.0 B), not
+// Hurricane's instant crash, and the 10 m threshold and midpoint
+// fireball burst are unchanged. A jet counts as flying when its own
+// state is 'climb' — jet.state stays 'climb' through every flight
+// phase (the squadron owns ingress/attack/egress/rtb/trap states).
+// 'catapult' jets are not flying: two jets on the parallel catapults
+// sit 12 m apart and would false-positive.
+export function checkJetCollisionsGlobal(carriers, ctx) {
+  const flying = [];
+  for (const c of carriers) {
+    const wing = c.wing; if (!wing) continue;
+    for (const s of wing.squadrons) for (const j of s.jets) {
+      if (j.state !== 'climb') continue;
+      flying.push({ j, s });
+    }
+  }
+  for (let i = 0; i < flying.length; i++) for (let k = i + 1; k < flying.length; k++) {
+    const a = flying[i], b = flying[k];
+    if (a.s === b.s) continue;
+    // v1.9.2 (G6): intercept exemption + 5 s breakoff grace (see above).
+    const grace = (s) => (ctx.time - (s._interceptEndT || -1e9)) < 5;
+    if (a.s.state === 'intercept' || b.s.state === 'intercept' || grace(a.s) || grace(b.s)) continue;
+    const aj = a.j, bj = b.j;
+    const d2 = (aj.x - bj.x) ** 2 + (aj.y - bj.y) ** 2 + (aj.z - bj.z) ** 2;
+    if (d2 < 100) {
+      const mx = (aj.x + bj.x) / 2, my = (aj.y + bj.y) / 2, mz = (aj.z + bj.z) / 2;
+      ctx.vfx.burst(mx, my, mz, 30, [1, 0.6, 0.2], 8, 4);
+      aj.startSpinOut(ctx, 'mid-air collision'); bj.startSpinOut(ctx, 'mid-air collision');
     }
   }
 }

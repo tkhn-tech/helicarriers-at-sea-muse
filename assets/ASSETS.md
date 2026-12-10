@@ -18,15 +18,34 @@ self-contained binary glTF (no external `.bin` or texture files).
 > tree drops from ~2.97 MB to ~2.48 MB. The old model's numbers below
 > are kept for reference; the live model is the v1.4.0 one.
 
+> Update 2026-12-10 (v1.9.2 ITEM 1): the helicarrier model was replaced
+> with the enhanced model Nicholas approved 2026-12-09
+> (`~/workspace/helicarrier-model/helicarrier.glb`, 3,283,812 B
+> uncompressed — 50 meshes, 43,819 tris, all four pods ringed, 13
+> embedded textures: 12 procedural PBR + Ford deck). Meshopt-compressed
+> with `gltf-transform` 4.5.1 `meshopt` ONLY (same pipeline as the
+> v1.9.0 HELIBATTLESHIP asset; never `optimize` — it joins meshes and
+> destroys the per-fan `rotorSpin_*` meshes): GLB 2,638,036 B
+> (SHA-256 `8acc19bde1cd479f…`), `helicarrier.b64.js` 3,517,935 B
+> (was 357,198). Geometry 1.20 MB → 0.56 MB; textures 2,079,554 B
+> untouched (meshopt compresses geometry, not textures). No
+> `carrier.js` change — all 26 original node names are unchanged and
+> the 24 new detail meshes carry `hull_*` / `deck_*` / `island_*`
+> prefixes, so the hull-bottom field, livery tint and fragment slicer
+> treat them as their assemblies. The v1.4.0 asset is preserved at
+> `/tmp/helicarrier-v191.b64.js` (357,198 B).
+
 ## Files
 
 | File | Size | SHA-256 (first 16 hex) | GLB version |
 | --- | --- | --- | --- |
+| `helicarrier.glb` (v1.9.2) | 2,638,036 B | `8acc19bde1cd479f…` | 2.0 |
 | `helicarrier.glb` (v1.4.0) | 267,644 B | `3b112d5288fbad7d…` | 2.0 |
 | `helicarrier.glb` (v1.3.0, retired) | 631,132 B | `84a31e2837f4ca20…` | 2.0 |
 | `fa18.glb` | 234,512 B | `cf7b1f0cb8b1d08b…` | 2.0 |
 
 Full SHA-256:
+- helicarrier (v1.9.2): `8acc19bde1cd479f98ecbb31d3ea21e1348947efb46748f8f3c359901c0338f9`
 - helicarrier (v1.4.0): `3b112d5288fbad7d8b330fe34c56d97a2e943962b80cbacf66117e1c2b4d1913`
 - helicarrier (v1.3.0): `84a31e2837f4ca20d572a8c6d2986c8f7f2f798978c69675a2c0a5bfd76d30f3`
 - fa18: `cf7b1f0cb8b1d08bb327231fb7905f97e119a338d002b9e13efb8db9abf8c22a`

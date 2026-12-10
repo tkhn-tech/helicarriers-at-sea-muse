@@ -3428,6 +3428,16 @@ export class Helicarrier {
     this.rudderDeg = 0;
     this.telegraphIdx = 5; // ALL STOP
     this.spoolSpeed = 0;
+    // v1.9.2 (item 5, defect a): orderedSpeed = the speed the ship's
+    // CURRENT driver is ordering this frame — driveCarrier's telegraph
+    // ordered speed, escortControl's desSpeed, or a held ship's
+    // holdSpeed (each driver writes it every frame it runs). It is the
+    // ship's real "last command": spoolSpeed is only the TRANSIENT the
+    // spool has reached so far, so capturing spoolSpeed as the hold
+    // froze a mid-spool value forever (v1.6.0's "finishing a spool she
+    // was already on" never happened — the spool chases the frozen
+    // value, so the slew term is zero at capture). Null = never driven.
+    this.orderedSpeed = null;
     // v1.6.0 hold (INDV/ANCHOR): the ordered speed + heading captured
     // at the moment a ship becomes held, so she sails on in her
     // previous state instead of being ordered to stop. Null = not held.
@@ -4032,7 +4042,11 @@ export class Helicarrier {
   }
   get steeringFactor() { const f = this.zones.bridge.hp / this.zones.bridge.max; return f <= 0 ? 0.25 : f < 0.5 ? 0.4 : 1; }
   get deckFactor() { const f = this.zones.deck.hp / this.zones.deck.max; return f; }
-  get canLaunch() { return this.alive && this.deckFactor >= 0.3; }
+  // v1.9.2 (BB air wing removal): a HELIBATTLESHIP has no air wing
+  // and can never launch — the gate lives here so every caller
+  // (Squadron.launch, CAP, autoAirOps, director target scoring)
+  // sees the same answer from one test.
+  get canLaunch() { return this.shipType !== 'helibattleship' && this.alive && this.deckFactor >= 0.3; }
   // v1.4.0: the deck is SLOPED (DECK_PROFILE) — every point on it is
   // at deckLocalYAt(lz), not at one flat height. deckTopY() is the
   // reference height at mid-deck (lz 0), used for approach altitudes.

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.1</title>
+<title>Helicarriers at Sea — v1.9.2</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -88,16 +88,6 @@
   #miniStats b{color:#ffd166;}
   /* v1.4.2: the #msg toast is gone entirely (see game.js msg()) —
      no event popup of any kind can appear. */
-  /* v1.9.0: the ONE exception — the freak-wave warning banner. The
-     toast system stays gone; this single-purpose banner is the only
-     on-screen warning, shown by spawnFreakWave for 6 s (Hurricane
-     Fleet v11.22: the warning stays LARGE). */
-  #freakWarn{position:fixed;left:50%;top:20%;transform:translateX(-50%);z-index:40;pointer-events:none;
-    display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center;
-    background:rgba(20,4,4,.82);border:2px solid #ff5a4e;border-radius:14px;padding:14px 22px;
-    box-shadow:0 4px 30px rgba(255,60,40,.45);}
-  #freakWarn b{font-size:26px;letter-spacing:1px;color:#ff6a5e;}
-  #freakWarn span{font-size:15px;color:#ffe2de;}
   /* Right dock: telegraph only, one flex column so its height can
      never overlap anything (Hurricane v11.25 Air Ops + v11.19
      compact telegraph, docked instead of absolutely positioned).
@@ -397,8 +387,6 @@
 <body>
 <div id="app"></div>
 
-<div id="freakWarn" style="display:none;"><b>⚠️ FREAK WAVE</b><span>a wall of water is coming — turn into it (bow-on) or be rolled!</span></div>
-
 <div id="hud">
   <div class="hudTop">
     <span class="pill" id="pillShip"><b>🚢 S1</b></span>
@@ -468,16 +456,16 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.1 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.2 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
   <div class="pick"><label>Fleet size (enemy)</label><div class="seg" id="segEnemyFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
   <div class="pick"><label>Battleships (you)</label><div class="seg" id="segPlayerBB">
-    <button data-v="0">0</button><button data-v="1" class="on">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div></div>
+    <button data-v="0">0</button><button data-v="1" class="on">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
   <div class="pick"><label>Battleships (enemy)</label><div class="seg" id="segEnemyBB">
-    <button data-v="0">0</button><button data-v="1" class="on">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button></div></div>
+    <button data-v="0">0</button><button data-v="1" class="on">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
   <div class="pick"><label>Enemy skill</label><div class="seg" id="segSkill">
     <button data-v="cadet">Cadet</button><button data-v="veteran" class="on">Veteran</button><button data-v="elite">Elite</button></div></div>
   <div class="pick"><label>Weather / sea</label><div class="seg" id="segStage">

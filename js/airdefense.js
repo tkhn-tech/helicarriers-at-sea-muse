@@ -153,7 +153,7 @@ export class SamMissile {
     } else if (tgt && tgt.splash) {
       tgt.splash(); // ASM intercepted
     } else if (tgt && tgt.alive !== undefined && tgt.alive) {
-      tgt.alive = false; // bomb destroyed in the air
+      if (tgt.remove) tgt.remove(); else tgt.alive = false; // bomb destroyed in the air (remove() also drops its body mesh)
       this.ctx.vfx.spawnSprite(tgt.x, tgt.y, tgt.z, 0.5, 10, 10, 0.8, 0xffffff, 0.6);
     }
     this.remove();
@@ -233,7 +233,7 @@ export class AirDefenseSystem {
       } else if (tgt.alive !== undefined) { // bomb destroyed in the air
         this.stats.ordIntercepted++;
         ctx.vfx.spawnSprite(tgt.x, tgt.y, tgt.z, 0.5, 10, 10, 0.8, 0xffffff, 0.6);
-        tgt.alive = false;
+        if (tgt.remove) tgt.remove(); else tgt.alive = false; // remove() also drops its body mesh
       }
     }
   }
