@@ -135,7 +135,7 @@ const G = {
   // Set on the selected carrier each frame (updateSteering), like pitch.
   throttle: PHYSICS.THROTTLE_HOVER,
   rudderInput: 0, keys: {},
-  enemyTimers: new Map(), enemyLoadout: new Map(),
+  enemyTimers: new Map(), enemyLoadout: new Map(), playerLoadout: new Map(),
   // v1.4.0 (item 3) enemy AI director state. focus = the fleet-wide
   // focus-fire target; assignments = per-carrier launch target
   // (carrier id -> carrier); waves coordinate launches across carriers
@@ -147,6 +147,22 @@ const G = {
     waveInterval: 0, waveAttempted: new Set(), waveLaunched: 0,
     log: [], stats: { waves: 0, launches: 0, coordinatedWaves: 0 },
   },
+  // v1.9.1 (automatic air ops): the player-side director — the mirror
+  // of the enemy director above. The Air Ops panel is gone; all
+  // carriers on BOTH sides launch, recall and manage their wings
+  // automatically. The player director runs the same wave system
+  // (focus, assignments, staggered coordinated waves, alternating
+  // bomb/ASM) against the enemy fleet, at the same skill parameters.
+  // autoRecallNoFoe = the once-per-round recall fired when a side
+  // has no live foes left (see autoAirOps).
+  playerDirector: {
+    focus: null, focusUntil: 0, focusCycle: 0, reevalAt: 0,
+    assignments: new Map(), circleDir: new Map(),
+    nextWaveAt: 0, waveId: 0, waveActive: false, waveStartedAt: 0,
+    waveInterval: 0, waveAttempted: new Set(), waveLaunched: 0,
+    log: [], stats: { waves: 0, launches: 0, coordinatedWaves: 0 },
+  },
+  autoRecallNoFoe: false,
   over: false, bombStats: { drops: 0, hits: 0, log: [] }, // v1.6.2: 'over' is dead — the round never ends on its own, so nothing sets it; kept only so old probe/debug reads of G.over return false instead of undefined
   // v1.4.0 (item 5) CAP stats — launches, intercepts, gun passes /
   // hits, strike aborts + ordnance denied, enemy jets spun out by CAP
@@ -993,15 +1009,11 @@ function cameraTarget() {
     // otherwise back to the fleet.
     if (!tacTargetValid()) {
       G.tacMode = null; G.tacKind = null; G.tacTarget = null; G.camTac = null;
-      $('btnCam').textContent = '📷 Fleet [C]';
-    } else {
-      $('btnCam').textContent = '📷 ' + G.tacMode[0].toUpperCase() + G.tacMode.slice(1) + ' [C]';
     }
   }
   // v1.3.0 (E): a tracked target that died / landed ends the track.
   if (G.camTac && G.tacTarget && !tacTargetValid()) {
     G.tacMode = null; G.tacKind = null; G.tacTarget = null; G.camTac = null;
-    $('btnCam').textContent = '📷 Fleet [C]';
   }
   if (G.camTac) return G.camTac;
   // v1.6.0 D3: a fully-gone wreck's frozen y is ~55 m below the
@@ -1102,43 +1114,41 @@ function cycleTactical() {
   for (const c of G.allCarriers) if (c.wing) for (const s of c.wing.squadrons) for (const j of s.jets)
     if (['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'spinout', 'crashed'].includes(j.state) && j.group.visible) jets.push(j);
   const ord = [...G.bombs, ...G.missiles, ...(G.airDefense ? G.airDefense.sams : [])].filter(o => o.alive);
-  const setBtn = (label) => { $('btnCam').textContent = '📷 ' + label[0].toUpperCase() + label.slice(1) + ' [C]'; };
+  // v1.9.1: the Fleet [C] button is gone with the Air Ops panel
+  // (tactical camera is on the C key now) — the setBtn label helper
+  // went with it; the tracking logic below is unchanged.
   const clearTac = () => { G.tacMode = null; G.tacKind = null; G.tacTarget = null; G.camTac = null; G.tacJetsIdx = -1; G.tacOrdIdx = -1; };
   if (G.tacMode === 'jet') {
     G.tacJetsIdx++;
     if (G.tacJetsIdx < jets.length) {
       G.tacTarget = jets[G.tacJetsIdx]; G.camTac = G.tacTarget;
-      setBtn(`jet ${G.tacJetsIdx + 1}/${jets.length}`);
       return;
     }
     // Jets exhausted — move to ordnance.
     G.tacMode = 'ordnance'; G.tacOrdIdx = 0;
-    if (ord.length) { G.tacTarget = ord[0]; G.camTac = ord[0]; setBtn(`ordnance 1/${ord.length}`); return; }
-    clearTac(); setBtn('fleet'); return;
+    if (ord.length) { G.tacTarget = ord[0]; G.camTac = ord[0]; return; }
+    clearTac(); return;
   }
   if (G.tacMode === 'ordnance') {
     G.tacOrdIdx++;
     if (G.tacOrdIdx < ord.length) {
       G.tacTarget = ord[G.tacOrdIdx]; G.camTac = ord[G.tacOrdIdx];
-      setBtn(`ordnance ${G.tacOrdIdx + 1}/${ord.length}`);
       return;
     }
-    clearTac(); setBtn('fleet'); return;
+    clearTac(); return;
   }
   // Not tracking: start with jets, else ordnance, else stay on fleet.
   if (jets.length) {
     G.tacMode = 'jet'; G.tacKind = 'jet'; G.tacJetsIdx = 0;
     G.tacTarget = jets[0]; G.camTac = jets[0];
-    setBtn(`jet 1/${jets.length}`);
     return;
   }
   if (ord.length) {
     G.tacMode = 'ordnance'; G.tacKind = 'ordnance'; G.tacOrdIdx = 0;
     G.tacTarget = ord[0]; G.camTac = ord[0];
-    setBtn(`ordnance 1/${ord.length}`);
     return;
   }
-  clearTac(); setBtn('fleet');
+  clearTac();
   msg('No jets or ordnance airborne — launch a flight first');
 }
 // v1.3.0 (E): detonation hold (Hurricane TacticalCameraSystem
@@ -1155,7 +1165,6 @@ function noteDetonation(x, y, z, kind) {
   }
   G.tacHoldPos = { x, y, z };
   G.tacHoldUntil = G.time + 2.5;
-  $('btnCam').textContent = '📷 Impact hold [C]';
 }
 function tacTargetValid() {
   const t = G.tacTarget;
@@ -1241,16 +1250,12 @@ function carrierRowHTML(c, selectable) {
     <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
   </div>`;
 }
-// v1.7.5: Smoke button state — ON while the selected carrier's screen
-// is deployed, dimmed while cooling down.
-function syncSmokeBtn() {
-  const el = $('btnSmoke');
-  if (!el) return;
-  const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
-  if (!carrier) { el.classList.remove('on'); el.style.opacity = ''; return; }
-  el.classList.toggle('on', !!carrier.smoke.deployed);
-  el.style.opacity = carrier.smoke.coolT > 0 && !carrier.smoke.deployed ? '0.45' : '';
-}
+// v1.9.1: the Smoke button is gone with the Air Ops panel (Nicholas:
+// drop the panel's non-air controls with it). The player can no
+// longer lay a smokescreen by hand — enemy ships still lay their own
+// automatically when badly hurt (carrier.js smoke-state update), and
+// the carrier.deploySmoke() method stays for that path. Noted in the
+// build report as the one player action with no remaining control.
 function renderFleetPanels() {
   // v1.1.0: Hurricane v11.16 — the enemy roster panel is gone; enemies are
   // tracked on the minimap (red triangles) and designated by tapping one
@@ -1281,7 +1286,7 @@ function renderFleetPanels() {
         return;
       }
       if (c.side === 'player') switchShip(c);
-      else { G.targetCarrier = c; G.targetMode = 'designated'; $('btnTarget').textContent = '🎯 ' + c.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E'); msg('Target designated: ' + c.name); }
+      else { G.targetCarrier = c; G.targetMode = 'designated'; msg('Target designated: ' + c.name); }
     });
   });
 }
@@ -1337,16 +1342,10 @@ function updateStatus() {
       tick.style.top = `calc(50% + ${((0.5 - ht) * travel).toFixed(1)}px)`;
     }
   }
-  // v1.7.0 weapons: Air Ops gun status for the selected carrier
-  // (status-only — the guns are automatic, player and AI alike).
-  const aoGuns = $('aoGuns');
-  if (aoGuns) {
-    if (!s.guns) aoGuns.textContent = '';
-    else {
-      const gs = s.guns.status();
-      aoGuns.textContent = `🎯 Railgun ${gs.railgun} · 🚀 Rocket ${gs.rocket}`;
-    }
-  }
+  // v1.9.1: the Railgun/Rocket status readout is gone with the Air
+  // Ops panel (Nicholas: drop the panel's non-air controls with it).
+  // The guns stay automatic; the player loses the only reload-timer
+  // readout. Noted in the build report.
 }
 
 // ---------- Minimap / tactical radar (v1.3.0, F) ----------
@@ -1497,27 +1496,10 @@ function currentTarget() {
   if (G.targetMode === 'designated' && G.targetCarrier && G.targetCarrier.alive) return G.targetCarrier;
   return nearestEnemyCarrier(G.selected || G.playerFleet.find(c => c.alive) || G.playerFleet[0]);
 }
-function launchPlayer(loadout) {
-  const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
-  if (!carrier) { msg('No live carrier to launch from'); return; }
-  const tgt = currentTarget();
-  if (!tgt) { msg('No enemy carrier left to strike'); return; }
-  const ok = carrier.wing.launch(loadout, tgt, makeCtx());
-  msg(ok === true ? `${carrier.name} launching ${loadout === 'asm' ? 'ASM' : 'bomb'} flight at ${tgt.name}`
-    : ok === 'queued' ? `${carrier.name}: catapult busy — flight QUEUED, launches when the first flight is clear`
-    : `${carrier.name}: cannot launch (deck busy / wing exhausted / deck damaged)`);
-  renderFleetPanels();
-}
-// v1.4.0 (item 5) CAP: the Air Ops button follows the selected
-// carrier's wing — ON while that wing has a standing patrol ordered.
-function syncCapBtn() {
-  const el = $('btnCap');
-  if (!el) return;
-  const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
-  const on = !!(carrier && carrier.wing && carrier.wing.capOn);
-  el.textContent = on ? '🛡 CAP patrol: ON (tap to stand down)' : '🛡 Launch CAP patrol';
-  el.classList.toggle('on', on);
-}
+// v1.9.1 (automatic air ops): the manual launch path (launchPlayer)
+// and the CAP button sync (syncCapBtn) are gone with the Air Ops
+// panel. Strikes are launched by the player director (below), CAP by
+// autoAirOps — no player input for air ops.
 // ---------- v1.4.0 (item 3) enemy AI director ----------
 // Replaces the v1 launch timer + nearest-target + beeline. Three parts:
 //   (1) tactical target selection — score by damage, crippled lift,
@@ -1678,6 +1660,189 @@ function enemyDirector(dt) {
     if (done || G.time > D.waveStartedAt + aliveE.length * dsk.stagger + 10) {
       if (D.waveLaunched >= 2) D.stats.coordinatedWaves++;
       D.waveActive = false;
+    }
+  }
+}
+// ---------- v1.9.1 (automatic air ops): player director ----------
+// The mirror of the enemy director above, for the player's carriers:
+// the same focus / assignments / coordinated-wave system, scoring
+// ENEMY carriers from a player carrier. The only asymmetry is the
+// flagship premium: the enemy director prefers the player's selected
+// (flagship) carrier; the player director prefers the enemy flagship
+// (G.enemyFlag, the role that moves when it dies). Same skill
+// parameters, same wave shape, same alternating bomb/ASM loadouts.
+// Strike lanes are set for player wings the same way (they were 0
+// before — player wings never had a director — so flights from
+// different player carriers shared transit lines; now each carrier
+// gets its own climb-out lane / ingress altitude step).
+function playerDirectorScoreTarget(tgt, from, noise) {
+  let s = 40;
+  s += (1 - tgt.hpFrac) * 70; // damaged first
+  s += (1 - tgt.liftFrac) * 30; // crippled lift
+  if (tgt.fires.length) s += 15;
+  if (!tgt.canLaunch) s += 10; // deck too damaged to strike back
+  if (tgt === G.enemyFlag) s += 8; // enemy flagship premium — small, not dominant
+  let allyD = 1e9;
+  for (const e of G.enemyFleet) {
+    if (e !== tgt && e.alive) allyD = Math.min(allyD, Math.hypot(e.x - tgt.x, e.z - tgt.z));
+  }
+  if (allyD > 700) s += 15; // isolated — no mutual AD cover
+  const d = Math.hypot(tgt.x - from.x, tgt.z - from.z);
+  s -= d * 0.018;
+  if (G.playerDirector.focus === tgt) s += 20; // stickiness
+  s += (Math.random() - 0.5) * 2 * noise;
+  return s;
+}
+function playerDirectorBestTarget(from, exclude) {
+  const noise = SKILLS[G.skill].aimErr;
+  let best = null, bs = -1e18;
+  for (const e of G.enemyFleet) {
+    if (!e.alive || e === exclude) continue;
+    const s = playerDirectorScoreTarget(e, from, noise);
+    if (s > bs) { bs = s; best = e; }
+  }
+  return best;
+}
+function playerDirectorEvaluate(now) {
+  const D = G.playerDirector;
+  const aliveP = G.playerFleet.filter(c => c.alive);
+  const aliveE = G.enemyFleet.filter(c => c.alive);
+  if (!aliveP.length || !aliveE.length) return;
+  aliveP.forEach((c, i) => {
+    if (c.wing && !c.wing._directorLaneSet) {
+      c.wing._directorLaneSet = true;
+      c.wing.strikeLaneOffset = ((i % 8) - 3.5) * 120;
+      c.wing.strikeAltOffset = (i % 8) * 45;
+    }
+    if (!D.circleDir.has(c.id)) D.circleDir.set(c.id, i % 2 === 0 ? 1 : -1);
+  });
+  if (now < D.reevalAt) return;
+  const dsk = DIRECTOR_SKILL[G.skill] || DIRECTOR_SKILL.veteran;
+  D.reevalAt = now + dsk.reevalS;
+  const flag = aliveP[0];
+  if (!D.focus || !D.focus.alive || now >= D.focusUntil || aliveE.length === 1) {
+    const prev = D.focus ? D.focus.name : null;
+    D.focus = playerDirectorBestTarget(flag, null) || aliveE[0];
+    D.focusUntil = now + dsk.focusS;
+    D.focusCycle++;
+    if (D.focus && D.focus.name !== prev) {
+      D.log.push({ t: +G.time.toFixed(1), kind: 'focus', target: D.focus.name, until: +D.focusUntil.toFixed(1) });
+      if (D.log.length > 200) D.log.shift();
+    }
+  }
+  const n = aliveP.length;
+  const focusCount = Math.max(1, Math.ceil(n * 0.75));
+  const rot = D.focusCycle % Math.max(1, n);
+  const ordered = aliveP.slice(rot).concat(aliveP.slice(0, rot));
+  D.assignments.clear();
+  ordered.forEach((c, i) => {
+    if (i < focusCount) D.assignments.set(c.id, D.focus);
+    else D.assignments.set(c.id, playerDirectorBestTarget(c, D.focus) || D.focus);
+  });
+}
+function playerDirectorReset() {
+  const D = G.playerDirector;
+  D.focus = null; D.focusUntil = 0; D.focusCycle = 0; D.reevalAt = 0;
+  D.assignments.clear(); D.circleDir.clear();
+  D.nextWaveAt = G.time + 5; // first strike early, not at t=0
+  D.waveId = 0; D.waveActive = false; D.waveStartedAt = 0;
+  D.waveInterval = 0; D.waveAttempted = new Set(); D.waveLaunched = 0;
+  D.log = []; D.stats = { waves: 0, launches: 0, coordinatedWaves: 0 };
+}
+function playerDirector(dt) {
+  const D = G.playerDirector;
+  const aliveP = G.playerFleet.filter(c => c.alive && c.wing);
+  const aliveE = G.enemyFleet.filter(c => c.alive);
+  if (!aliveP.length || !aliveE.length) { D.waveActive = false; return; }
+  playerDirectorEvaluate(G.time);
+  const sk = SKILLS[G.skill];
+  const dsk = DIRECTOR_SKILL[G.skill] || DIRECTOR_SKILL.veteran;
+  if (!D.waveActive && G.time >= D.nextWaveAt) {
+    D.waveActive = true;
+    D.waveId++;
+    D.waveStartedAt = G.time;
+    D.waveInterval = sk.launchInterval * (0.9 + Math.random() * 0.2);
+    D.nextWaveAt = G.time + D.waveInterval;
+    D.waveAttempted = new Set();
+    D.waveLaunched = 0;
+    D.stats.waves++;
+    D.log.push({ t: +G.time.toFixed(1), kind: 'wave', wave: D.waveId, target: D.focus ? D.focus.name : null, interval: +D.waveInterval.toFixed(1), nextWaveAt: +D.nextWaveAt.toFixed(1) });
+    if (D.log.length > 200) D.log.shift();
+  }
+  if (D.waveActive) {
+    aliveP.forEach((p, i) => {
+      if (D.waveAttempted.has(p.id)) return;
+      if (G.time < D.waveStartedAt + i * dsk.stagger) return;
+      D.waveAttempted.add(p.id);
+      let tgt = D.assignments.get(p.id);
+      if (!tgt || !tgt.alive) tgt = playerDirectorBestTarget(p, null) || D.focus;
+      if (!tgt || !tgt.alive) return;
+      const loadout = (G.playerLoadout.get(p.id) || 'bomb') === 'bomb' ? 'asm' : 'bomb';
+      G.playerLoadout.set(p.id, loadout);
+      const ok = p.wing.launch(loadout, tgt, makeCtx());
+      if (ok === true || ok === 'queued') {
+        D.waveLaunched++;
+        D.stats.launches++;
+        D.log.push({ t: +G.time.toFixed(1), kind: 'launch', wave: D.waveId, carrier: p.name, target: tgt.name, loadout, queued: ok === 'queued' });
+        if (D.log.length > 200) D.log.shift();
+      }
+    });
+    const done = aliveP.every(p => D.waveAttempted.has(p.id));
+    if (done || G.time > D.waveStartedAt + aliveP.length * dsk.stagger + 10) {
+      if (D.waveLaunched >= 2) D.stats.coordinatedWaves++;
+      D.waveActive = false;
+    }
+  }
+}
+// ---------- v1.9.1 (automatic air ops): unified wing manager ----------
+// Runs every frame. Three jobs, for BOTH fleets — no player input:
+//   (1) CAP: every live carrier that can launch keeps a standing
+//       patrol (wing.capOn = true); the wing's own update() does the
+//       launch + relief rotation. A carrier that cannot launch, or
+//       whose wing is exhausted, stands its patrol down. Before
+//       v1.9.1 CAP was player-only and manual (a button toggle), and
+//       the enemy director never ordered it — now both sides fly it.
+//       Note the accepted CAP trade-off (v1.6.8): CAP jets mostly die
+//       on station to AD, so auto-CAP burns jets on both sides; the
+//       enemy's strike volume drops as its jets are spent on patrols.
+//   (2) Strikes: the player director above (the enemy director runs
+//       as before, beside it).
+//   (3) Recalls: a carrier leaving 'alive' recalls its wing once
+//       (squadrons RTB / divert to a sister carrier — squadron
+//       .recall() is a no-op for deckReady/rearm, but it RESETS the
+//       RTB timer (t = 0) for a squadron already RTB, so the recall
+//       must fire once per death, not every frame — hence the
+//       _autoRecallDead flag, cleared when she is 'alive' again, so
+//       an S6 climb-out re-arms it). When a side has no live foes
+//       left, its live carriers recall once for the round
+//       (G.autoRecallNoFoe) — the strike flights have nothing left
+//       to hit.
+function autoAirOps(dt) {
+  // (2) player strikes.
+  playerDirector(dt);
+  const allCarriers = G.playerFleet.concat(G.enemyFleet);
+  for (const c of allCarriers) {
+    if (!c.wing) continue;
+    // (1) CAP policy.
+    c.wing.capOn = !!(c.alive && c.canLaunch && c.wing.remaining > 0);
+    // (3a) recall on leaving 'alive'.
+    if (c.state === 'alive') {
+      c.wing._autoRecallDead = false;
+    } else if (!c.wing._autoRecallDead) {
+      c.wing.recallAll();
+      c.wing._autoRecallDead = true;
+    }
+  }
+  // (3b) recall when a side has no live foes left.
+  if (!G.autoRecallNoFoe) {
+    const pAlive = G.playerFleet.some(c => c.alive);
+    const eAlive = G.enemyFleet.some(c => c.alive);
+    if (pAlive && !eAlive) {
+      for (const c of G.playerFleet) if (c.alive && c.wing) c.wing.recallAll();
+      G.autoRecallNoFoe = true;
+    } else if (eAlive && !pAlive) {
+      for (const c of G.enemyFleet) if (c.alive && c.wing) c.wing.recallAll();
+      G.autoRecallNoFoe = true;
     }
   }
 }
@@ -2343,7 +2508,6 @@ function bindInput() {
     }
     if (best && bd < 60) { // v1.4.0 (item 7, touch spec §4.2/§6): designation radius 30 -> 60 canvas units ≈ 23 display px ≈ 6 mm — the old 3 mm radius was smaller than a fingertip, so taps on an enemy triangle missed and dropped a waypoint instead. Waypoint taps (open ocean) use the else-branch and are unaffected.
       G.targetCarrier = best; G.targetMode = 'designated';
-      $('btnTarget').textContent = '🎯 ' + best.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
       msg('Target designated: ' + best.name);
       return;
     }
@@ -2363,16 +2527,10 @@ function bindInput() {
     });
   };
   bindToggle('fleetToggle', 'fleetPanel');
-  bindToggle('aoToggle', 'airOpsPanel');
-  // v1.4.0 (item 7, touch spec §4.2): the 48 px Air Ops buttons
-  // make the dock tall enough to cover the minimap / top-bar pills
-  // on short screens (e.g. a 390 px-high landscape phone) — so on
-  // max-height:500px the Air Ops panel starts collapsed (tap ▸ to
-  // open it) instead of shrinking the buttons back down.
-  if (innerHeight <= 500) {
-    $('airOpsPanel').classList.add('collapsed');
-    $('aoToggle').textContent = '▸';
-  }
+  // v1.9.1 (automatic air ops): the Air Ops panel is gone — no
+  // aoToggle binding, no collapsed-start logic for it. The panel's
+  // non-air controls were dropped with it (00:18 decision) — see the
+  // note at the bindings below.
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b =>
     b.addEventListener('click', () => { setTelegraph(+b.dataset.idx); updateTeleBox(); }));
 
@@ -2399,49 +2557,19 @@ function bindInput() {
   });
   addEventListener('keyup', e => { G.keys[e.key] = false; });
 
-  $('btnLaunchBomb').addEventListener('click', () => launchPlayer('bomb'));
-  $('btnLaunchAsm').addEventListener('click', () => launchPlayer('asm'));
-  // v1.4.0 (item 5) CAP: toggles a standing patrol for the selected
-  // carrier's wing. On: the wing auto-launches a patrol flight and
-  // keeps one up (relief rotation through trap/rearm). Off: the patrol
-  // flight is recalled and no relief launches. One wing = one CAP
-  // flight; the other squadron stays free for strikes.
-  $('btnCap').addEventListener('click', () => {
-    const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
-    if (!carrier || !carrier.wing) { msg('No live carrier to order CAP from'); return; }
-    const wing = carrier.wing;
-    wing.capOn = !wing.capOn;
-    if (!wing.capOn) wing.recallCAP();
-    msg(wing.capOn
-      ? `${carrier.name}: CAP patrol ordered — a flight will stand patrol over the fleet`
-      : `${carrier.name}: CAP stood down — patrol flight recalled`);
-    syncCapBtn(); renderFleetPanels();
-  });
-  $('btnRecall').addEventListener('click', () => { for (const c of G.playerFleet) if (c.wing) c.wing.recallAll(); msg('Wings recalled'); });
-  // v1.7.5: deploy the selected carrier's smokescreen (25 s screen,
-  // 60 s cooldown — see carrier.deploySmoke). Visual/state only: it
-  // does not block targeting. Enemy ships lay their own automatically
-  // when badly hurt (carrier.js smoke-state update).
-  $('btnSmoke').addEventListener('click', () => {
-    const carrier = G.selected && G.selected.alive ? G.selected : G.playerFleet.find(c => c.alive);
-    if (!carrier) { msg('No live carrier to lay smoke from'); return; }
-    if (carrier.deploySmoke()) { syncSmokeBtn(); renderFleetPanels(); }
-  });
-  $('btnTarget').addEventListener('click', () => {
-    if (G.targetMode === 'nearest') {
-      const alive = G.enemyFleet.filter(c => c.alive);
-      if (alive.length) { G.targetMode = 'designated'; G.targetCarrier = alive[0]; $('btnTarget').textContent = '🎯 ' + alive[0].name.replace('SHIELD-', 'S').replace('ENEMY-', 'E'); }
-    } else {
-      const alive = G.enemyFleet.filter(c => c.alive);
-      const i = alive.indexOf(G.targetCarrier);
-      const next = alive[(i + 1) % alive.length];
-      if (next) { G.targetCarrier = next; $('btnTarget').textContent = '🎯 ' + next.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E'); }
-      else { G.targetMode = 'nearest'; $('btnTarget').textContent = '🎯 Nearest'; }
-    }
-  });
-  $('btnCam').addEventListener('click', cycleTactical);
-  $('btnAltUp').addEventListener('click', () => adjustAlt(25));
-  $('btnAltDn').addEventListener('click', () => adjustAlt(-25));
+  // v1.9.1 (automatic air ops): the four air-ops buttons (Bombs,
+  // ASM, CAP, Recall) are gone with the Air Ops panel. Strikes, CAP
+  // and recalls are managed by autoAirOps for both fleets — see the
+  // player director above.
+  // v1.9.1 (00:18 decision): the panel's non-air controls are dropped
+  // WITH the panel — nothing is relocated. Smoke (no remaining
+  // player control — enemy ships still lay their own automatically),
+  // Nearest/target-cycle (clicking a carrier or minimap triangle
+  // still designates a target; the cycle button is gone), Fleet [C]
+  // (tactical camera is on the C key), altitude (Q/E keys),
+  // Railgun/Rocket status (no remaining readout). The guard in the
+  // brief is answered in the build report §11: the only player
+  // action with no remaining control is laying smoke by hand.
   $('teleUp').addEventListener('click', () => setTelegraph(G.telegraphIdx - 1));
   $('teleDn').addEventListener('click', () => setTelegraph(G.telegraphIdx + 1));
   $('modeBtn').addEventListener('click', () => {
@@ -2529,7 +2657,6 @@ function resetCamera() {
   G.camPan = { x: 0, y: 0 }; G.camTac = null; G.camTacIdx = 0; G.camFollow = G.selected;
   G.tacMode = null; G.tacKind = null; G.tacTarget = null; G.tacHoldPos = null; G.tacJetsIdx = -1; G.tacOrdIdx = -1;
   G.camSpectate = null; // v1.2.0: R also ends a spectate follow (Hurricane v11.15)
-  $('btnCam').textContent = '📷 Fleet [C]';
 }
 // v1.4.0 (item 7, touch spec §2/§8): apply the rudder stick mode.
 // 'float' shows the ghost ring at G.joyGhost (last used centre, or
@@ -2594,7 +2721,7 @@ function clickPick(cx, cy) {
       }
       G.camFollow = c;
       if (c.side === 'player') switchShip(c);
-      else { G.targetCarrier = c; G.targetMode = 'designated'; $('btnTarget').textContent = '🎯 ' + c.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E'); }
+      else { G.targetCarrier = c; G.targetMode = 'designated'; }
       msg('Following ' + c.name + (c.state === 'sinking' || c.state === 'falling' ? ' — she is going down' : ''));
     }
   }
@@ -2791,6 +2918,8 @@ async function startGame() {
   // carried over from the attract scene or a previous round.
   if (G.wreckage) G.wreckage.clear();
   directorReset(); // v1.4.0 (item 3): fresh focus, assignments and wave clock
+  playerDirectorReset(); // v1.9.1 (automatic air ops): fresh player focus, assignments and wave clock
+  G.autoRecallNoFoe = false; // v1.9.1: the no-foes recall re-arms each round
   G.selected = G.playerFleet[0];
   G.camFollow = G.selected;
   // v1.9.0: the default throttle is the FLAGSHIP's hover. (Before
@@ -2830,7 +2959,7 @@ async function startGame() {
   if (params.get('autostart') === '1' && G.enemyAI === 'auto') { /* enemy director runs anyway */ }
   if (!G._loopStarted) { G._loopStarted = true; requestAnimationFrame(loop); }
   // HUD refresh
-  setInterval(() => { if (G.started) { renderFleetPanels(); updateStatus(); updateTeleBox(); syncCapBtn(); syncSmokeBtn(); } }, 500);
+  setInterval(() => { if (G.started) { renderFleetPanels(); updateStatus(); updateTeleBox(); } }, 500);
 }
 
 let lastT = performance.now();
@@ -2874,6 +3003,7 @@ function stepSim(dt) {
   // v1.3.0 (A): air defence on both sides.
   if (G.airDefense) G.airDefense.update(dt, ctx, G);
   enemyDirector(dt);
+  autoAirOps(dt); // v1.9.1: player strikes + CAP + recalls, both fleets
   updateWeatherProgression(dt);
   updateFreakWave(dt, ctx);
   updateLightning(dt);

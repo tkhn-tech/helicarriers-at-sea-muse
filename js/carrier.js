@@ -227,6 +227,24 @@ export const DETONATION_FLOATING_GATE = 1.8;
 // 0.05 rad/s settle ease.
 export const BED_MAX_M = 20;
 export const BED_RATE_M_S = 0.5;
+// v1.9.1 (rest attitude): a wrecked ship or piece never settles
+// steeply tilted — Nicholas, 2026-12-09. The v1.8.1 rest target was
+// the least-squares seabed plane under the piece's footprint, which
+// is right on gentle ground but on the v1.8.2 extreme seabed a piece
+// can land on a 22-41 deg mountainside and follow the fit there
+// forever (faceDot 0.9999, tilt constant over 180 game-s — probed
+// v191-rest: a 143 m segment at 40.8 deg, four turrets at 22-41 deg,
+// all 'rested'). REST_SLOPE_CAP is the steepest rest plane a wreck
+// follows: 10 deg from level — inside the v1.7.4 "flat" standard
+// (axis-from-vertical median ~7.6 deg). Steeper ground is levelled
+// against (the target normal is rotated back toward world-up to the
+// cap) and the wreck slides slowly down-slope until the ground under
+// her is within the cap, instead of bridging over it: a level 190 m
+// section on a 40 deg slope would otherwise stand ~120 m in the air
+// at her uphill end. REST_SLIDE_MAX_M_S is the creep speed — slow
+// and heavy, proportional to the excess slope.
+export const REST_SLOPE_CAP = 10 * Math.PI / 180;
+export const REST_SLIDE_MAX_M_S = 5;
 // v1.8.2 (draft / waterline): a whole carrier that reaches the surface
 // gently floats at her DRAFT — hull partially submerged — instead of
 // perching on her keel (the v1.8.2 draft2 probe: during the whole
@@ -2948,6 +2966,22 @@ export class BreakupPiece {
       const sl = floorSlope(this.group.position.x, this.group.position.z);
       up = _settleVB.set(-sl.gx, 1, -sl.gz).normalize();
     }
+    // v1.9.1 (rest attitude): cap the rest-plane slope at
+    // REST_SLOPE_CAP and slide down-slope while over it (see the
+    // constant). The uncapped fit is kept for the slide direction:
+    // the plane normal's horizontal part points uphill, so downhill
+    // is its negation. No slide on a support — a piece resting on a
+    // wreck stays on the wreck (the support, not the seabed, is her
+    // ground; sliding her off it would drop her through the wreck).
+    let slideX = 0, slideZ = 0, slideSpeed = 0;
+    const slopeAng = Math.acos(Math.min(1, Math.max(-1, up.y)));
+    if (slopeAng > REST_SLOPE_CAP) {
+      const hl = Math.hypot(up.x, up.z);
+      if (hl > 1e-6) { slideX = -up.x / hl; slideZ = -up.z / hl; }
+      const s = (slopeAng - REST_SLOPE_CAP) / slopeAng;
+      up.lerp(_settleYAxis, s).normalize();
+      slideSpeed = Math.min(REST_SLIDE_MAX_M_S, Math.max(0.5, (slopeAng - REST_SLOPE_CAP) * 8));
+    }
     this.group.updateWorldMatrix(true, false);
     const q = this.group.quaternion;
     const aW = _settleVC.copy(axis).applyQuaternion(q);
@@ -2970,6 +3004,16 @@ export class BreakupPiece {
       _settleQB.copy(_settleQA).multiply(q);
       const angle = q.angleTo(_settleQB);
       if (angle >= 1e-6) q.slerp(_settleQB, Math.min(1, (0.05 * dt) / angle));
+    }
+    // v1.9.1 (rest attitude): slide down-slope while the uncapped
+    // ground is over the cap. The y re-snap in the rested branch
+    // (which runs after this) keeps the lowest point on the floor as
+    // the piece descends, so she creeps down the mountainside
+    // instead of bridging over it. Stops when the ground under her
+    // is within the cap. Not on a support (see above).
+    if ((slideX !== 0 || slideZ !== 0) && !(this._supportTop !== undefined && this._supportTop > -1e8)) {
+      this.group.position.x += slideX * slideSpeed * dt;
+      this.group.position.z += slideZ * slideSpeed * dt;
     }
     // v1.8.1 (ridge bridging): steer the heading toward the
     // flattest orientation for the footprint.
@@ -4173,7 +4217,7 @@ export class Helicarrier {
         t.hp = Math.max(0, t.hp - amount);
         if (t.hp <= 0) {
           t.dead = true;
-          this._killTurretVisual(ti);
+          this._killTurretVisual(ti, ctx);
           ctx.msg(`${this.name}: turret ${ti + 1} destroyed — main battery silenced`);
         }
       }
@@ -4484,6 +4528,11 @@ export class Helicarrier {
       ctx.vfx.splash(this.x, seaH, this.z, impactSpeed);
       // White slam ring racing outward + spray sheet up the hull side.
       ctx.vfx.slamSheet(this.x, seaH, this.z, this.heading, CARRIER_LEN, slamBranch === 'side' ? Math.sign(rollW) : 0);
+      // v1.9.1: STEAM — a burning ship hitting the water throws a
+      // white steam cloud off the hull (visual only; the fires
+      // themselves are quenched by the waterline rule in the fire
+      // loop once the hull is under).
+      if (this.fires.length) ctx.vfx.steamBurst(this.x, seaH, this.z);
       ctx.msg(`${this.name} hit the sea at ${impactSpeed.toFixed(0)} m/s — ${outcome === 'intact' ? 'staying intact' : outcome === 'partial' ? 'breaking apart' : 'shattering'} (${slamBranch} entry)`);
       if (outcome !== 'intact') {
         const fwd = { x: Math.sin(this.heading), z: -Math.cos(this.heading) };
@@ -5222,7 +5271,14 @@ export class Helicarrier {
   // never vanishing. The barrels stay (a dead turret is still a
   // physical part of the ship, and its assembly piece carries them
   // when she breaks up).
-  _killTurretVisual(ti) {
+  // v1.9.1: a turret death is also a FIRE BEAT — an orange burst, a
+  // dark smoke puff and a scorch on the roof at the moment she dies.
+  // Turrets still never IGNITE (that needs a mechanics change —
+  // flagged in the v1.9.1 report, not built); this is a one-shot
+  // death effect, visual only, no state change. Roof height is
+  // barrelY + 2.8 (measured: T1 5.8 / T2 11.8 / T3 11.4 / T4 17.4
+  // local Y).
+  _killTurretVisual(ti, ctx) {
     const st = HB_TURRET_STATIONS[ti];
     if (!st) return;
     const husk = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.95, metalness: 0.2 });
@@ -5232,6 +5288,14 @@ export class Helicarrier {
         o.visible = true;
       }
     });
+    if (ctx && ctx.vfx) {
+      const wp = this.localPoint(0, st.barrelY + 2.8, st.z);
+      ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.6, 0.2], 10, 6, true);
+      ctx.vfx.spawnSprite(wp.x, wp.y + 2, wp.z, 0.4, 14, 14, 1.0, 0xff8c2e, 0.9, true, 'fire');
+      const sm = ctx.vfx.spawnSprite(wp.x, wp.y + 6, wp.z, 3.0, 12, 12, 0.5, 0x141414, 0.55, false, 'smoke');
+      sm.vy = 3;
+      ctx.vfx.addScorch(this.group, 0, st.barrelY + 2.9, st.z, 14);
+    }
   }
   // v1.6.0 D3: a pod destroyed by damage/fire leaves a scorched husk —
   // the fan and duct stay visible, darkened, rotor winding down —
@@ -6645,6 +6709,25 @@ export class Helicarrier {
     }
     return minOff;
   }
+  // v1.9.1 (sunk rule): the highest box-corner offset at the live
+  // attitude — the mirror of boxMinOff. The box top (+34 m, island /
+  // mast top at level attitude) is the ship's highest point for the
+  // point-of-no-return test: when y + boxMaxOff() passes below the
+  // local sea surface she is fully submerged. The real mast tip sits
+  // ~+25 m, inside the +34 m box, so the test is conservative by
+  // ~9 m — she is declared sunk a little after her mast tip goes
+  // under, not before. The battleship's tower top is ~+24 m, so her
+  // box-top test is conservative by ~10 m in the same direction.
+  boxMaxOff() {
+    this.group.updateWorldMatrix(true, false);
+    const m = this.group.matrixWorld.elements;
+    let maxOff = -Infinity;
+    for (const x of [-42, 42]) for (const y of [-34, 34]) for (const z of [-166, 166]) {
+      const off = m[1] * x + m[5] * y + m[9] * z;
+      if (off > maxOff) maxOff = off;
+    }
+    return maxOff;
+  }
   // v1.8.2 (contact): the VISUAL hull-bottom offset at one
   // carrier-local (lx, lz) — the rotated heightfield value there, or
   // null when the field has no hull there. Same single-point lookup
@@ -6889,12 +6972,36 @@ export class Helicarrier {
       // Rotors stay stopped: this returns before the spool loop below.
       if (Math.abs(this.roll) < 1.05) {
         const sl = floorSlope(this.x, this.z);
-        const rollErr = Math.atan(sl.gx) - this.roll;
+        // v1.9.1 (rest attitude): cap the floor-slope target at
+        // REST_SLOPE_CAP — same rule as the pieces (see
+        // _settleRestAttitude): a wrecked ship never settles steeply
+        // tilted. The capsize exception above is unchanged (a
+        // capsized hull stays on her flank by design).
+        const rollTarget = Math.max(-REST_SLOPE_CAP, Math.min(REST_SLOPE_CAP, Math.atan(sl.gx)));
+        const pitchTarget = Math.max(-REST_SLOPE_CAP, Math.min(REST_SLOPE_CAP, -Math.atan(sl.gz)));
+        const rollErr = rollTarget - this.roll;
         this.roll += Math.max(-0.05 * dt, Math.min(0.05 * dt, rollErr));
-        const pitchErr = (-Math.atan(sl.gz)) - this.pitch;
+        const pitchErr = pitchTarget - this.pitch;
         this.pitch += Math.max(-0.05 * dt, Math.min(0.05 * dt, pitchErr));
         this.group.rotation.set(this.pitch, -this.heading, this.roll);
-        this.y = Math.max(this._floorRestY(), this._supportRestY());
+        const _flRest = this._floorRestY(), _spRest = this._supportRestY();
+        // v1.9.1 (rest attitude): slide down-slope while the ground
+        // is over the cap, as the pieces do — a level 333 m hull on
+        // a 40 deg slope would otherwise bridge ~200 m in the air at
+        // her uphill end. Not on a support (the support top, not the
+        // seabed, is her ground there).
+        const _slopeAng = Math.acos(Math.min(1, Math.max(-1, 1 / Math.sqrt(1 + sl.gx * sl.gx + sl.gz * sl.gz))));
+        const _gl = Math.hypot(sl.gx, sl.gz);
+        if (_slopeAng > REST_SLOPE_CAP && _gl > 1e-6 && _spRest <= _flRest) {
+          const _sp = Math.min(REST_SLIDE_MAX_M_S, Math.max(0.5, (_slopeAng - REST_SLOPE_CAP) * 8));
+          this.x += (sl.gx / _gl) * _sp * dt;
+          this.z += (sl.gz / _gl) * _sp * dt;
+          this.group.position.x = this.x;
+          this.group.position.z = this.z;
+          this.y = Math.max(this._floorRestY(), this._supportRestY());
+        } else {
+          this.y = Math.max(_flRest, _spRest);
+        }
         this.group.position.y = this.y;
       }
       return;
@@ -7069,6 +7176,25 @@ export class Helicarrier {
         const vent = Math.abs(this.list) > 0.08
           ? this.deckPoint((f.frontLx !== undefined ? f.frontLx : f.lx) + Math.sign(this.list) * 20, f.frontLz !== undefined ? f.frontLz : f.lz)
           : wp;
+        // v1.9.1: per-zone fire ORIGIN height — a bridge fire at deck
+        // level is buried inside the island/tower (v1.7.5 audit:
+        // bridge fires "partly occluded by the island"). The origin
+        // lifts to the structure that is actually burning: the heli
+        // island bridge windows sit ~+20 m above the deck (mast
+        // surface 25.5 at (20.5, 87)), the BB tower bridge ~+14 m
+        // (tower spans −4.2..23.6). Turret roofs are tabled for the
+        // day turret fires exist — T1 5.8 / T2 11.8 / T3 11.4 / T4
+        // 17.4 local Y — because turret ignition needs a mechanics
+        // change (flagged in the v1.9.1 report, not built).
+        const originLift = f.zone === 'bridge' ? (this.shipType === 'helibattleship' ? 14 : 20) : 0;
+        wp.y += originLift;
+        if (vent !== wp) vent.y += originLift; // vent IS wp when she flies level — lift once, not twice
+        // v1.9.1: WATERLINE QUENCH — a fire whose origin is below the
+        // sea surface throws no flames, embers or smoke (the hull is
+        // in the water; the fire is drowned). HP drain and spread
+        // above are untouched — mechanics, not visuals.
+        const quenched = !!ctx.sea && wp.y < ctx.sea.waveHeight(wp.x, wp.z, ctx.time);
+        if (!quenched) {
         const nFl = 3 + Math.floor(f.intensity * 6);
         const fc = f.zone === 'magazine' ? [1, 0.4, 0.15] : [1, 0.65, 0.2];
         for (let i = 0; i < nFl; i++) {
@@ -7102,10 +7228,17 @@ export class Helicarrier {
         // Widened to 0.5 x height (still a 2:1 column, not a blob) and
         // opacity 0.55 -> 0.7, core 0.18 -> 0.28 x height, so the
         // column reads at play distance.
-        const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(10, f.height * 0.5), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.7, true);
+        // v1.9.1: 'fire' (additive fireTex — the column GLOWS now),
+        // outer 0.5 -> 0.6 x height, opacity 0.7 -> 0.8, core
+        // 0.28 -> 0.32 x height, opacity 0.85 -> 0.9, plus a wide
+        // short BASE GLOW at the fire's foot, anchoring the column
+        // to the deck it burns on (before-frames: the column floated
+        // above the deck, unanchored).
+        const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(10, f.height * 0.6), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.8, true, 'fire');
         colSpr.vy = 2;
-        const coreSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.4, wp.z, 0.35, Math.max(6, f.height * 0.28), f.height * 0.75, 0.5, 0xffd27a, 0.85, true);
+        const coreSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.4, wp.z, 0.35, Math.max(6, f.height * 0.32), f.height * 0.75, 0.5, 0xffd27a, 0.9, true, 'fire');
         coreSpr.vy = 2.5;
+        const baseSpr = ctx.vfx.spawnSprite(wp.x, wp.y + 1.5, wp.z, 0.3, Math.max(12, f.height * 0.9), Math.max(4, f.height * 0.3), 0.5, 0xff6a1e, 0.7, true, 'fire');
         // Hot fires throw embers; reactor/magazine fires throw more.
         if (f.intensity > 0.7) {
           for (let i = 0; i < Math.round(2 * visScale); i++) {
@@ -7125,14 +7258,26 @@ export class Helicarrier {
         // A level-flying burning ship still smokes (damage feedback);
         // a descending or breaking-up one vents nothing. Flames,
         // embers and HP drain are untouched.
-        if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1) {
+        // v1.9.1: FIRE FIRST, SMOKE AFTER (AF grammar). The old smoke
+        // spawned at deck level + 8 m — INSIDE the flame column — so
+        // the dark puff buried the fire it was meant to follow (the
+        // heavy before-frames: the ship reads as a black smudge with
+        // the fire hidden inside it). Smoke now starts ABOVE the
+        // column top (vent + 0.9 × height), smaller at birth, rising
+        // faster and living longer, so it grows into a column clear
+        // of the flame — and it fires every OTHER tick, halving the
+        // smoke sprite count (each puff lives 4.5 s, so ~15 live per
+        // fire instead of ~23, inside the pool with room to spare).
+        f.smokeTick = (f.smokeTick || 0) + 1;
+        if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1 && f.smokeTick % 2 === 0) {
           const smokeCol = f.zone === 'reactor' ? 0xd8ecf2 : burnFrac > 0.5 ? 0x0a0a0a : (f.zone === 'magazine' ? 0x241812 : 0x141414);
-          const sm = ctx.vfx.spawnSprite(vent.x, vent.y + 8, vent.z, 3.5, (8 + f.intensity * 4 + burnFrac * 6) * visScale, (8 + f.intensity * 4 + burnFrac * 6) * visScale, 0.5,
-            smokeCol, 0.6);
-          sm.vy = 3;
+          const sm = ctx.vfx.spawnSprite(vent.x, vent.y + f.height * 0.9, vent.z, 4.5, (6 + f.intensity * 3 + burnFrac * 4) * visScale, (6 + f.intensity * 3 + burnFrac * 4) * visScale, 0.65,
+            smokeCol, 0.5);
+          sm.vy = 4;
           sm.vx = -this.vx * 0.3; sm.vz = -this.vz * 0.3; // trail behind the motion
           this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
         }
+        } // !quenched
       }
       // Cook-off: a hot magazine/reactor fire throws secondary bursts
       // as it matures — visual only, no extra damage. Priority: a
@@ -7146,7 +7291,8 @@ export class Helicarrier {
             f.cookT = 3 + Math.random() * 3;
             const wp2 = this.deckPoint(f.lx, f.lz);
             ctx.vfx.burst(wp2.x, wp2.y + 4, wp2.z, 18, [1, 0.55, 0.15], 9, 5, true);
-            ctx.vfx.spawnSprite(wp2.x, wp2.y + 4, wp2.z, 0.4, 12 * (CARRIER_LEN / 42), 12 * (CARRIER_LEN / 42), 3, 0xff8c2e, 0.9, true);
+            // v1.9.1: 'fire' (additive fireTex), capped growth (was 3/s).
+            ctx.vfx.spawnSprite(wp2.x, wp2.y + 4, wp2.z, 0.4, 12 * (CARRIER_LEN / 42), 12 * (CARRIER_LEN / 42), 1.0, 0xff8c2e, 0.9, true, 'fire');
             if (ctx.audio) ctx.audio.boom(false);
           }
         }
@@ -7855,6 +8001,28 @@ export class Helicarrier {
       else this._liftSpool += (liftTarget0 - this._liftSpool) * (1 - Math.exp(-dt * Math.max(this.liftFrac, 0.05) / this.spoolTau));
       const reactorAlive = !this.zones || !this.zones.reactor || this.zones.reactor.hp > 0;
       const liftOk = liftSteady >= 1.0 && reactorAlive;
+      // v1.9.1 (sunk rule): the point of no return is FULL
+      // SUBMERSION — the ship's highest point (box top, +34 m at
+      // level attitude — see boxMaxOff) passing below the local sea
+      // surface. Once she is fully under she is SUNK: she keeps
+      // sinking to the seabed and can never climb back out through
+      // the surface. The S6 surface recovery is preserved: a ship
+      // that lands gently and MAINTAINS FLOATING — top still above
+      // the surface, under power, lift >= 1.0x, live reactor — still
+      // climbs out. The old y > -60 entry gate is replaced by the
+      // submersion test (a ship with her top above the surface has
+      // y > -34, inside the old -60 window; a ship at y -43 whose
+      // top is 9 m under can no longer climb out, which is the
+      // defect Nicholas reported). The latch is revoked the substep
+      // she goes fully under, and the sink curve is re-anchored
+      // there, so a fast-entry ship that latches at the surface and
+      // plunges under before the climb arrests her still sinks.
+      // The test reads the instantaneous local wave height, so a
+      // ship whose top sits within a wave height (~1-2 m) of the
+      // surface is at the surface, not sunk — the ambiguity is
+      // ~1-2 m at the threshold.
+      const topY0 = this.y + this.boxMaxOff();
+      const submerged = topY0 < seaH0;
       // v1.9.0 (draft): the lift-out waits for the draft settle — a
       // live ship that latches the climb-out on her first sinking
       // substep would otherwise arrest at the contact altitude
@@ -7869,12 +8037,13 @@ export class Helicarrier {
       const settleElapsed = (this.sinkT || 0) * (this._sinkDur || 30);
       const settleDone = (this._draftY === undefined || this._draftY === null
         || this.y <= this._draftY || settleElapsed >= DRAFT_SETTLE_S);
-      if (this.breakState === 'none' && this.y > -60 && liftOk && settleDone) this._climbingOut = true;
-      else if (this._climbingOut && (!liftOk || this.breakState !== 'none')) {
+      if (this.breakState === 'none' && !submerged && liftOk && settleDone) this._climbingOut = true;
+      else if (this._climbingOut && (!liftOk || submerged || this.breakState !== 'none')) {
         // Lift failed mid-climb (throttle cut, pods lost, reactor
-        // died): re-anchor the sink curve to where she is now, so the
-        // sink resumes from her current depth instead of snapping y
-        // back to the water-contact altitude.
+        // died) or she went fully under: re-anchor the sink curve
+        // to where she is now, so the sink resumes from her current
+        // depth instead of snapping y back to the water-contact
+        // altitude.
         this._climbingOut = false;
         this._sinkPrevY = this.y;
         this.sinkT = 0;

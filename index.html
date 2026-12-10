@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.0</title>
+<title>Helicarriers at Sea — v1.9.1</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -24,11 +24,12 @@
   /* v1.1.0 HUD rework — Hurricane Fleet's anchored layout: a top pill bar
      (reserving the minimap corner in BASE css, not a breakpoint, per
      Hurricane v11.20 — some in-app browsers report a wider viewport),
-     fleet panel top-left under the bar, minimap top-right, Air Ops +
-     telegraph docked right, horizontal rudder track bottom-left.
+     fleet panel top-left under the bar, minimap top-right, telegraph
+     docked right, horizontal rudder track bottom-left.
      v1.4.1: every info dashboard is icons/bars/dots/numbers (no words
-     in the pills, no wordy fleet rows, icon Air Ops buttons) so the
-     panels shrink and nothing overlaps at 390 px portrait. The dock
+     in the pills, no wordy fleet rows) so the
+     panels shrink and nothing overlaps at 390 px portrait. (v1.9.1:
+     the Air Ops panel is gone — air ops are fully automatic.) The dock
      is a flex column anchored to the right edge from below the
      minimap to the bottom, with its own scroll on short screens;
      the bottom cluster (rudder + pitch + throttle) lives in the
@@ -97,50 +98,57 @@
     box-shadow:0 4px 30px rgba(255,60,40,.45);}
   #freakWarn b{font-size:26px;letter-spacing:1px;color:#ff6a5e;}
   #freakWarn span{font-size:15px;color:#ffe2de;}
-  /* Right dock: Air Ops stacked above the telegraph, one flex column so
-     their heights can never overlap (Hurricane v11.25 Air Ops + v11.19
+  /* Right dock: telegraph only, one flex column so its height can
+     never overlap anything (Hurricane v11.25 Air Ops + v11.19
      compact telegraph, docked instead of absolutely positioned).
      v1.4.1: the dock runs from below the minimap to the bottom edge
      (top-anchored, not floating mid-screen) and scrolls internally
      on short screens, so it can never crowd the top bar or the
-     bottom tracks. Air Ops buttons are a 2-column icon grid. */
+     bottom tracks. v1.9.1: the Air Ops panel is gone (air ops are
+     fully automatic — see game.js autoAirOps) and its non-air
+     controls were dropped with it (Nicholas, 00:18) — the dock
+     holds only the telegraph now. */
   #dockRight{position:fixed;right:10px;top:calc(176px + env(safe-area-inset-top));bottom:calc(10px + env(safe-area-inset-bottom));z-index:6;width:170px;
     display:flex;flex-direction:column;gap:8px;align-items:stretch;overflow-y:auto;scrollbar-width:none;}
   #dockRight::-webkit-scrollbar{display:none;}
-  #airOpsPanel{pointer-events:auto;padding:7px 8px 8px;flex:none;}
-  #airOpsPanel .aoHead{display:flex;justify-content:space-between;align-items:center;font-size:9px;letter-spacing:.12em;
-    text-transform:uppercase;color:#ffd166;font-weight:800;margin-bottom:5px;}
-  #airOpsPanel.collapsed .aoBody{display:none;}
-  #airOpsPanel .aoBody{display:grid;grid-template-columns:1fr 1fr;gap:4px;}
-  #airOpsPanel .aoBtn{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;text-align:center;min-height:44px;padding:6px 4px;font-size:11px;}
-  #airOpsPanel .aoBtn.on{border-color:#ffd166;color:#ffd166;}
-  #airOpsPanel .aoRow2{display:contents;}
-  #airOpsPanel .aoStatus{grid-column:1 / -1;font-size:10px;color:#9db8cc;padding:2px 4px;}
-  #telePanel{pointer-events:auto;padding:7px 8px 8px;text-align:center;flex:none;}
-  #telePanel .teleHead{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#ffd166;font-weight:800;margin-bottom:4px;}
+  /* v1.9.1 (telegraph height): the telegraph is reworked shorter
+     without going wider — Nicholas, 2026-12-10. Notch + step buttons
+     48 -> 44 px (the Apple/WCAG floor — the notch buttons are
+     2-column, so each tap target is still ~78 px wide); the speed /
+     rudder readout moves up into the head line (no separate sub row);
+     panel padding tightened. Desktop ~306 -> ~256 px, phone portrait
+     ~290 -> ~264 px (measured in the v191 probes). The 44 px floor
+     is the limit without breaking the touch spec — a further cut
+     would need smaller tap targets (see the build report). */
+  #telePanel{pointer-events:auto;padding:6px 8px 6px;text-align:center;flex:none;}
+  #telePanel .teleHead{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#ffd166;font-weight:800;margin-bottom:3px;}
   #telePanel .teleHead span{color:#e8f1f8;font-size:11px;}
+  #telePanel .teleHead #teleSub{display:inline;color:#9db8cc;font-size:10px;letter-spacing:0;text-transform:none;font-weight:400;}
   .teleBtns{display:grid;grid-template-columns:1fr 1fr;gap:3px;}
   .teleBtn{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;
     border-radius:8px;padding:6px 1px;font-size:9.5px;font-weight:700;letter-spacing:.03em;cursor:pointer;pointer-events:auto;
-    min-height:48px;}
+    min-height:44px;}
   /* v1.4.0 (item 7, touch spec §4): hit areas — every in-round
      control gets an invisible hit area of at least 48×48 CSS px;
-     the visible graphic does not change. Telegraph / Air Ops /
-     tele-step buttons grow visibly (min-height:48px) because they
-     are full-width rows where invisible padding would overlap the
-     neighbour; the small pills/toggles grow invisibly (::before)
-     where space allows, keeping ≥8 px between neighbouring hit areas. */
+     the visible graphic does not change. Telegraph / tele-step
+     buttons grow visibly (min-height:44px since v1.9.1 — was 48px;
+     44 is the Apple/WCAG floor and the telegraph was shortened at
+     Nicholas's direction) because they are full-width rows where
+     invisible padding would overlap the neighbour; the small
+     pills/toggles grow invisibly (::before) where space allows,
+     keeping ≥8 px between neighbouring hit areas. */
   .teleBtn.astern{color:#9db8cc;}
   .teleBtn.on{background:#ffd166;color:#1a2a1a;border-color:#ffd166;}
   .teleStep{display:flex;gap:6px;margin-top:4px;}
-  .teleStep button{flex:1;padding:4px 0;font-size:12px;font-weight:800;min-height:48px;}
+  .teleStep button{flex:1;padding:4px 0;font-size:12px;font-weight:800;min-height:44px;}
   /* v1.4.0 (item 7, touch spec §4): pause/mute pills are only ~18 px
      tall visibly — their hit area grows invisibly to 48 px tall
      (::before, vertical only: the pills are already ≥48 px wide and
      sit 6 px apart, so horizontal padding would swallow the
-     neighbour). Panel toggles (#fleetToggle, #aoToggle) are ~18×18
-     visibly — theirs grows to 44×48 (44 is the Apple/WCAG floor;
-     48 wide would swallow the panel heading text). Fleet rows grow
+     neighbour). The fleet panel toggle (#fleetToggle) is ~18×18
+     visibly — its hit area grows to 44×48 (44 is the Apple/WCAG
+     floor; 48 wide would swallow the panel heading text). (The Air
+     Ops toggle went with the panel in v1.9.1.) Fleet rows grow
      visibly to 48 px tall on phones (desktop rows are already ~50). */
   .miniBtn{position:relative;}
   /* v1.4.1: the panel toggles are 14 px glyphs whose ::before hit
@@ -148,8 +156,8 @@
      effective target was only ~35 px — below the 44 px floor. The
      buttons themselves are now 44x44 with the glyph centred (the
      ::before is gone — it cannot extend past the panel edge). */
-  #fleetToggle,#aoToggle{min-width:44px;min-height:44px;padding:0;display:flex;align-items:center;justify-content:center;}
-  #fleetToggle::before,#aoToggle::before{content:none;}
+  #fleetToggle{min-width:44px;min-height:44px;padding:0;display:flex;align-items:center;justify-content:center;}
+  #fleetToggle::before{content:none;}
   /* v1.4.0 (item 7, touch spec §4): the pause/mute pills are genuinely
      44 px tall (the 44 px floor) — NOT via ::before padding, because
      .hudTop is scrollable (overflow-x:auto), which forces vertical
@@ -160,8 +168,6 @@
      whatever vertical slop fits inside the bar. */
   .miniBtn.pill{min-height:44px;min-width:44px;padding:0 10px;}
   .miniBtn.pill::before{content:'';position:absolute;inset:-15px -4px;pointer-events:auto;}
-  #teleSub{margin-top:4px;font-size:10px;color:#9db8cc;text-align:center;line-height:1.5;}
-  #teleSub b{color:#ffd166;}
   button{pointer-events:auto;background:#16405a;color:#eaf6ff;border:1px solid #3d7ea6;border-radius:8px;padding:8px 12px;font-size:14px;cursor:pointer;}
   button:hover{background:#1f5578;} button:disabled{opacity:.4;cursor:default;}
   button.warn{background:#5a2a16;border-color:#a65a3d;} button.go{background:#14532d;border-color:#3d9a5a;}
@@ -277,6 +283,13 @@
     .carrierRow{padding:3px 4px;margin:4px 0;display:flex;align-items:center;gap:4px;min-height:48px;}
     .carrierRow h4{margin:0;flex:1;display:flex;align-items:center;gap:4px;min-width:0;}
     .carrierRow .nm,.carrierRow .hp,.carrierRow .zones,.carrierRow .bar{display:none;}
+    /* v1.9.1: audit gap #3 — the damage roster was invisible by
+       default on phones. The SELECTED ship's zones line now expands
+       below its row (tap a row to select it), so fire / pod / turret
+       / sinking state is readable on the phone without opening
+       anything. Unselected rows stay compact. */
+    .carrierRow.sel{flex-wrap:wrap;}
+    .carrierRow.sel .zones{display:block;flex:1 1 100%;}
     .carrierRow .fic{display:inline;font-size:12px;flex:none;}
     .carrierRow .fcode{display:inline;font-size:10px;font-weight:800;color:#e8f1f8;min-width:24px;}
     .carrierRow .fbar{display:block;flex:1;height:5px;background:rgba(255,255,255,.14);border-radius:3px;overflow:hidden;}
@@ -319,7 +332,6 @@
     #minimap{width:96px;height:96px;}
     #fleetPanel{top:calc(108px + env(safe-area-inset-top));max-height:calc(100dvh - 260px);}
     #dockRight{width:132px;top:calc(130px + env(safe-area-inset-top));}
-    #airOpsPanel .aoBtn{font-size:10.5px;padding:6px 3px;}
     .teleBtn{min-height:44px;}
     #joy{width:132px;}
     #pitchTrack{left:150px;width:44px;}
@@ -406,25 +418,11 @@
     <div id="miniStats"><span class="dot you"></span> 4/4 · <span class="dot foe"></span> 4/4</div>
   </div>
   <div id="dockRight">
-    <div id="airOpsPanel" class="panel">
-      <div class="aoHead"><span>Air Ops</span><button id="aoToggle" class="miniBtn" title="Collapse air ops">▾</button></div>
-      <div class="aoBody">
-        <button id="btnLaunchBomb" class="aoBtn go">💣 Bombs</button>
-        <button id="btnLaunchAsm" class="aoBtn go">🚀 ASM</button>
-        <button id="btnCap" class="aoBtn">🛡 CAP</button>
-        <button id="btnRecall" class="aoBtn">↩ Recall</button>
-        <button id="btnSmoke" class="aoBtn">💨 Smoke</button>
-        <button id="btnTarget" class="aoBtn">🎯 Nearest</button>
-        <button id="btnCam" class="aoBtn">📷 Fleet [C]</button>
-        <div class="aoRow2">
-          <button id="btnAltUp" class="aoBtn">▲ Alt</button>
-          <button id="btnAltDn" class="aoBtn">▼ Alt</button>
-        </div>
-        <div id="aoGuns" class="aoStatus"></div>
-      </div>
-    </div>
+    <!-- v1.9.1: the Air Ops panel is gone — air ops are fully automatic
+         (game.js autoAirOps) — and its non-air controls were dropped
+         with it (Nicholas, 00:18). The dock holds only the telegraph. -->
     <div id="telePanel" class="panel">
-      <div class="teleHead">≣ <span id="teleNotch">ALL STOP</span></div>
+      <div class="teleHead">≣ <span id="teleNotch">ALL STOP</span> · <span id="teleSub">➤ 0 · ⎋ 0°</span></div>
       <div class="teleBtns" id="teleBtns">
         <button class="teleBtn" data-idx="0">FLANK</button>
         <button class="teleBtn" data-idx="1">FULL</button>
@@ -440,7 +438,6 @@
         <button id="teleUp">+</button>
         <button id="modeBtn">FLEET</button>
       </div>
-      <div id="teleSub">➤ 0 · ⎋ 0°</div>
     </div>
   </div>
   <div id="rudderReadout">↔ 0°</div>
@@ -471,7 +468,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.0 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.1 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>

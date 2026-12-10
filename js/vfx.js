@@ -77,6 +77,87 @@ function makeSoftTexture() {
   return t;
 }
 
+// v1.9.1: ONE-ATLAS GRAMMAR, BUILT FRESH (Atlantic Fleet §3/§7 —
+// explosions, smoke, splashes and flares from one shared atlas, but
+// OUR atlas, drawn procedurally here; no AF asset, texture or code
+// is copied). The old single soft radial gradient made fire, smoke,
+// splash and foam all read as the same pale blob — the root of the
+// audit's "small pale puffs" and "muddy smoke" reads. Two textures:
+//   fireTex — a turbulent fireball: hot white-yellow core, mottled
+//     orange lobes, ragged darker edge. Fire sprites sample this.
+//   smokeTex — a billowy puff: a cluster of overlapping soft grey
+//     lobes with a noisy edge, so smoke reads as turbulent smoke,
+//     not a smooth grey ball. Smoke/foam/splash sprites sample this.
+// Both are drawn once at load on a 128 px canvas (seeded PRNG, so
+// every client renders the same atlas).
+function _atlasRand(seed) { let s = seed >>> 0; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+function makeFireTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const rnd = _atlasRand(1917);
+  g.clearRect(0, 0, 128, 128);
+  // Deep-orange undercoat, full disc.
+  let grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(255,120,20,0.95)');
+  grad.addColorStop(0.55, 'rgba(255,80,10,0.7)');
+  grad.addColorStop(1, 'rgba(120,20,0,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+  // Mottled orange lobes — the turbulence that reads as flame.
+  for (let i = 0; i < 22; i++) {
+    const a = rnd() * Math.PI * 2, r = rnd() * 30;
+    const x = 64 + Math.cos(a) * r, y = 64 + Math.sin(a) * r, rad = 10 + rnd() * 26;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    const hot = rnd() > 0.5;
+    lg.addColorStop(0, hot ? 'rgba(255,220,120,0.85)' : 'rgba(255,140,40,0.7)');
+    lg.addColorStop(1, 'rgba(255,90,10,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  // Hot white-yellow core.
+  grad = g.createRadialGradient(64, 64, 0, 64, 64, 34);
+  grad.addColorStop(0, 'rgba(255,250,220,1)');
+  grad.addColorStop(0.5, 'rgba(255,200,90,0.85)');
+  grad.addColorStop(1, 'rgba(255,140,30,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+  // Ragged dark bites on the rim, so the edge is not a clean circle.
+  g.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 14; i++) {
+    const a = rnd() * Math.PI * 2, rad = 8 + rnd() * 16;
+    const x = 64 + Math.cos(a) * 56, y = 64 + Math.sin(a) * 56;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(0,0,0,0.55)');
+    lg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  g.globalCompositeOperation = 'source-over';
+  return new THREE.CanvasTexture(c);
+}
+function makeSmokeTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const rnd = _atlasRand(1901);
+  g.clearRect(0, 0, 128, 128);
+  // Billow: a cluster of overlapping soft lobes, denser in the
+  // middle, ragged at the edge — one puff reads as turbulence.
+  for (let i = 0; i < 20; i++) {
+    const a = rnd() * Math.PI * 2, r = Math.pow(rnd(), 0.6) * 38;
+    const x = 64 + Math.cos(a) * r, y = 64 + Math.sin(a) * r, rad = 12 + rnd() * 22;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(255,255,255,0.32)');
+    lg.addColorStop(0.7, 'rgba(255,255,255,0.14)');
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  // Soft radial mask so the puff fades to nothing at the rim.
+  g.globalCompositeOperation = 'destination-in';
+  const m = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  m.addColorStop(0, 'rgba(255,255,255,1)');
+  m.addColorStop(0.75, 'rgba(255,255,255,0.85)');
+  m.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = m; g.fillRect(0, 0, 128, 128);
+  g.globalCompositeOperation = 'source-over';
+  return new THREE.CanvasTexture(c);
+}
+
 export class VFX {
   constructor(scene) {
     this.scene = scene;
@@ -124,76 +205,32 @@ export class VFX {
     this._sSorted = new Int32Array(S_MAX);
     this._sDepth = new Float32Array(S_MAX);
     this._renderer = null; this._camera = null;
-    // Batched sprite cloud: one Points draw for the whole pool.
-    // Per-sprite attributes: position (world), aColor, aSize (sx, sy
-    // world metres), aOpacity. The shader draws a soft-textured
-    // ellipse — a circular sprite is the old sprite exactly; a
-    // non-square one (e.g. splash 45x12) is the same ellipse the old
-    // quad showed, sampled from the same texture. Live sprites are
-    // depth-sorted far-to-near per frame (the old per-sprite sort
-    // order) before the attributes are written, so normal blending
-    // composites in the same order as before.
-    const sGeo = new THREE.BufferGeometry();
-    this._sPosAttr = new Float32Array(S_MAX * 3);
-    this._sColAttr = new Float32Array(S_MAX * 3);
-    this._sSizeAttr = new Float32Array(S_MAX * 2);
-    this._sOpAttr = new Float32Array(S_MAX);
-    sGeo.setAttribute('position', new THREE.BufferAttribute(this._sPosAttr, 3).setUsage(THREE.DynamicDrawUsage));
-    sGeo.setAttribute('aColor', new THREE.BufferAttribute(this._sColAttr, 3).setUsage(THREE.DynamicDrawUsage));
-    sGeo.setAttribute('aSize', new THREE.BufferAttribute(this._sSizeAttr, 2).setUsage(THREE.DynamicDrawUsage));
-    sGeo.setAttribute('aOpacity', new THREE.BufferAttribute(this._sOpAttr, 1).setUsage(THREE.DynamicDrawUsage));
-    const sMat = new THREE.ShaderMaterial({
-      uniforms: {
-        map: { value: this.softTex },
-        uScale: { value: 1 },
-        fogColor: { value: new THREE.Color(0x9fc3d8) },
-        fogNear: { value: 800 }, fogFar: { value: 6000 },
-        // v1.6.1 HOTFIX: fogDensity MUST be declared. This material has
-        // fog:true, so when the scene fog flips linear -> FogExp2 (the
-        // camera goes underwater, game.js updateCamera) Three's
-        // refreshFogUniforms sets uniforms.fogDensity.value
-        // (three.module.js:27531) — without this entry that is
-        // "Cannot set properties of undefined (setting 'value')" and
-        // the game shows the "Failed to start" overlay mid-round.
-        // The value is overwritten from the scene fog on every program
-        // switch; 0.0025 matches the underwater murk density (v1.8.0,
-        // was 0.005).
-        fogDensity: { value: 0.0025 },
-      },
-      vertexShader: `
-        attribute vec3 aColor; attribute vec2 aSize; attribute float aOpacity;
-        varying vec3 vColor; varying vec2 vEllipse; varying float vOpacity;
-        uniform float uScale;
-        #include <fog_pars_vertex>
-        void main(){
-          vColor = aColor; vOpacity = aOpacity;
-          float m = max(aSize.x, aSize.y);
-          vEllipse = aSize / max(m, 1e-6);
-          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = m * (uScale / max(0.1, -mvPosition.z));
-          gl_Position = projectionMatrix * mvPosition;
-          #include <fog_vertex>
-        }`,
-      fragmentShader: `
-        uniform sampler2D map;
-        varying vec3 vColor; varying vec2 vEllipse; varying float vOpacity;
-        #include <fog_pars_fragment>
-        void main(){
-          vec2 p = gl_PointCoord * 2.0 - 1.0;
-          vec2 e = p / vEllipse;
-          if (dot(e, e) > 1.0) discard;
-          vec4 tex = texture2D(map, e * 0.5 + 0.5);
-          gl_FragColor = vec4(vColor, tex.a * vOpacity);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-          #include <fog_fragment>
-        }`,
-      transparent: true, depthWrite: false, fog: true,
-    });
-    this._spriteMat = sMat;
-    this.spritePoints = new THREE.Points(sGeo, sMat);
-    this.spritePoints.frustumCulled = false;
-    scene.add(this.spritePoints);
+    // v1.9.1: TWO sprite batches, one pool. The pool stays a single
+    // ring (one live list, one cursor, one reserve rule) but each
+    // entry carries a `kind` — 'fire' or 'smoke' — and the batch
+    // writer splits live entries into two Points draws:
+    //   fire batch: fireTex, ADDITIVE blending — fire GLOWS instead
+    //     of washing out against a bright sky/sea. No fog: a fireball
+    //     is a light source; fog-mixing an additive sprite toward
+    //     the fog colour would add a grey haze.
+    //   smoke batch: smokeTex, NORMAL blending, fog on — smoke is
+    //     lit like the sea and fades into the haze with distance.
+    // Same shader for both (one GLSL string, fog chunks included
+    // only for the smoke batch). Two draws instead of one is
+    // negligible next to the ~600-call scene; the pool caps and the
+    // priority reserve are unchanged (P_MAX 2400, S_MAX 420).
+    this.fireTex = makeFireTexture();
+    this.smokeTex = makeSmokeTexture();
+    this._fireBatch = this._makeSpriteBatch(this.fireTex, THREE.AdditiveBlending, false);
+    this._smokeBatch = this._makeSpriteBatch(this.smokeTex, THREE.NormalBlending, true);
+    // Back-compat aliases: the old single-batch names now point at
+    // the smoke batch (the batch external callers used to see).
+    this._sPosAttr = this._smokeBatch.posA; this._sColAttr = this._smokeBatch.colA;
+    this._sSizeAttr = this._smokeBatch.sizeA; this._sOpAttr = this._smokeBatch.opA;
+    this._spriteMat = this._smokeBatch.mat;
+    this.spritePoints = this._smokeBatch.points;
+    this._fSorted = new Int32Array(S_MAX);
+    this._fDepth = new Float32Array(S_MAX);
     // v1.6.0 perf: external sprite batch — nav lights + blob shadows
     // (jets.js) are own sprites, not pool entries, but the same
     // soft-textured quads: 4 per jet, ~100-190 draw calls in combat.
@@ -225,12 +262,91 @@ export class VFX {
     eGeo.setAttribute('aColor', new THREE.BufferAttribute(this._eColAttr, 3).setUsage(THREE.DynamicDrawUsage));
     eGeo.setAttribute('aSize', new THREE.BufferAttribute(this._eSizeAttr, 2).setUsage(THREE.DynamicDrawUsage));
     eGeo.setAttribute('aOpacity', new THREE.BufferAttribute(this._eOpAttr, 1).setUsage(THREE.DynamicDrawUsage));
-    this.extPoints = new THREE.Points(eGeo, sMat);
+    // External sprites (nav lights / blob shadows) keep the plain
+    // soft texture and normal blending — they are lights and shadows,
+    // not fire or smoke.
+    this._extMat = this._makeSpriteMaterial(this.softTex, THREE.NormalBlending, true);
+    this.extPoints = new THREE.Points(eGeo, this._extMat);
     this.extPoints.frustumCulled = false;
     scene.add(this.extPoints);
     this.boomLight = new THREE.PointLight(0xff8c2e, 0, 900);
     scene.add(this.boomLight);
     this.shake = 0;
+  }
+  // v1.9.1: one batched-sprite material. `map` is the atlas texture
+  // for the batch (fire / smoke / soft), `blending` the composite
+  // mode, `fog` whether the fog chunks are compiled in. The shader
+  // draws a textured ellipse per sprite — a circular sprite is the
+  // old soft sprite exactly; a non-square one (e.g. splash 45x12)
+  // is the same ellipse the old quad showed, sampled from the batch
+  // texture. Live sprites are depth-sorted far-to-near per frame
+  // before the attributes are written, so normal blending composites
+  // in the same order as before.
+  _makeSpriteMaterial(map, blending, fog) {
+    // v1.6.1 HOTFIX: fogDensity MUST be declared when fog:true, or
+    // the game shows the "Failed to start" overlay mid-round when
+    // the scene fog flips linear -> FogExp2 (three.module.js:27531).
+    // The value is overwritten from the scene fog on every program
+    // switch; 0.0025 matches the underwater murk density (v1.8.0).
+    const uniforms = {
+      map: { value: map },
+      uScale: { value: 1 },
+    };
+    if (fog) {
+      uniforms.fogColor = { value: new THREE.Color(0x9fc3d8) };
+      uniforms.fogNear = { value: 800 }; uniforms.fogFar = { value: 6000 };
+      uniforms.fogDensity = { value: 0.0025 };
+    }
+    return new THREE.ShaderMaterial({
+      uniforms,
+      vertexShader: `
+        attribute vec3 aColor; attribute vec2 aSize; attribute float aOpacity;
+        varying vec3 vColor; varying vec2 vEllipse; varying float vOpacity;
+        uniform float uScale;
+        ${fog ? '#include <fog_pars_vertex>' : ''}
+        void main(){
+          vColor = aColor; vOpacity = aOpacity;
+          float m = max(aSize.x, aSize.y);
+          vEllipse = aSize / max(m, 1e-6);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = m * (uScale / max(0.1, -mvPosition.z));
+          gl_Position = projectionMatrix * mvPosition;
+          ${fog ? '#include <fog_vertex>' : ''}
+        }`,
+      fragmentShader: `
+        uniform sampler2D map;
+        varying vec3 vColor; varying vec2 vEllipse; varying float vOpacity;
+        ${fog ? '#include <fog_pars_fragment>' : ''}
+        void main(){
+          vec2 p = gl_PointCoord * 2.0 - 1.0;
+          vec2 e = p / vEllipse;
+          if (dot(e, e) > 1.0) discard;
+          vec4 tex = texture2D(map, e * 0.5 + 0.5);
+          gl_FragColor = vec4(vColor, tex.a * vOpacity);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          ${fog ? '#include <fog_fragment>' : ''}
+        }`,
+      transparent: true, depthWrite: false, fog, blending,
+    });
+  }
+  // v1.9.1: one batched-sprite Points draw (geometry + attributes +
+  // material + Points). The pool writes into these per kind.
+  _makeSpriteBatch(map, blending, fog) {
+    const geo = new THREE.BufferGeometry();
+    const posA = new Float32Array(S_MAX * 3);
+    const colA = new Float32Array(S_MAX * 3);
+    const sizeA = new Float32Array(S_MAX * 2);
+    const opA = new Float32Array(S_MAX);
+    geo.setAttribute('position', new THREE.BufferAttribute(posA, 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('aColor', new THREE.BufferAttribute(colA, 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizeA, 2).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('aOpacity', new THREE.BufferAttribute(opA, 1).setUsage(THREE.DynamicDrawUsage));
+    const mat = this._makeSpriteMaterial(map, blending, fog);
+    const points = new THREE.Points(geo, mat);
+    points.frustumCulled = false;
+    this.scene.add(points);
+    return { geo, posA, colA, sizeA, opA, mat, points };
   }
   // v1.6.0 perf: external sprite slots (nav lights / blob shadows).
   // Returns a slot index, or -1 when exhausted (caller then skips
@@ -279,7 +395,12 @@ export class VFX {
         0.6 + Math.random() * 0.7, col[0], col[1], col[2], -3, pri);
     }
   }
-  spawnSprite(x, y, z, life, sx, sy, grow, color, opacity, pri = false) {
+  // v1.9.1: `kind` routes the sprite to a batch — 'fire' (additive
+  // fireTex: flame columns, fireballs, flashes, embers' glow) or
+  // 'smoke' (normal smokeTex: smoke, splash, foam, rings). Default
+  // 'smoke' keeps every existing smoke/splash/foam caller correct
+  // without touching it; fire callers pass 'fire' explicitly.
+  spawnSprite(x, y, z, life, sx, sy, grow, color, opacity, pri = false, kind = 'smoke') {
     // v1.7.7: same reserve rule as particles; a dropped spawn returns
     // the stub (see _dropStub) so callers setting .vy keep working.
     if (!pri && this._sLive.length >= S_MAX - S_RESERVE) return _dropStub;
@@ -293,6 +414,7 @@ export class VFX {
     s.sp.material.color.setHex(color);
     s.sp.material.opacity = opacity;
     s.life = life; s.max = life; s.vx = 0; s.vy = 0; s.vz = 0; s.grow = grow; s.fade = opacity;
+    s.kind = kind;
     if (!wasLive) { this._sPos[idx] = this._sLive.length; this._sLive.push(idx); }
     return s;
   }
@@ -367,53 +489,107 @@ export class VFX {
     geo.attributes.aSize.needsUpdate = true;
     geo.attributes.aOpacity.needsUpdate = true;
   }
-  // Write the live pool sprites and the visible external sprites into
-  // their batched Points attributes.
+  // Write the live pool sprites (split by kind into the fire and
+  // smoke batches) and the visible external sprites into their
+  // batched Points attributes.
   _writeSpriteBatch() {
-    const n = this._sLive.length;
-    for (let i = 0; i < n; i++) this._sSorted[i] = this._sLive[i];
-    this._sortByDepth(this.spritePool, this._sSorted, this._sDepth, n);
-    this._writeBatch(this.spritePoints.geometry, this._sPosAttr, this._sColAttr, this._sSizeAttr, this._sOpAttr, this.spritePool, this._sSorted, n);
+    let nf = 0, ns = 0;
+    for (let i = 0; i < this._sLive.length; i++) {
+      const idx = this._sLive[i];
+      if (this.spritePool[idx].kind === 'fire') this._fSorted[nf++] = idx;
+      else this._sSorted[ns++] = idx;
+    }
+    this._sortByDepth(this.spritePool, this._fSorted, this._fDepth, nf);
+    this._writeBatch(this._fireBatch.geo, this._fireBatch.posA, this._fireBatch.colA, this._fireBatch.sizeA, this._fireBatch.opA, this.spritePool, this._fSorted, nf);
+    this._sortByDepth(this.spritePool, this._sSorted, this._sDepth, ns);
+    this._writeBatch(this._smokeBatch.geo, this._smokeBatch.posA, this._smokeBatch.colA, this._smokeBatch.sizeA, this._smokeBatch.opA, this.spritePool, this._sSorted, ns);
     let en = 0;
     for (let i = 0; i < this._extNext; i++) if (this.extPool[i].sp.visible) this._eSorted[en++] = i;
     this._sortByDepth(this.extPool, this._eSorted, this._eDepth, en);
     this._writeBatch(this.extPoints.geometry, this._ePosAttr, this._eColAttr, this._eSizeAttr, this._eOpAttr, this.extPool, this._eSorted, en);
     if (this._renderer && this._camera) {
       const h = this._renderer.getDrawingBufferSize(new THREE.Vector2()).y;
-      this._spriteMat.uniforms.uScale.value = (h * 0.5) / Math.tan(THREE.MathUtils.degToRad(this._camera.fov * 0.5));
+      const uScale = (h * 0.5) / Math.tan(THREE.MathUtils.degToRad(this._camera.fov * 0.5));
+      this._fireBatch.mat.uniforms.uScale.value = uScale;
+      this._smokeBatch.mat.uniforms.uScale.value = uScale;
+      this._extMat.uniforms.uScale.value = uScale;
     }
   }
   // Hurricane magazineSecondary (L3231) rescaled: szF = len/42 ≈ 7.9 for 333 m.
-  // v1.7.7: STRUCTURED fireball (audit gap #6 — T3 read as a whole-frame
-  // orange fog). The old T3 was one huge orange sprite + a boomLight at
-  // intensity 14, range 900, which tinted everything orange and left no
-  // readable shape. Now: a bright white-yellow CORE (the heart of the
-  // blast), a deeper-orange main fireball (slightly smaller, so the core
-  // reads), a wide faint RIM (the fireball's edge), and a debris burst —
-  // and the boomLight is tamed to 8, so it lights the ships instead of
-  // washing the frame. All priority (the reserve exists for this).
+  // v1.9.1: STRUCTURED fireball, second pass (audit gap #6 — T3
+  // read as a whole-frame orange fog). v1.7.7 gave it a core /
+  // fireball / rim structure, but every layer still grew
+  // EXPONENTIALLY (grow 2–8/s compounding per frame): the 142 m
+  // fireball ballooned past 800 m and the rim past a kilometre, so
+  // the structure dissolved into one orange radial wash — the
+  // t3-aftermath frames prove it. Growth is now capped by
+  // construction: terminal size = initial × e^(grow×life) stays
+  // ~110–290 m for every layer. The layers are 'fire' (additive
+  // fireTex — they GLOW now instead of tinting the sky) and the
+  // aftermath is a LINGERING SMOKE PILLAR (AF's magazine-explosion
+  // signature): six large smoke sprites stacked above the blast,
+  // rising for 8–12 s, so the kill leaves a towering column, not
+  // just a flash. All priority (the reserve exists for this).
   magazineSecondary(x, y, z, szF) {
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 8;
-    this.spawnSprite(x, y, z, 0.5, 14, 14, 0, 0xffffff, 1, true);
-    const core = this.spawnSprite(x, y, z, 0.35, 10 * szF, 10 * szF, 4, 0xfff2c0, 1, true); core.vy = 3;
-    const fb = this.spawnSprite(x, y, z, 0.9, 18 * szF, 18 * szF, 2, 0xff5a10, 0.9, true); fb.vy = 4;
-    const rim = this.spawnSprite(x, y, z, 0.7, 24 * szF, 24 * szF, 1.5, 0xff3d00, 0.5, true); rim.vy = 2;
-    this.spawnSprite(x, y, z, 0.6, 8 * szF, 8 * szF, 8, 0xffd27a, 0.8, true);
+    this.spawnSprite(x, y, z, 0.5, 14, 14, 0, 0xffffff, 1, true, 'fire');
+    const core = this.spawnSprite(x, y, z, 0.35, 10 * szF, 10 * szF, 1.0, 0xfff2c0, 1, true, 'fire'); core.vy = 3;
+    const fb = this.spawnSprite(x, y, z, 0.9, 18 * szF, 18 * szF, 0.8, 0xff5a10, 0.9, true, 'fire'); fb.vy = 4;
+    const rim = this.spawnSprite(x, y, z, 0.7, 24 * szF, 24 * szF, 0.6, 0xff3d00, 0.5, true, 'fire'); rim.vy = 2;
+    this.spawnSprite(x, y, z, 0.6, 8 * szF, 8 * szF, 1.0, 0xffd27a, 0.8, true, 'fire');
     this.burst(x, y, z, Math.min(100, Math.round(80 * szF)), [1, 0.8, 0.4], 9, 6, true);
     this.burst(x, y, z, Math.min(80, Math.round(50 * szF)), [1, 0.5, 0.1], 10, 7, true);
     this.burst(x, y, z, Math.min(80, Math.round(30 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
+    this.shockRing(x, y, z, 40);
+    this.smokePillar(x, y, z);
     // v1.6.0 mass discipline (27 Nov): a magazine detonation on a
     // 120,000 t ship is a tremor, not a jolt (was +14).
     this.shake = Math.min(18, this.shake + 5);
+  }
+  // v1.9.1: blast shockwave — a fast white disc racing outward from
+  // the blast point. Same language as the slam-sheet ring: it reads
+  // as a pressure wave, not a smoke ball. Terminal ~180 m.
+  shockRing(x, y, z, size = 40) {
+    this.spawnSprite(x, y + 1, z, 0.6, size, size, 3, 0xffffff, 0.55, true, 'smoke');
+  }
+  // v1.9.1: the magazine-explosion aftermath — a towering smoke
+  // pillar that outlives the flash by an order of magnitude (AF's
+  // grammar: a magazine kill is a staged event, and the column is
+  // how the player reads it minutes later). Six large billows
+  // stacked from the blast point upward, rising 4–6 m/s, 8–12 s
+  // life, slow growth so they stay a column instead of ballooning
+  // into one cloud. Priority: the pillar IS the kill's signature.
+  smokePillar(x, y, z) {
+    for (let i = 0; i < 6; i++) {
+      const s = this.spawnSprite(x + (Math.random() - 0.5) * 12, y + 15 + i * 26, z + (Math.random() - 0.5) * 12,
+        8 + i * 0.8, 42 + i * 6, 42 + i * 6, 0.15, i < 2 ? 0x2a2a2a : 0x1a1a1a, 0.5, true, 'smoke');
+      s.vy = 4 + Math.random() * 2;
+      s.vx = (Math.random() - 0.5) * 1.5; s.vz = (Math.random() - 0.5) * 1.5;
+    }
+  }
+  // v1.9.1: steam burst — a burning ship hitting the water throws a
+  // white steam cloud (called from _waterImpact when she arrives
+  // with fires). Visual only; the fires themselves are quenched by
+  // the waterline rule in the fire loop.
+  steamBurst(x, y, z) {
+    for (let i = 0; i < 5; i++) {
+      const s = this.spawnSprite(x + (Math.random() - 0.5) * 50, y + 3 + Math.random() * 6, z + (Math.random() - 0.5) * 50,
+        4.0, 30 + Math.random() * 20, 30 + Math.random() * 20, 0.4, 0xe8f2f6, 0.45, false, 'smoke');
+      s.vy = 3 + Math.random() * 2;
+    }
+    this.burst(x, y + 2, z, 30, [0.9, 0.95, 1], 6, 5);
   }
   // v1.7.7: hit flashes are priority — a hit the player watches must
   // always render, even under pool pressure (the reserve exists for
   // combat feedback, and a hit is the smallest unit of it).
   hitFX(x, y, z, dmg, szF, magHit) {
     const fbSize = Math.max((6 + dmg * 0.35) * szF, magHit ? 10 * szF : 0);
-    this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 3, 0xff8c2e, 0.9, true);
-    this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 6, 0xffe0a0, 0.7, true);
+    // v1.9.1: hit flashes are 'fire' (additive fireTex) and their
+    // growth is capped — the old grow 3/6 ballooned a 158 m flash
+    // past 700 m. Terminal now ~260 m / ~90 m: a flash, not a fog.
+    this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 1.0, 0xff8c2e, 0.9, true, 'fire');
+    this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 1.5, 0xffe0a0, 0.7, true, 'fire');
     this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4, true);
     this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3, true);
     // v1.7.5: dark-smoke growth 1.5 -> 0.15. At 1.5/s compounding the
@@ -424,7 +600,7 @@ export class VFX {
     // it grows 79 -> ~115 m: a real puff, not a ball. Pre-existing
     // defect, not a v1.7.5 regression — the v1.7.5 smoke state is what
     // exposed it, by making the honest number visible in the roster.
-    this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 0.15, 0x141414, 0.55);
+    this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 0.15, 0x141414, 0.55, false, 'smoke');
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 6 + Math.min(8, dmg * 0.4);
     // v1.6.0 mass discipline (27 Nov): a bomb hit on a 120,000 t ship
@@ -450,16 +626,22 @@ export class VFX {
   // that skipped the whole blast under pressure is gone — the reserve
   // is what protects it now.
   heavyBlast(x, y, z, szF) {
-    this.spawnSprite(x, y, z, 0.4, 10 * szF, 10 * szF, 2, 0xffffff, 1, true);
-    const fb = this.spawnSprite(x, y, z, 1.0, 16 * szF, 16 * szF, 2.5, 0xff6a1e, 0.95, true); fb.vy = 5;
-    this.spawnSprite(x, y, z, 0.5, 8 * szF, 8 * szF, 4, 0xffe0a0, 0.95, true);
+    // v1.9.1: 'fire' layers (additive fireTex) with capped growth —
+    // the old fb (grow 2.5, life 1.0) ballooned past 1,500 m. The
+    // tall smoke column's growth is capped too (was 1.2 over 3 s,
+    // terminal ~1,460 m of dark cloud): it now tops out ~180 m, a
+    // column, not a sky. Plus a shock ring.
+    this.spawnSprite(x, y, z, 0.4, 10 * szF, 10 * szF, 0.8, 0xffffff, 1, true, 'fire');
+    const fb = this.spawnSprite(x, y, z, 1.0, 16 * szF, 16 * szF, 0.8, 0xff6a1e, 0.95, true, 'fire'); fb.vy = 5;
+    this.spawnSprite(x, y, z, 0.5, 8 * szF, 8 * szF, 1.0, 0xffe0a0, 0.95, true, 'fire');
     // The tall column: dark smoke that rises clear of the fireball
     // (vy 6, 3 s life) — the tier-2 signature at a glance. Starts
     // small and grows (was full-size at birth, which read muddy).
-    const col = this.spawnSprite(x, y, z, 3.0, 5 * szF, 8 * szF, 1.2, 0x1a1a1a, 0.45, true); col.vy = 6;
+    const col = this.spawnSprite(x, y, z, 3.0, 5 * szF, 8 * szF, 0.5, 0x1a1a1a, 0.45, true, 'smoke'); col.vy = 6;
     this.burst(x, y, z, Math.min(80, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6, true);
     this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7, true);
     this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
+    this.shockRing(x, y, z, 30);
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 7;
     this.shake = Math.min(18, this.shake + 4);
@@ -519,7 +701,8 @@ export class VFX {
   cookoffBurst(x, y, z, size = 1) {
     if (this.liveParticles() > 1200) return;
     this.burst(x, y, z, Math.round(18 * size), [1, 0.55, 0.15], 9, 5);
-    this.spawnSprite(x, y, z, 0.4, 12 * size, 12 * size, 3, 0xff8c2e, 0.9);
+    // v1.9.1: 'fire' (additive fireTex), capped growth (was 3/s).
+    this.spawnSprite(x, y, z, 0.4, 12 * size, 12 * size, 1.0, 0xff8c2e, 0.9, false, 'fire');
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 4 + 4 * size;
   }
@@ -548,7 +731,14 @@ export class VFX {
     }
   }
   boil(x, y, z, size) {
-    const s = this.spawnSprite(x, y + 1, z, 3.0, size, size, 0.8, 0xd8ecf2, 0.5);
+    // v1.9.1: the boil is a FOAM PATCH on the water, not a dome. The
+    // old call (square sprite, grow 0.8/s, opacity 0.5, every
+    // 0.2–0.4 s) stacked 8–15 overlapping sprites into a ~200 m
+    // opaque white wall above the sinking ship (before-frame
+    // sinking-heli-fire-side). Now: a flat ellipse (half height),
+    // slow growth (terminal ~1.6×) and lower opacity, so the patch
+    // reads as boiling water around the hull, not a fog bank.
+    const s = this.spawnSprite(x, y + 1, z, 3.0, size, size * 0.45, 0.15, 0xd8ecf2, 0.4);
     s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2;
   }
   // v1.7.4: the sinking signature at the surface above a descending
