@@ -2877,7 +2877,11 @@ async function startGame() {
   // v1.3.0: if the attract scene is already running, reuse it — clear
   // the demo fleets and spawn the real round into the same scene.
   if (G.attract) {
-    for (const c of G.allCarriers) G.scene.remove(c.group);
+    // v1.9.5 (item 1): the carrier group is not the whole ship — the
+    // wing's parked jets are separate scene children (parkJets adds
+    // them), so removing only c.group left all 16 attract jets frozen
+    // in the scene at deck altitude. Dispose the wings' jets first.
+    for (const c of G.allCarriers) { if (c.wing) c.wing.disposeJets(G.scene); G.scene.remove(c.group); }
     G.playerFleet = []; G.enemyFleet = []; G.allCarriers = [];
     G.attract = false; G.selected = null; G.camFollow = null;
     G.sea.setStage(G.stage);

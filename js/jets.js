@@ -1996,6 +1996,26 @@ export class AirSquadron {
     for (const j of this.jets) {
       if (!DECK_JET.includes(j.state)) continue;
       const dc = j.deckLocal ? j.deckLocal.carrier : null;
+      // v1.9.5 (item 1): a 'catapult' jet is only ever moved by its
+      // squadron's 'catapult' case — FighterJet.update has no
+      // 'catapult' branch. If the squadron left 'catapult' (carrier
+      // death resets it to 'deckReady'; a zero-throttle recovery leaves
+      // it there), the jet freezes mid-stroke wherever it stopped, even
+      // on a live deck: D3 probed it — two jets frozen at (-550, 523)
+      // while their carrier fell 524 -> 451 m. Re-park it in place:
+      // state 'deck' with deckLocal recomputed from its CURRENT
+      // position, so rideDeck carries it with the carrier (down through
+      // a fall, off at water impact via the normal deck-jet paths) and
+      // the squadron can launch it again. No teleport: deckLocal is the
+      // jet's actual current deck position, not the launch hold (the
+      // stroke never updates deckLocal, so a bare state flip would snap
+      // the jet back to the hold).
+      if (j.state === 'catapult' && this.state !== 'catapult' && dc && (dc.state === 'alive' || dc.state === 'falling')) {
+        const l = dc.localFromWorld(j.x, j.z);
+        j.deckLocal = { lx: l.lx, lz: l.lz, carrier: dc };
+        j.state = 'deck';
+        j.catT = 0;
+      }
       // A live deck ('alive' or 'falling' — rideDeck's own gate) carries
       // the jet; a parked jet on ANY live carrier is legal basing.
       if (dc && (dc.state === 'alive' || dc.state === 'falling')) continue;
@@ -2122,6 +2142,25 @@ export class AirWing {
         s._parkJet(j, i, this.carrier);
         if (scene) scene.add(j.group);
       });
+    }
+  }
+  // v1.9.5 (item 1): attract-scene teardown — the inverse of parkJets.
+  // startGame's attract branch removed only the carrier groups from the
+  // scene; the parked jet groups are separate scene children, so the
+  // attract wings' jets (4 per wing, 8 per side) stayed frozen in the
+  // scene at deck altitude (~550 m) with no carrier — the floating line,
+  // including in all-BB rounds whose fleets have no wings at all (HUD
+  // ✈ 0 while 16 jets hung in the air). Remove every jet group this wing
+  // owns and hide it, so a disposed wing can never leave a visible jet
+  // behind. The wing object itself is dropped with its carrier.
+  disposeJets(scene) {
+    for (const s of this.squadrons) {
+      for (const j of s.jets) {
+        if (j.group) {
+          if (scene) scene.remove(j.group);
+          j.group.visible = false;
+        }
+      }
     }
   }
   airborneCount() {
