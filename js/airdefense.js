@@ -56,7 +56,23 @@ export class SamMissile {
     this.target = target;
     this.ctx = ctx;
     this.adSys = adSys || null; // AirDefenseSystem — owns stats.samsHit
-    this.x = fromCarrier.x; this.y = fromCarrier.y + 10; this.z = fromCarrier.z;
+    // v1.9.6: launch point. A HELIBATTLESHIP's centreline spawn
+    // (0, y+10, 0) sits INSIDE her own tower — island_tower_upper
+    // spans local y 8.3..13, x ±5.6, z -12..+13, and the spawn point
+    // is enclosed on all six sides (v196 mesh check) — the SAM
+    // climbed out through the tower. BB SAMs launch from a VLS pod
+    // top instead, the same cells the heavy-rocket volley uses; the
+    // mesh-level column check proves every pod top is clear overhead.
+    // A helicarrier's centreline is clear deck (island is starboard),
+    // so she keeps the centre spawn. No numbers change — same speed,
+    // damage, reload; only the launch point moves.
+    let sx = fromCarrier.x, sy = fromCarrier.y + 10, sz = fromCarrier.z;
+    if (fromCarrier.shipType === 'helibattleship' && fromCarrier.mslPods && fromCarrier.mslPods.length) {
+      const pod = fromCarrier.mslPods[0];
+      const w = fromCarrier.localPoint(pod.x, pod.y, pod.z);
+      sx = w.x; sy = w.y; sz = w.z;
+    }
+    this.x = sx; this.y = sy; this.z = sz;
     this.vx = 0; this.vy = 60; this.vz = 0;
     this.speed = SAM_SPEED;
     this.t = 0; this.trailT = 0; this.alive = true;
@@ -250,7 +266,12 @@ export class AirDefenseSystem {
     this.stats.samsFired++;
     const sam = new SamMissile(ctx.scene, carrier, tgt, ctx, this);
     this.sams.push(sam);
-    ctx.vfx.spawnSprite(carrier.x, carrier.deckTopY() + 4, carrier.z, 0.8, 20, 20, 0.8, 0xffffff, 0.7);
+    // v1.9.6: the flash marks where the missile actually leaves — the
+    // VLS pod top for a BB, the deck centre for a helicarrier.
+    const fx = carrier.shipType === 'helibattleship' ? sam.x : carrier.x;
+    const fy = carrier.shipType === 'helibattleship' ? sam.y + 4 : carrier.deckTopY() + 4;
+    const fz = carrier.shipType === 'helibattleship' ? sam.z : carrier.z;
+    ctx.vfx.spawnSprite(fx, fy, fz, 0.8, 20, 20, 0.8, 0xffffff, 0.7);
     if (ctx.audio) ctx.audio.samLaunch();
     // SAM-evasion trigger: the targeted jet breaks 90 deg for ~2.5 s at
     // steep bank and dumps flares (Hurricane v11.45 F5). The SAM itself

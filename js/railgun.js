@@ -521,6 +521,73 @@ export class RailgunSystem {
     const elev = Math.atan2(wy - c.y, horiz);
     return { bearing, elev };
   }
+  // v1.9.6: the same bearing/elevation, but in the SHIP-LOCAL frame
+  // (own pitch/roll honoured) and relative to a turret pivot — the
+  // frame the sweep table and _hbClear/_ventralClear live in.
+  // _bearingElevTo ignores own pitch/roll (world dy), which is a few
+  // degrees of error on a pitching ship — enough to clamp the barrel
+  // against the wrong interval edge. worldToLocal updates the matrix
+  // first, so this is safe mid-step. pivot defaults to the ship
+  // centre (0, 0, 0) when a turret is not given.
+  _bearingElevLocal(wx, wy, wz, pivot) {
+    const c = this.carrier;
+    _v.set(wx, wy, wz);
+    c.group.worldToLocal(_v);
+    const px = (pivot && pivot.x) || 0, py = (pivot && pivot.y) || 0, pz = (pivot && pivot.z) || 0;
+    const dx = _v.x - px, dz = _v.z - pz;
+    const bearing = Math.atan2(dx, -dz);
+    const horiz = Math.hypot(dx, dz);
+    const elev = Math.atan2(_v.y - py, horiz);
+    return { bearing, elev };
+  }
+  // v1.9.6: sweep-clear elevation intervals (degrees) for one turret
+  // at one train bearing, from the carrier's shared _barrelSweepClear
+  // — the same test the fire gate's sweep half uses, so the table and
+  // the gate cannot drift. Built on a 0.5° grid, cached by (turret,
+  // bearing degree): the geometry is static, so a bin is computed
+  // once per sweep through it. T4-forward is non-contiguous
+  // ([-35,-34] ∪ [+27,+75]) — intervals are kept as a list, never
+  // merged into one range.
+  _clearIntervals(def, bearing) {
+    if (!this._sweepTable) this._sweepTable = new Map();
+    const key = def.idx + ':' + Math.round(bearing * 180 / Math.PI);
+    let iv = this._sweepTable.get(key);
+    if (iv) return iv;
+    iv = [];
+    let start = null;
+    for (let eDeg = -75; eDeg <= 75; eDeg += 0.5) {
+      const ok = this.carrier._barrelSweepClear(def, bearing, eDeg * Math.PI / 180);
+      if (ok && start === null) start = eDeg;
+      if ((!ok || eDeg >= 75) && start !== null) {
+        iv.push([start, ok ? 75 : eDeg - 0.5]);
+        start = null;
+      }
+    }
+    this._sweepTable.set(key, iv);
+    return iv;
+  }
+  // v1.9.6: clamp an elevation (degrees) into the sweep-clear
+  // interval nearest it at this bearing, with a 0.5° safety margin
+  // inside each interval edge (a 1° interval collapses to its
+  // midpoint rather than vanishing). Non-contiguous intervals pick
+  // the nearest edge — never a binary search over a merged range.
+  // The caller clamps the STEPPED value each frame, not wantElev:
+  // the turret parks at the edge on its approach side and the slew
+  // path never crosses a blocked gap.
+  _clampElevToClear(def, bearing, elevDeg) {
+    const iv = this._clearIntervals(def, bearing);
+    if (!iv.length) return elevDeg; // no clear pose at this bearing — hold (should not happen)
+    const M = 0.5; // deg safety margin inside the interval edge
+    let best = null, bestD = Infinity;
+    for (const [lo, hi] of iv) {
+      let a = lo + M, b = hi - M;
+      if (a > b) { const mid = (lo + hi) / 2; a = b = mid; }
+      if (elevDeg >= a && elevDeg <= b) return elevDeg;
+      const d = elevDeg < a ? a - elevDeg : elevDeg - b;
+      if (d < bestD) { bestD = d; best = elevDeg < a ? a : b; }
+    }
+    return best;
+  }
   // v1.7.7: ventral arc — full 360° train, but the shot must clear the
   // own hull (ray-march + barrel sweep, carrier._ventralClear). A fixed
   // bearing limit would be a lie for a ventral gun: the limit is
@@ -556,16 +623,23 @@ export class RailgunSystem {
     // here — it lives in airdefense.js, not in this system.
     if (c.side === 'enemy' && G.enemyAI === 'passive') return;
     const focus = this._focusTarget(G);
-    // Railgun target: score each live foe (spec §1.5).
+    // Railgun target: score each live foe (spec §1.5). v1.9.6: a
+    // target is dropped ENTIRELY — not scored, not tracked, no slew
+    // toward it — unless at least one LIVE turret has it in the FULL
+    // _inArc (sweep + slug ray, ship-local frame, per-turret pivot).
+    // A target the ship could only reach by pointing a barrel through
+    // her own hull is not a target at all; re-pick is live per tick,
+    // not a blacklist (a target that comes into arc re-enters).
     const scored = [];
     for (const t of foes) {
       const range = Math.hypot(t.x - c.x, t.y - c.y, t.z - c.z);
       if (range > RAILGUN_RANGE) continue;
-      const { bearing, elev } = this._bearingElevTo(t.x, t.y, t.z);
-      // v1.9.0: a target is in arc when ANY live turret can bear on
-      // it — a battleship's forward pair covers the bow, her aft pair
-      // the stern, and a target abeam may be in arc for none.
-      const inArc = this.turrets.some(d => !this._turretDead(d) && this._inArc(bearing, elev, d));
+      const inArc = this.turrets.some(d => {
+        if (this._turretDead(d)) return false;
+        const be = this._bearingElevLocal(t.x, t.y, t.z, d.pivot);
+        return this._inArc(be.bearing, be.elev, d);
+      });
+      if (!inArc) continue;
       let score = 0;
       if (focus === t) score += 20;
       if (inArc) score += 30;
@@ -578,8 +652,8 @@ export class RailgunSystem {
       scored.push({ t, range, inArc, score });
     }
     scored.sort((a, b) => b.score - a.score);
-    // A target out of arc still scores (the ship may turn to bring the
-    // guns to bear) — but fire only happens in arc (see update()).
+    // v1.9.6: out-of-arc targets never reach this ranking (dropped
+    // above) — fire only happens in arc (see update()).
     // v1.7.2: careful fire — walk the ranking best-first and take the
     // first target whose line from the muzzle is clear of friendly
     // hulls. A teammate in the way holds the shot for that target (an
@@ -918,6 +992,20 @@ export class RailgunSystem {
     // targetable again — this is a live check, not a blacklist.
     if (this.target && !this.target.alive) this.target = null;
     if (this.rocketTarget && !this.rocketTarget.alive) this.rocketTarget = null;
+    // v1.9.6: per-frame arc re-check (covers the 0.5 s FC-tick gap):
+    // a target no LIVE turret can bear on in the FULL arc is dropped
+    // here, before any turret slews toward it. Live per frame, not a
+    // blacklist — a target that comes back into arc is re-picked by
+    // _fireControl next tick. Rocket target, CIWS and SAM untouched.
+    if (this.target) {
+      const tgt = this.target;
+      const anyArc = this.turrets.some(d => {
+        if (this._turretDead(d)) return false;
+        const be = this._bearingElevLocal(tgt.x, tgt.y, tgt.z, d.pivot);
+        return this._inArc(be.bearing, be.elev, d);
+      });
+      if (!anyArc) this.target = null;
+    }
     // v1.9.0: train + charge + fire PER TURRET. The target bearing /
     // elevation are ship-relative, so every turret aims at the same
     // bearing; each turret slews, charges and fires on its own reload,
@@ -925,26 +1013,49 @@ export class RailgunSystem {
     // aft crosses the superstructure; an aft turret firing forward
     // does the same). The ventral mount is def[0] with its state on
     // this system (see constructor); HB turrets carry theirs on the def.
-    let wantYaw = 0, wantElev = 0;
+    // v1.9.6: aim is per turret in the SHIP-LOCAL frame (own
+    // pitch/roll honoured, pivot-relative), and with no target each
+    // turret rests at its HOME bearing — forward turrets 0°, aft
+    // turrets 180°, elev 0° — all sweep-clear. (All resting at 0°/0°
+    // was itself the T4 violation.) The clamp applies regardless of
+    // the helicarrier hold state: turrets train while held.
+    let aimX = null, aimY = null, aimZ = null;
     if (this.target) {
       const range = Math.hypot(this.target.x - c.x, this.target.y - c.y, this.target.z - c.z);
       const tof = range / RAILGUN_MUZZLE_V;
-      const ax = this.target.x + (this.target.vx || 0) * tof;
-      const ay = this.target.y + (this.target.vy || 0) * tof;
-      const az = this.target.z + (this.target.vz || 0) * tof;
-      const { bearing, elev } = this._bearingElevTo(ax, ay, az);
-      wantYaw = bearing;
-      wantElev = elev;
+      aimX = this.target.x + (this.target.vx || 0) * tof;
+      aimY = this.target.y + (this.target.vy || 0) * tof;
+      aimZ = this.target.z + (this.target.vz || 0) * tof;
     }
     for (const def of this.turrets) {
       if (this._turretDead(def)) continue;
       const st = def.kind === 'ventral' ? this : def;
       const angKey = def.kind === 'ventral' ? 'elev' : 'elevAng';
+      // v1.9.6: per-turret aim (lead point, ship-local, pivot-relative)
+      // or the turret's home rest bearing with no target.
+      let wantYaw, wantElev;
+      if (aimX !== null) {
+        const be = this._bearingElevLocal(aimX, aimY, aimZ, def.pivot);
+        wantYaw = be.bearing;
+        wantElev = be.elev;
+      } else {
+        wantYaw = def.fwd ? 0 : Math.PI;
+        wantElev = 0;
+      }
       const yawStep = TURRET_SLEW_YAW * dt;
       st.trainYaw += clamp(angDiff(wantYaw, st.trainYaw), -yawStep, yawStep);
       const elevStep = TURRET_SLEW_ELEV * dt;
       st[angKey] += clamp(wantElev - st[angKey], -elevStep, elevStep);
       st[angKey] = clamp(st[angKey], RAILGUN_ELEV_MIN * Math.PI / 180, RAILGUN_ELEV_MAX * Math.PI / 180);
+      // v1.9.6: pose clamp, per frame, per turret — the stepped
+      // elevation is clamped into the sweep-clear interval nearest it
+      // at the CURRENT trainYaw (table from the shared sweep test),
+      // so the slew path stays clear, not just the endpoint. A turret
+      // starting from an illegal pose (e.g. T4 at rest 0°/0°) snaps to
+      // the nearest clear edge on the first frame; a turret already
+      // clear parks at the edge on its approach side and never enters
+      // a blocked gap.
+      st[angKey] = this._clampElevToClear(def, st.trainYaw, st[angKey] * 180 / Math.PI) * Math.PI / 180;
       if (def.train) def.train.rotation.y = def.homeYaw - st.trainYaw;
       if (def.elevGroup) def.elevGroup.rotation.x = def.elevSign * st[angKey];
       // Recoil slide (visual, driven from the system state): the
@@ -967,7 +1078,7 @@ export class RailgunSystem {
       if (this.gunsLive && this.target && !this._railgunHeld()) {
         const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL * 2
           && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL * 2;
-        const tgtBE = this._bearingElevTo(this.target.x, this.target.y, this.target.z);
+        const tgtBE = this._bearingElevLocal(this.target.x, this.target.y, this.target.z, def.pivot);
         if (nextReload > 0 && nextReload < 2 && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev, def)) {
           charge = 1 - nextReload / 2;
         }
@@ -992,7 +1103,6 @@ export class RailgunSystem {
     if (this.target) {
       const tgt = this.target;
       const range = Math.hypot(tgt.x - c.x, tgt.y - c.y, tgt.z - c.z);
-      const { bearing, elev } = this._bearingElevTo(tgt.x, tgt.y, tgt.z);
       if (tgt.alive && range <= RAILGUN_RANGE) {
         const held = this._railgunHeld();
         let wouldFire = false; // a ready, aimed, in-arc gun suppressed by the hold
@@ -1000,9 +1110,20 @@ export class RailgunSystem {
           if (this._turretDead(def)) continue;
           const st = def.kind === 'ventral' ? this : def;
           const angKey = def.kind === 'ventral' ? 'elev' : 'elevAng';
+          // v1.9.6: on-target against the per-turret lead aim, and the
+          // arc check against the same turret's local-frame bearing to
+          // the target's CURRENT position (pivot-relative, as in
+          // _fireControl and the per-frame re-check).
+          let wantYaw = 0, wantElev = 0;
+          if (aimX !== null) {
+            const be = this._bearingElevLocal(aimX, aimY, aimZ, def.pivot);
+            wantYaw = be.bearing;
+            wantElev = be.elev;
+          }
           const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL
             && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL;
-          if (!onTarget || !this._inArc(bearing, elev, def)) continue;
+          const beNow = this._bearingElevLocal(tgt.x, tgt.y, tgt.z, def.pivot);
+          if (!onTarget || !this._inArc(beNow.bearing, beNow.elev, def)) continue;
           if (def.kind === 'ventral') {
             for (let i = 0; i < 2; i++) {
               if (this.reloadT[i] <= 0) {

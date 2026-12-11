@@ -3357,6 +3357,231 @@ export class BreakupPiece {
 let _carrierSeq = 0;
 let _pieceSeq = 0; // breakup-piece ids (collisions.js pair keys + probe logs)
 
+// v1.9.6 item 2 (damage primary package, §1a): the irregular decal
+// atlas — procedural canvas textures, built fresh here (AF one-atlas
+// grammar, own drawing, no AF asset/texture/code copied; the
+// CanvasTexture precedent is vfx.js makeFireTexture/makeSmokeTexture).
+// The v1.9.4 "black coin" read came from two concentric CircleGeometry
+// discs: a clean circle reads as paint, not burn. Each shape is drawn
+// in white-on-transparent (alpha = scorch density) and tinted by the
+// decal material's colour, so one atlas serves every zone and both
+// liveries. Shapes are 256 px, drawn once, lazily (first decal), and
+// shared by every ship — zero per-ship cost, zero pool, zero per-frame
+// cost. Shape selection is a pure function of (zone key, band) —
+// _dmgShapeFor — never Math.random() at rebuild time, so a band change
+// never reshuffles a zone's shape.
+let _dmgAtlas = null;
+function _dmgCanvas(seed) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  return { c, g: c.getContext('2d'), rnd: mulberry32(seed) };
+}
+function _dmgRadialMask(g) {
+  // Soft alpha falloff at the rim — a hard-edged blotch reads as a
+  // sticker (design §1a risk i). The existing two-layer opacity trick
+  // is kept on top of this.
+  g.globalCompositeOperation = 'destination-in';
+  const m = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  m.addColorStop(0, 'rgba(255,255,255,1)');
+  m.addColorStop(0.7, 'rgba(255,255,255,0.9)');
+  m.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = m; g.fillRect(0, 0, 256, 256);
+  g.globalCompositeOperation = 'source-over';
+}
+function _dmgRimBites(g, rnd, n, depth) {
+  // Torn/fractal edge: erase ragged bites around the rim.
+  g.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, rad = 6 + rnd() * depth;
+    const x = 128 + Math.cos(a) * 112, y = 128 + Math.sin(a) * 112;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(0,0,0,0.6)'); lg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  g.globalCompositeOperation = 'source-over';
+}
+function _dmgDrawBlotch(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Irregular blob: overlapping soft lobes, denser in the middle.
+  for (let i = 0; i < 16; i++) {
+    const a = rnd() * Math.PI * 2, r = Math.pow(rnd(), 0.6) * 52;
+    const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r, rad = 14 + rnd() * 30;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, `rgba(255,255,255,${0.35 + rnd() * 0.45})`);
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  _dmgRimBites(g, rnd, 12, 14);
+  _dmgRadialMask(g);
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawStarburst(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Radial blast scar: 11 spokes fading out from a dark centre.
+  const n = 11;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + (rnd() - 0.5) * 0.25;
+    const len = 88 + rnd() * 30, w = 5 + rnd() * 6;
+    const x0 = 128 + Math.cos(a) * 10, y0 = 128 + Math.sin(a) * 10;
+    const x1 = 128 + Math.cos(a) * len, y1 = 128 + Math.sin(a) * len;
+    const px = -Math.sin(a) * w / 2, py = Math.cos(a) * w / 2;
+    const grad = g.createLinearGradient(x0, y0, x1, y1);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = grad;
+    g.beginPath();
+    g.moveTo(x0 + px, y0 + py); g.lineTo(x1, y1); g.lineTo(x0 - px, y0 - py);
+    g.closePath(); g.fill();
+  }
+  const core = g.createRadialGradient(128, 128, 0, 128, 128, 26);
+  core.addColorStop(0, 'rgba(255,255,255,0.98)');
+  core.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = core; g.fillRect(102, 102, 52, 52);
+  _dmgRadialMask(g);
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawStreakFan(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Streak fan: 7 streaks fanning toward the BOTTOM of the canvas.
+  // Canvas top maps to plane +y, which after rotation.x=-PI/2 is
+  // carrier -z (bow) — so canvas-bottom streaks trail toward the
+  // stern (+z). The axis sign is verified on a rendered frame, not
+  // trusted from this comment (design §1b risk i).
+  for (let i = 0; i < 7; i++) {
+    const a = Math.PI / 2 + (rnd() - 0.5) * 1.2; // straight down +/- ~34 deg
+    const len = 95 + rnd() * 30, w = 4 + rnd() * 7;
+    const x0 = 128 + (rnd() - 0.5) * 14, y0 = 128 + (rnd() - 0.5) * 14;
+    const x1 = x0 + Math.cos(a) * len, y1 = y0 + Math.sin(a) * len;
+    const px = -Math.sin(a) * w / 2, py = Math.cos(a) * w / 2;
+    const grad = g.createLinearGradient(x0, y0, x1, y1);
+    grad.addColorStop(0, 'rgba(255,255,255,0.85)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = grad;
+    g.beginPath();
+    g.moveTo(x0 + px, y0 + py); g.lineTo(x1, y1); g.lineTo(x0 - px, y0 - py);
+    g.closePath(); g.fill();
+  }
+  const core = g.createRadialGradient(128, 128, 0, 128, 128, 22);
+  core.addColorStop(0, 'rgba(255,255,255,0.9)');
+  core.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = core; g.fillRect(106, 106, 44, 44);
+  _dmgRadialMask(g);
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawRing(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Ring-with-hot-centre: a dark annulus (the crater rim read) with a
+  // less-dense centre — the reactor scorch shape.
+  g.strokeStyle = 'rgba(255,255,255,0.92)';
+  g.lineWidth = 17;
+  g.beginPath(); g.arc(128, 128, 46, 0, Math.PI * 2); g.stroke();
+  const core = g.createRadialGradient(128, 128, 0, 128, 128, 20);
+  core.addColorStop(0, 'rgba(255,255,255,0.55)');
+  core.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = core; g.fillRect(108, 108, 40, 40);
+  _dmgRimBites(g, rnd, 8, 10);
+  _dmgRadialMask(g);
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawCrater(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Crater: dense dark pit + bumpy raised rim + speckles.
+  const core = g.createRadialGradient(128, 128, 0, 128, 128, 30);
+  core.addColorStop(0, 'rgba(255,255,255,0.98)');
+  core.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = core; g.fillRect(98, 98, 60, 60);
+  for (let i = 0; i < 12; i++) {
+    const a = rnd() * Math.PI * 2, r = 38 + rnd() * 14;
+    const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r, rad = 8 + rnd() * 12;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(255,255,255,0.8)');
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  _dmgRimBites(g, rnd, 10, 12);
+  _dmgRadialMask(g);
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawCrack(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Spiderweb crack for the bridge windows: thin branching lines,
+  // biased horizontal (the decal plane is ~3x wider than tall, so the
+  // web stretches across the window band). No radial mask — the crack
+  // spans the plane.
+  g.strokeStyle = 'rgba(255,255,255,0.95)';
+  g.lineCap = 'round';
+  const cx = 128, cy = 128;
+  for (let i = 0; i < 9; i++) {
+    const a0 = (rnd() - 0.5) * 0.9 + (i % 2 === 0 ? 0 : Math.PI); // mostly horizontal
+    let x = cx, y = cy, a = a0;
+    g.lineWidth = 3;
+    g.beginPath(); g.moveTo(x, y);
+    for (let s = 0; s < 3; s++) {
+      const len = 28 + rnd() * 30;
+      x += Math.cos(a) * len; y += Math.sin(a) * len;
+      g.lineTo(x, y);
+      a += (rnd() - 0.5) * 1.1;
+      g.lineWidth = Math.max(1, 3 - s);
+    }
+    g.stroke();
+  }
+  // A few concentric arc fragments, like a struck pane.
+  for (let i = 0; i < 3; i++) {
+    g.lineWidth = 2;
+    g.beginPath();
+    g.arc(cx, cy, 30 + i * 22, rnd() * Math.PI * 2, rnd() * Math.PI + 1.2);
+    g.stroke();
+  }
+  return new THREE.CanvasTexture(c);
+}
+function _dmgDrawRagged(seed) {
+  const { c, g, rnd } = _dmgCanvas(seed);
+  // Chipped rotor-blur disc: a full disc with irregular notches cut
+  // out of the rim, so a damaged fan's blur reads ragged, not clean.
+  const disc = g.createRadialGradient(128, 128, 0, 128, 128, 124);
+  disc.addColorStop(0, 'rgba(255,255,255,0.95)');
+  disc.addColorStop(0.85, 'rgba(255,255,255,0.9)');
+  disc.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = disc; g.fillRect(0, 0, 256, 256);
+  g.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2 + (rnd() - 0.5) * 0.4;
+    const depth = 14 + rnd() * 22, w = 8 + rnd() * 14;
+    const x = 128 + Math.cos(a) * 116, y = 128 + Math.sin(a) * 116;
+    g.save(); g.translate(x, y); g.rotate(a);
+    g.fillStyle = 'rgba(0,0,0,0.9)';
+    g.beginPath(); g.moveTo(-w / 2, 0); g.lineTo(0, -depth); g.lineTo(w / 2, 0); g.closePath(); g.fill();
+    g.restore();
+  }
+  g.globalCompositeOperation = 'source-over';
+  return new THREE.CanvasTexture(c);
+}
+function dmgAtlas() {
+  if (_dmgAtlas) return _dmgAtlas;
+  _dmgAtlas = {
+    blotch: _dmgDrawBlotch(1101), starburst: _dmgDrawStarburst(1102),
+    streakFan: _dmgDrawStreakFan(1103), ring: _dmgDrawRing(1104),
+    crater: _dmgDrawCrater(1105), crack: _dmgDrawCrack(1106),
+    ragged: _dmgDrawRagged(1107),
+  };
+  return _dmgAtlas;
+}
+// FNV-1a string hash — the seed for every deterministic damage choice.
+function _dmgHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+// Shape selection: a pure function of (zone key, band). Magazine and
+// turret roofs get the starburst at band 2+ (the blast read); the
+// reactor gets the ring at band 2+; everything else hashes between
+// blotch and streakFan so neighbouring zones do not all match.
+function _dmgShapeFor(key, band) {
+  if (key.startsWith('turret:')) return band >= 2 ? 'starburst' : 'blotch';
+  if (key === 'zone:magazine') return band >= 2 ? 'starburst' : 'blotch';
+  if (key === 'zone:reactor') return band >= 2 ? 'ring' : 'blotch';
+  return (_dmgHash(key + ':' + band) % 3 === 0) ? 'streakFan' : 'blotch';
+}
+
 export class Helicarrier {
   constructor(opts) {
     // opts: { template, side:'player'|'enemy', name, x, z, heading, alt, vfx, shipType }
@@ -3558,8 +3783,12 @@ export class Helicarrier {
     // materials (the template shares DM.windowGlow/DM.redNav/DM.greenNav
     // across all carriers — killing one ship's lights must not kill
     // every ship's). A dead bridge sets their emissiveIntensity to 0.
+    // v1.9.6: the BB's windows are named 'island_bridge_windows', not
+    // 'islandBridgeWindows' — match both, or a BB bridge death would
+    // zero the SHARED template material for every battleship (and the
+    // band-2 window dim would hit the whole fleet).
     this.group.traverse(o => {
-      if (o.isMesh && (o.name === 'islandBridgeWindows' || o.name === 'islandNavPort' || o.name === 'islandNavStbd')) {
+      if (o.isMesh && (o.name === 'islandBridgeWindows' || o.name === 'island_bridge_windows' || o.name === 'islandNavPort' || o.name === 'islandNavStbd')) {
         o.material = o.material.clone();
         this._islandLights.push(o);
       }
@@ -3820,6 +4049,46 @@ export class Helicarrier {
       });
     });
   }
+  // v1.9.6: the barrel-sweep half of the clearance test, shared by
+  // _hbClear/_ventralClear AND by RailgunSystem's pose-clamp table —
+  // one function, so the table and the fire gate cannot drift. The
+  // 22 m BB barrel (0.55 m margin) must clear the hull, the
+  // superstructure and every SISTER turret's solid box; the 16 m
+  // ventral barrel (2 m hull margin) must clear the hull and the
+  // ventral fairing. The slug ray is NOT part of this test: a pose
+  // is legal when the barrel itself is clear, even where the slug
+  // ray is blocked (that is what the full test gates fire on).
+  _barrelSweepClear(def, bearing, elev) {
+    const cb = Math.cos(bearing), sb = Math.sin(bearing);
+    const ce = Math.cos(elev), se = Math.sin(elev);
+    const dx = sb * ce, dy = se, dz = -cb * ce; // firing direction, carrier-local
+    if (def && def.kind === 'hb') {
+      const px = def.pivot.x, py = def.pivot.y, pz = def.pivot.z;
+      const inBox = (x, y, z, b, m) => Math.abs(x) <= b.x + m && y >= b.yLo - m && y <= b.yHi + m && z >= b.zLo - m && z <= b.zHi + m;
+      const blocked = (x, y, z, m) => {
+        if (this._pointInHull(x, y, z, m)) return true;
+        if (inBox(x, y, z, HB_SUPERSTRUCTURE_BOX, m)) return true;
+        for (const o of this.turretDefs) {
+          if (o === def) continue;
+          if (inBox(x, y, z, o.solidBox, m)) return true;
+        }
+        return false;
+      };
+      for (let f = 0; f <= 1.0001; f += 1 / 8) {
+        const x = px + dx * 22 * f, y = py + dy * 22 * f, z = pz + dz * 22 * f;
+        if (blocked(x, y, z, 0.55)) return false;
+      }
+      return true;
+    }
+    for (let f = 0; f <= 1.0001; f += 1 / 8) {
+      const x = VENTRAL_PIVOT.x + dx * 16 * f;
+      const y = VENTRAL_PIVOT.y + dy * 16 * f;
+      const z = VENTRAL_PIVOT.z + dz * 16 * f;
+      if (this._pointInHull(x, y, z, 2)) return false;
+      if (this._pointInFairing(x, y, z)) return false;
+    }
+    return true;
+  }
   // v1.9.0: HELIBATTLESHIP turret hull clearance — the deck-turret
   // twin of _ventralClear. Full 360° train, but the shot must clear
   // the own hull (ray-march + barrel sweep, 2 m slug margin / 0.55 m
@@ -3835,7 +4104,11 @@ export class Helicarrier {
     const cb = Math.cos(bearing), sb = Math.sin(bearing);
     const ce = Math.cos(elev), se = Math.sin(elev);
     const dx = sb * ce, dy = se, dz = -cb * ce; // firing direction, carrier-local
-    const px = def.pivot.x, py = def.pivot.y, pz = def.pivot.z;
+    // Barrel sweep: the 22 m barrel pivoting at the turret pivot must
+    // not clip the hull, the superstructure or a sister turret.
+    if (!this._barrelSweepClear(def, bearing, elev)) return false;
+    // Slug ray: from the muzzle, 4 m steps to 500 m.
+    const mx = def.muzzleLocal.x, my = def.muzzleLocal.y, mz = def.muzzleLocal.z;
     const inBox = (x, y, z, b, m) => Math.abs(x) <= b.x + m && y >= b.yLo - m && y <= b.yHi + m && z >= b.zLo - m && z <= b.zHi + m;
     const blocked = (x, y, z, m) => {
       if (this._pointInHull(x, y, z, m)) return true;
@@ -3846,14 +4119,6 @@ export class Helicarrier {
       }
       return false;
     };
-    // Barrel sweep: the 22 m barrel pivoting at the turret pivot must
-    // not clip the hull, the superstructure or a sister turret.
-    for (let f = 0; f <= 1.0001; f += 1 / 8) {
-      const x = px + dx * 22 * f, y = py + dy * 22 * f, z = pz + dz * 22 * f;
-      if (blocked(x, y, z, 0.55)) return false;
-    }
-    // Slug ray: from the muzzle, 4 m steps to 500 m.
-    const mx = def.muzzleLocal.x, my = def.muzzleLocal.y, mz = def.muzzleLocal.z;
     for (let r = 4; r <= 500; r += 4) {
       const x = mx + dx * r, y = my + dy * r, z = mz + dz * r;
       if (Math.abs(z) > 166) return true;
@@ -3885,13 +4150,7 @@ export class Helicarrier {
     // ventral fairing (its nose is the binding surface at max
     // forward elevation — the barrel passes ~1.4 m under the
     // flat-bottom edge at +38 deg).
-    for (let f = 0; f <= 1.0001; f += 1 / 8) {
-      const x = VENTRAL_PIVOT.x + dx * 16 * f;
-      const y = VENTRAL_PIVOT.y + dy * 16 * f;
-      const z = VENTRAL_PIVOT.z + dz * 16 * f;
-      if (this._pointInHull(x, y, z, 2)) return false;
-      if (this._pointInFairing(x, y, z)) return false;
-    }
+    if (!this._barrelSweepClear(null, bearing, elev)) return false;
     // Slug ray: from the muzzle, 4 m steps to 500 m. The ray moves
     // monotonically away from the hull; any step inside the hull volume
     // is a block, and passing the bow/stern tips (|z| > 166) is clear.
@@ -4190,6 +4449,13 @@ export class Helicarrier {
       pitch: this.pitch, roll: this.roll, heading: this.heading,
       lift: this.liftFrac,
     };
+    // v1.9.6: tier store for the phase-2 tiered scorch (§1i-B) —
+    // max-wins per zone, written here and in detonate(). The visuals
+    // do not read it yet; the follow-up is a one-line shape/radius
+    // pick in _dmgDecal. Tiers: 1 light (<40), 2 heavy (40-99),
+    // 3 detonation-class (>=100, or any detonate()).
+    this._dmgTier = this._dmgTier || {};
+    this._dmgTier[zoneKey] = Math.max(this._dmgTier[zoneKey] || 0, amount >= 100 ? 3 : amount >= 40 ? 2 : 1);
     const wp = this.deckPoint(Math.max(-this.deckHalfX, Math.min(this.deckHalfX, lx)), Math.max(-this.deckHalfZ, Math.min(this.deckHalfZ, lz)));
     const szF = CARRIER_LEN / 42;
     const magHit = zoneKey === 'magazine';
@@ -4199,8 +4465,28 @@ export class Helicarrier {
     // v1.3.0 (H): a scorch decal is applied on EVERY hit, quiet or not —
     // Hurricane calls addScorch in both damage paths. Only the flash/FX
     // is skipped for quiet ticks.
-    this.scorches.push(ctx.vfx.addScorch(this.group, lx, this.deckYAt(lz) + 1, lz, 14));
-    if (this.scorches.length > 20) { const s = this.scorches.shift(); this.group.remove(s); }
+    // v1.9.6 hygiene (§1c limited): the persistent hit mark is a mesh
+    // starburst now, not the addScorch sprite — a sprite ignores the
+    // _separatePiece clip planes and floats on every fragment after a
+    // breakup. Radius by hit severity: 10 light / 18 heavy / 28
+    // detonation-class. Turret hits mark the turret roof (level, at
+    // roof height); hull/pod hits mark the deck at the hit point,
+    // clamped onto the deck. (The travelling-front trail still uses
+    // addScorch — capped at 20, FIFO, transient; see residuals.)
+    {
+      const blastR = amount >= 100 ? 28 : amount >= 40 ? 18 : 10;
+      if (zoneKey.startsWith('turret:')) {
+        const st = HB_TURRET_STATIONS[+zoneKey.split(':')[1]];
+        if (st) this._dmgBlast(zoneKey, 0, st.z, blastR, { ly: st.barrelY + 2.95, tilt: 0 });
+        else this._dmgBlast(zoneKey, lx, lz, blastR);
+      } else if (zoneKey.startsWith('pod:')) {
+        this._dmgBlast(zoneKey, lx, lz, blastR);
+      } else {
+        const clx = Math.max(-deckHalfWidthAt(lz) + 2, Math.min(deckHalfWidthAt(lz) - 2, lx));
+        const clz = Math.max(-this.deckHalfZ + 2, Math.min(this.deckHalfZ - 2, lz));
+        this._dmgBlast(zoneKey, clx, clz, blastR);
+      }
+    }
     if (!opts || !opts.quiet) {
       ctx.vfx.hitFX(wp.x, wp.y + 4, wp.z, amount, szF, magHit);
     }
@@ -4334,6 +4620,9 @@ export class Helicarrier {
     return this.y > seaH;
   }
   detonate(ctx, zoneKey) {
+    // v1.9.6: a detonation is tier 3 in the _dmgTier store (max-wins).
+    this._dmgTier = this._dmgTier || {};
+    this._dmgTier[zoneKey] = 3;
     // v1.7.2: returns true iff the detonation actually changed the
     // ship's fate (started a fall or a breakup). The fire loop relies
     // on this — a no-op detonation must NOT skip the state dispatch
@@ -5405,7 +5694,10 @@ export class Helicarrier {
       ctx.vfx.spawnSprite(wp.x, wp.y + 2, wp.z, 0.4, 14, 14, 1.0, 0xff8c2e, 0.9, true, 'fire');
       const sm = ctx.vfx.spawnSprite(wp.x, wp.y + 6, wp.z, 3.0, 12, 12, 0.5, 0x141414, 0.55, false, 'smoke');
       sm.vy = 3;
-      ctx.vfx.addScorch(this.group, 0, st.barrelY + 2.9, st.z, 14);
+      // v1.9.6 hygiene: the death scorch is a mesh starburst on the
+      // roof, not the addScorch sprite (R1 — sprites float on
+      // fragments after breakup).
+      this._dmgBlast('turret:' + ti, 0, st.z, 14, { ly: st.barrelY + 2.95, tilt: 0 });
     }
   }
   // v1.6.0 D3: a pod destroyed by damage/fire leaves a scorched husk —
@@ -5453,22 +5745,65 @@ export class Helicarrier {
     for (const m of old) { if (m.parent) m.parent.remove(m); m.geometry.dispose(); m.material.dispose(); }
     this._dmgDecals[key] = [];
   }
-  _dmgDecal(key, lx, ly, lz, radius, band) {
+  // v1.9.6: deck-slope tilt for flat damage planes. The heli deck is
+  // sloped (DECK_PROFILE, 0.125) — a flat 36 m disc at band 3 would
+  // bury its uphill edge ~4 m under the deck. Tilt the plane to the
+  // local slope so it hugs the deck. Clamped: the BB deck is flat
+  // with a step at z 22-26, where a finite difference would spike.
+  _deckTilt(lz) {
+    const d = 5;
+    const s = (this.deckYAt(lz + d) - this.deckYAt(lz - d)) / (2 * d);
+    return -Math.atan(Math.max(-0.2, Math.min(0.2, s)));
+  }
+  _dmgDecal(key, lx, ly, lz, radius, band, opts = {}) {
     this._dmgClearDecal(key);
     if (!band || radius <= 0) return;
-    const op = [0, 0.45, 0.6, 0.75][band];
-    const mk = (r, o, dy) => {
-      const mesh = new THREE.Mesh(new THREE.CircleGeometry(r, 24),
-        new THREE.MeshBasicMaterial({ color: 0x070707, transparent: true, opacity: o, depthWrite: false }));
-      mesh.rotation.x = -Math.PI / 2;
+    const atlas = dmgAtlas();
+    // v1.9.6 §1a: the irregular atlas replaces the black coins. Shape
+    // is a pure function of (key, band); rotation and the 1.0-1.4x
+    // along-ship stretch are seeded from the same hash, so a rebuild
+    // never reshuffles the damage. Two layers kept (wide faint outer
+    // + dark heart). Fuel/oil zones get the dark brown-grey variant.
+    const shape = opts.shape || _dmgShapeFor(key, band);
+    const tex = atlas[shape] || atlas.blotch;
+    const h = _dmgHash(key + ':' + band + ':' + shape);
+    const rot = opts.rot !== undefined ? opts.rot : (h % 360) * Math.PI / 180;
+    const stretchY = opts.stretchY !== undefined ? opts.stretchY : 1 + (h % 40) / 100;
+    const color = opts.color !== undefined ? opts.color : ((key === 'zone:engines' || key.startsWith('pod:')) ? 0x14100c : 0x070707);
+    const op = [0, 0.45, 0.6, 0.75][band] * (opts.opacityMul || 1);
+    const tilt = opts.tilt !== undefined ? opts.tilt : this._deckTilt(lz);
+    const mk = (r, o, dy, tex2) => {
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(r * 2, r * 2),
+        new THREE.MeshBasicMaterial({ color, map: tex2 || tex, transparent: true, opacity: o, depthWrite: false }));
+      mesh.rotation.set(-Math.PI / 2 + tilt, 0, rot);
       mesh.position.set(lx, ly + dy, lz);
+      mesh.scale.set(1, stretchY, 1);
       mesh.name = 'dmgDecal';
       this.group.add(mesh);
       return mesh;
     };
-    // Two concentric discs: a wide faint char ring + a smaller dark
-    // heart — reads as a burnt patch with a soft edge, not a black coin.
     this._dmgDecals[key] = [mk(radius, op * 0.6, 0), mk(radius * 0.55, op, 0.05)];
+  }
+  // v1.9.6 hygiene (§1c limited): the persistent hit mark is a MESH
+  // starburst now, not the addScorch sprite (a sprite ignores the
+  // _separatePiece clip planes and floats on every fragment). One per
+  // hard hit, capped at 3 per zone — a rocket barrage must not paint
+  // the deck solid black. Stored per zone so the cap is enforced and
+  // the meshes are removed with the carrier, never orphaned.
+  _dmgBlast(zoneKey, lx, lz, radius, opts = {}) {
+    this._dmgBlast = this._dmgBlast || {};
+    const list = this._dmgBlast[zoneKey] || (this._dmgBlast[zoneKey] = []);
+    const ly = opts.ly !== undefined ? opts.ly : this.deckYAt(lz) + 0.65;
+    const tilt = opts.tilt !== undefined ? opts.tilt : this._deckTilt(lz);
+    const h = _dmgHash(zoneKey + ':blast:' + list.length);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2),
+      new THREE.MeshBasicMaterial({ color: 0x070707, map: dmgAtlas().starburst, transparent: true, opacity: 0.7, depthWrite: false }));
+    mesh.rotation.set(-Math.PI / 2 + tilt, 0, (h % 360) * Math.PI / 180);
+    mesh.position.set(lx, ly, lz);
+    mesh.name = 'dmgBlast';
+    this.group.add(mesh);
+    list.push(mesh);
+    while (list.length > 3) { const old = list.shift(); if (old.parent) old.parent.remove(old); old.geometry.dispose(); old.material.dispose(); }
   }
   _dmgScorchMeshes(pred) {
     const mat = new THREE.MeshStandardMaterial({ color: 0x2a2a2e, roughness: 1, metalness: 0.1 });
@@ -5479,9 +5814,11 @@ export class Helicarrier {
     this._dmgDecals = this._dmgDecals || {};
     this._dmgBand = this._dmgBand || {};
     this._dmgApplied = this._dmgApplied || {};
+    this._dmgTier = this._dmgTier || {};
     const isIslandMesh = (o) => o.isMesh && (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
       o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
       o.name === 'islandAntenna' || o.name === 'islandPanelLine');
+    const isBridgeWindow = (o) => o.isMesh && /bridge.?windows/i.test(o.name || '');
     // Hull zones — anchor from the established zoneAnchors (deck at
     // midships, since the deck zone IS the deck).
     const anchor = {};
@@ -5494,18 +5831,51 @@ export class Helicarrier {
       if (this._dmgBand[key] === band) continue;
       this._dmgBand[key] = band;
       const a = anchor[zk] || { lx: 0, lz: 0 };
-      const radius = [0, 12, 20, 30][band] * (zk === 'magazine' || zk === 'reactor' ? 1.2 : 1);
+      // v1.9.6: band-3 radius bump, hull zones 30 -> 36 m (the
+      // magazine/reactor x1.2 multiplier still applies on top).
+      const radius = [0, 12, 20, 36][band] * (zk === 'magazine' || zk === 'reactor' ? 1.2 : 1);
       if (band === 0) this._dmgClearDecal(key);
       else {
         this._dmgDecal(key, a.lx, this.deckYAt(a.lz) + 0.6, a.lz, radius, band);
         if (band === 3) this._dmgDecal(key + ':tear', a.lx + radius * 0.5, this.deckYAt(a.lz) + 0.6, a.lz + radius * 0.4, radius * 0.6, 2);
       }
-      // Band 2+: the structure itself scorches. Bridge = the island
-      // (heli) / tower (BB — same island_* mesh names); a burnt-out
-      // bridge leaves the superstructure visibly blackened.
+      // v1.9.6 §1h: one signature feature per zone per band.
+      // Bridge band 2: the island/tower scorches — but NOT the
+      // windows, which get their own dim (same emissive path as the
+      // dead-bridge kill, so the two cannot fight) plus the crack
+      // decal and the mast/antenna lean.
       if (zk === 'bridge' && band >= 2 && !this._dmgApplied[key]) {
         this._dmgApplied[key] = true;
-        this._dmgScorchMeshes(isIslandMesh);
+        this._dmgScorchMeshes(o => isIslandMesh(o) && !isBridgeWindow(o));
+        this._setBridgeWindowsDim(0.12);
+        this._dmgBridgeCrack();
+        this._dmgMastLean();
+      }
+      // Bridge band 3: one window pane gone, one antenna gone.
+      if (zk === 'bridge' && band >= 3 && !this._dmgApplied[key + ':b3']) {
+        this._dmgApplied[key + ':b3'] = true;
+        this._hideBridgeWindow();
+        this._hideOneAntenna();
+      }
+      // Reactor band 2: steady pale-blue glow + pale steam fan.
+      if (zk === 'reactor' && band >= 2 && !this._dmgApplied[key + ':glow']) {
+        this._dmgApplied[key + ':glow'] = true;
+        this._dmgReactorGlow(a);
+      }
+      // Magazine band 3: crater rim (ring) around the starburst.
+      if (zk === 'magazine' && band === 3 && !this._dmgApplied[key + ':rim']) {
+        this._dmgApplied[key + ':rim'] = true;
+        this._dmgDecal(key + ':rim', a.lx, this.deckYAt(a.lz) + 0.6, a.lz, radius * 1.15, 3, { shape: 'ring' });
+      }
+      // Streak / smoke fan, one per zone at band >= 2 (§1b).
+      if (band >= 2 && !this._dmgApplied[key + ':streak']) {
+        this._dmgApplied[key + ':streak'] = true;
+        this._dmgStreakFor(zk, a);
+      }
+      // Oil near the engines at band 3.
+      if (zk === 'engines' && band >= 3 && !this._dmgApplied[key + ':oil']) {
+        this._dmgApplied[key + ':oil'] = true;
+        this._dmgOil(a.lx, a.lz, 12);
       }
     }
     // Lift pods — anchor at the pod, decal on the deck beneath it.
@@ -5519,21 +5889,32 @@ export class Helicarrier {
       if (band === 0) this._dmgClearDecal(key);
       else this._dmgDecal(key, pod.local.x, this.deckYAt(pod.local.z) + 0.6, pod.local.z, radius, band);
       // Band 2+: the pod housing itself scorches (dead pods go full
-      // husk in _killPodVisual; this is the damaged-but-alive state).
+      // husk in _killPodVisual; this is the damaged-but-alive state),
+      // plus the ragged rotor + slight tilt (§1h pod signature).
       if (band >= 2 && pod.alive && !this._dmgApplied[key]) {
         this._dmgApplied[key] = true;
         const names = new Set();
         for (const m of pod.meshes) m.traverse(o => { if (o.isMesh) names.add(o.name); });
         this._dmgScorchMeshes(o => o.isMesh && names.has(o.name));
+        this._dmgPodRotor(i, pod);
+      }
+      if (band >= 2 && !this._dmgApplied[key + ':streak']) {
+        this._dmgApplied[key + ':streak'] = true;
+        this._dmgStreakFor('pod:' + i, { lx: pod.local.x, lz: pod.local.z });
+      }
+      if (band === 3 && !this._dmgApplied[key + ':oil']) {
+        this._dmgApplied[key + ':oil'] = true;
+        this._dmgOil(pod.local.x, pod.local.z, 10);
       }
     }
-    // BB turrets — roof scorch from band 1; band 2+: the turret lists
-    // on its train and one outer barrel bends, and the barrels
+    // BB turrets — roof scorch from band 1 (starburst at band 2+,
+    // §1h); band 2+: the turret lists on its train and the TWO outer
+    // barrels bend opposite ways, and the barrels AND the housing
     // scorch. (RailgunSystem writes only train.rotation.y and
     // elevGroup.rotation.x, so a train roll and a barrel-mesh tilt
     // survive training; dead turrets go full husk in
-    // _killTurretVisual.) Roof decals are circles, so they stay
-    // aligned when the turret trains.
+    // _killTurretVisual.) Roof decals are flat (tilt 0) — the roof
+    // is level, not sloped like the deck.
     if (this.shipType === 'helibattleship' && this.turrets) {
       for (let ti = 0; ti < this.turrets.length; ti++) {
         const t = this.turrets[ti];
@@ -5545,28 +5926,285 @@ export class Helicarrier {
         if (!st) continue;
         const radius = [0, 9, 12, 15][band];
         if (band === 0) this._dmgClearDecal(key);
-        else this._dmgDecal(key, 0, st.barrelY + 2.95, st.z, radius, band);
+        else this._dmgDecal(key, 0, st.barrelY + 2.95, st.z, radius, band, { tilt: 0 });
         if (band >= 2 && !this._dmgApplied[key]) {
           this._dmgApplied[key] = true;
           const def = this.turretDefs && this.turretDefs[ti];
           if (def) {
             if (def.train) def.train.rotation.z = 0.05; // housing lists
-            // Bend one outer barrel: the railgun never writes a barrel
-            // mesh's own rotation, so the bend survives training.
-            let outer = null;
+            // Bend the two outer barrels, opposite ways: the same
+            // sign rule as v1.9.4 (x >= 0 ? -1 : 1) applied to each
+            // of the two widest barrels splays them symmetrically.
+            // The railgun never writes a barrel mesh's own rotation,
+            // so the bend survives training.
+            const barrels = [];
             def.elevGroup.traverse(o => {
-              if (o.isMesh && /_barrel_\d$/.test(o.name || '')) {
-                if (!outer || Math.abs(o.position.x) > Math.abs(outer.position.x)) outer = o;
-              }
+              if (o.isMesh && /_barrel_\d$/.test(o.name || '')) barrels.push(o);
             });
-            if (outer) outer.rotation.z = (outer.position.x >= 0 ? -1 : 1) * 0.35;
-            const barrelNames = new Set();
-            def.elevGroup.traverse(o => { if (o.isMesh && /_(barrel|rail|muzzle)_\d$/.test(o.name || '')) barrelNames.add(o.name); });
-            this._dmgScorchMeshes(o => o.isMesh && barrelNames.has(o.name));
+            barrels.sort((a, b) => Math.abs(b.position.x) - Math.abs(a.position.x));
+            for (const b of barrels.slice(0, 2)) b.rotation.z = (b.position.x >= 0 ? -1 : 1) * 0.35;
+            // Scorch the barrels AND the housing paint (v1.9.4
+            // scorched barrels only).
+            const scorchNames = new Set();
+            def.train.traverse(o => {
+              if (!o.isMesh || !o.name || !o.name.startsWith(st.name)) return;
+              if (/_(barrel|rail|muzzle)_\d$/.test(o.name) || /_(housing|glacis|roof|detail)$/.test(o.name)) scorchNames.add(o.name);
+            });
+            this._dmgScorchMeshes(o => o.isMesh && scorchNames.has(o.name));
           }
         }
       }
     }
+  }
+  // v1.9.6 §1b: a streak / smoke fan / oil drip — one flat atlas
+  // plane trailing from an anchor in a heading-relative direction.
+  // rot is the in-plane angle from stern (+z): the fan texture points
+  // toward canvas bottom = plane -Y = +z at rot 0 (axis sign verified
+  // on a rendered frame, not trusted from the design doc). The fan
+  // occupies the aft half of the plane, so the plane is 2x the visible
+  // length and centred on the anchor — the streak starts at the anchor
+  // and runs `len` in the rot direction. Stored under key so it
+  // rebuilds on band change and clips into fragments like any decal.
+  _dmgStreak(key, lx, lz, len, width, color, opacity, rot, shape) {
+    this._dmgDecals[key] = this._dmgDecals[key] || [];
+    const tex = dmgAtlas()[shape || 'streakFan'] || dmgAtlas().streakFan;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, len * 2),
+      new THREE.MeshBasicMaterial({ color, map: tex, transparent: true, opacity, depthWrite: false }));
+    // The plane's long axis is its local Y, which maps to carrier
+    // +Z (stern) after the -90° X rotation — so the streak must be
+    // CENTRED one len toward +z from its anchor to trail from the
+    // anchor toward the stern. Centring it on the anchor (the
+    // original code) put half the smear toward the bow. The in-plane
+    // rot skews the trail sideways by the list offset, so the centre
+    // moves along the plane's own -Y world direction (sin rot, 0,
+    // cos rot) — the same direction the fan texture points. The
+    // oil drip reuses this with rot ±90° (trail toward the deck
+    // edge), so the same offset applies there.
+    const offX = Math.sin(rot) * len, offZ = Math.cos(rot) * len;
+    const cx = lx + offX, cz = lz + offZ;
+    mesh.rotation.set(-Math.PI / 2 + this._deckTilt(cz), 0, rot);
+    mesh.position.set(cx, this.deckYAt(cz) + 0.65, cz);
+    mesh.name = 'dmgStreak';
+    this.group.add(mesh);
+    this._dmgDecals[key].push(mesh);
+  }
+  // One streak per zone at band >= 2 (§1b, capped). Trails toward the
+  // stern (+z) from the zone anchor, plus the list offset — the same
+  // vent side the fire loop uses (sign of this.list). The bridge fan
+  // is offset clear of the island/tower (a flat plane at the island
+  // centre would sit inside the superstructure); the BB reactor/deck
+  // anchors sit under the centreline tower, so they shift starboard
+  // onto open deck. Length is clamped to the remaining deck.
+  _dmgStreakFor(zk, a) {
+    let lx = a.lx, lz = a.lz;
+    let len = 40, width = 6, color = 0x070707, opacity = 0.3;
+    if (zk === 'bridge') { lx = a.lx - 18; len = 45; width = 12; opacity = 0.2; }
+    else if (zk === 'reactor') { color = 0x9aa4a8; opacity = 0.2; len = 30; } // pale steam staining, not black
+    else if (zk === 'engines') { color = 0x14100c; len = 34; }
+    if (this.shipType === 'helibattleship' && (zk === 'reactor' || zk === 'deck')) lx = 16;
+    // The streak now spans lz .. lz + 2*len (trailing from the
+    // anchor toward the stern), so the clamp is on the half-length.
+    len = Math.min(len, (this.deckHalfZ - lz - 2) / 2);
+    if (len < 12) return;
+    const rot = Math.abs(this.list || 0) > 0.08 ? Math.atan2(Math.sign(this.list) * 12, 40) : 0;
+    this._dmgStreak('zone:' + zk + ':streak', lx, lz, len, width, color, opacity, rot, 'streakFan');
+  }
+  // Oil/fuel stain near a dead pod or the engines at band 3 (§1b): a
+  // dark brown-grey blotch plus a drip trail toward the nearest deck
+  // edge (pods sit outboard of the deck edge, so they get no drip).
+  _dmgOil(lx, lz, r) {
+    const key = 'oil:' + lx.toFixed(0) + ':' + lz.toFixed(0);
+    this._dmgDecal(key, lx, this.deckYAt(lz) + 0.6, lz, r, 2, { shape: 'blotch', color: 0x14100c, opacityMul: 0.5 });
+    const edge = deckHalfWidthAt(lz) - Math.abs(lx);
+    // The drip spans lx .. lx + 2*dripLen toward the edge, so the
+    // clamp is on the half-length — the old full-length clamp let
+    // the drip overshoot the deck edge and float in the air.
+    const dripLen = Math.max(0, Math.min(9, (edge - 2) / 2));
+    if (dripLen >= 3) {
+      const dir = lx >= 0 ? 1 : -1;
+      this._dmgStreak(key + ':drip', lx, lz, dripLen, 3, 0x14100c, 0.3, dir * Math.PI / 2, 'streakFan');
+    }
+  }
+  // Reactor signature (§1h): a steady pale-blue glow patch at the
+  // reactor anchor at band 2+ — the reactor never reads as just
+  // another fire. Additive, low opacity; it is a decal mesh, so it
+  // clips into fragments like the scorch around it.
+  _dmgReactorGlow(a) {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(32, 32),
+      new THREE.MeshBasicMaterial({ color: 0xbfd8ff, map: dmgAtlas().ring, transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false }));
+    mesh.rotation.set(-Math.PI / 2 + this._deckTilt(a.lz), 0, 0);
+    mesh.position.set(a.lx, this.deckYAt(a.lz) + 0.65, a.lz);
+    mesh.name = 'dmgGlow';
+    this.group.add(mesh);
+    this._dmgDecals['zone:reactor:glow'] = [mesh];
+  }
+  // Bridge windows: the meshes whose name matches /bridge.?windows/i
+  // — 'islandBridgeWindows' on the heli, 'island_bridge_windows' on
+  // the BB (a vertical plate on the tower's front face).
+  _bridgeWindowMeshes() {
+    const out = [];
+    this.group.traverse(o => { if (o.isMesh && /bridge.?windows/i.test(o.name || '')) out.push(o); });
+    return out;
+  }
+  // Bridge signature (§1h): dim the windows' emissive at band 2+ —
+  // the SAME code path as the dead-bridge kill (_killIslandLights
+  // sets emissiveIntensity 0 on the same _islandLights objects), so
+  // band-2 dimming and death-zeroing can never fight. The colour goes
+  // to dark smoked glass (the island around the windows is already
+  // scorched to 0x2a2a2e; the glass stays distinct from it).
+  _setBridgeWindowsDim(v) {
+    for (const m of this._islandLights || []) {
+      if (!/bridge.?windows/i.test(m.name || '')) continue;
+      if (m.material) {
+        if (m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = v;
+        if (m.material.color) m.material.color.setHex(0x1e1a16);
+      }
+    }
+  }
+  // Bridge signature (§1h): a spiderweb crack decal across the window
+  // band. Placed from the windows mesh's own carrier-local bbox, so
+  // it fits both the heli's tilted window band and the BB's vertical
+  // tower face. Stays on the island face at band 3 when the pane hides.
+  _dmgBridgeCrack() {
+    const wins = this._bridgeWindowMeshes();
+    if (!wins.length) return;
+    const win = wins[0];
+    if (!win.geometry) return;
+    if (!win.geometry.boundingBox) win.geometry.computeBoundingBox();
+    this.group.updateMatrixWorld(true);
+    const bb = win.geometry.boundingBox.clone().applyMatrix4(win.matrixWorld);
+    const inv = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
+    const pts = [];
+    for (const cx of [bb.min.x, bb.max.x]) for (const cy of [bb.min.y, bb.max.y]) for (const cz of [bb.min.z, bb.max.z])
+      pts.push(new THREE.Vector3(cx, cy, cz).applyMatrix4(inv));
+    const mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+    for (const p of pts) for (let i = 0; i < 3; i++) { mn[i] = Math.min(mn[i], p.getComponent(i)); mx[i] = Math.max(mx[i], p.getComponent(i)); }
+    const cx = (mn[0] + mx[0]) / 2, cy = (mn[1] + mx[1]) / 2, cz = (mn[2] + mx[2]) / 2;
+    let mesh;
+    if (this.shipType === 'helibattleship') {
+      // Vertical plate on the tower front face (facing bow, -z).
+      mesh = new THREE.Mesh(new THREE.PlaneGeometry((mx[0] - mn[0]) + 0.5, (mx[1] - mn[1]) + 0.6),
+        new THREE.MeshBasicMaterial({ color: 0x0a0a0a, map: dmgAtlas().crack, transparent: true, opacity: 0.85, depthWrite: false }));
+      mesh.rotation.y = Math.PI;
+      mesh.position.set(cx, cy, mn[2] - 0.15);
+    } else {
+      // Tilted band lying on the island ramp — same tilt as the windows.
+      mesh = new THREE.Mesh(new THREE.PlaneGeometry((mx[0] - mn[0]) + 0.5, (mx[2] - mn[2]) + 0.6),
+        new THREE.MeshBasicMaterial({ color: 0x0a0a0a, map: dmgAtlas().crack, transparent: true, opacity: 0.85, depthWrite: false }));
+      mesh.rotation.x = win.rotation.x;
+      const n = new THREE.Vector3(0, Math.cos(win.rotation.x), Math.sin(win.rotation.x));
+      mesh.position.set(cx + n.x * 0.3, cy + n.y * 0.3, cz + n.z * 0.3);
+    }
+    mesh.name = 'dmgCrack';
+    this.group.add(mesh);
+    this._dmgDecals['zone:bridge:crack'] = [mesh];
+  }
+  // Bridge band 3: one window pane gone (the single window-band mesh).
+  _hideBridgeWindow() {
+    for (const w of this._bridgeWindowMeshes()) w.visible = false;
+  }
+  // Lean a mesh about its own base point (rotation + position write,
+  // so the base stays planted instead of swinging). Returns the lean
+  // matrix and the base point so attached furniture (radar, dishes)
+  // can be moved with the same pivot. Rotation is composed onto the
+  // mesh's existing rotation, not assumed to be zero.
+  _leanMeshAboutBase(mesh, angle, axis = 'z') {
+    if (!mesh || !mesh.geometry) return null;
+    if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    const bb = mesh.geometry.boundingBox;
+    const B = new THREE.Vector3((bb.min.x + bb.max.x) / 2, bb.min.y, (bb.min.z + bb.max.z) / 2);
+    const E0 = new THREE.Matrix4().makeRotationFromEuler(mesh.rotation);
+    const EB = B.clone().applyMatrix4(E0);
+    const e = new THREE.Euler(0, 0, 0);
+    if (axis === 'z') e.z = angle; else e.x = angle;
+    const RL = new THREE.Matrix4().makeRotationFromEuler(e);
+    const P0 = mesh.position.clone();
+    const base = P0.clone().add(EB);
+    mesh.position.copy(P0.clone().add(EB).sub(EB.clone().applyMatrix4(RL)));
+    mesh.rotation.setFromRotationMatrix(new THREE.Matrix4().multiplyMatrices(RL, E0));
+    return { RL, base };
+  }
+  // Move a mesh's position with a lean pivot (furniture on a leaning
+  // mast: the radar bar, the mast dishes). Position only — the fitting
+  // itself is not rotated.
+  _moveWithLean(mesh, lean) {
+    if (!mesh || !lean) return;
+    mesh.position.copy(lean.base.clone().add(mesh.position.clone().sub(lean.base).applyMatrix4(lean.RL)));
+  }
+  // Bent/missing antennae + mast lean (§1d-ii, §1h): rotation writes
+  // only, zero new objects. Bridge band 2+: the mast leans 15 deg
+  // (<= 20 deg, verified on a frame not to lean through another mesh)
+  // with its radar following the lean, and one antenna leans 18 deg.
+  // Verified first: nothing else writes these rotations per frame —
+  // the radar spin writes only rotation.y (L~7348), the mast and
+  // antennae are never written elsewhere, so the lean survives.
+  // Heli: islandMast + islandRadar + one islandAntenna. BB (GLB
+  // tower): island_foremast (+ mast platform/radar/dish) and
+  // island_mainmast (+ its radar).
+  _dmgMastLean() {
+    const byName = {};
+    const antennae = [];
+    this.group.traverse(o => {
+      if (!o.isMesh && o.name !== 'islandRadar') return;
+      if (o.name === 'islandAntenna') antennae.push(o);
+      else if (o.name && !byName[o.name]) byName[o.name] = o;
+    });
+    if (this.shipType === 'helibattleship') {
+      const fore = this._leanMeshAboutBase(byName['island_foremast'], 0.26, 'z');
+      for (const n of ['island_mast_platform', 'island_mast_radar', 'island_mast_dish']) this._moveWithLean(byName[n], fore);
+      const main = this._leanMeshAboutBase(byName['island_mainmast'], 0.26, 'z');
+      this._moveWithLean(byName['island_mainmast_radar'], main);
+    } else {
+      const mast = this._leanMeshAboutBase(byName['islandMast'], 0.26, 'z');
+      if (this.radar && mast) {
+        // The radar bar rides the leaned mast top: same pivot move,
+        // and the same lean on its own rotation (the spin keeps
+        // writing rotation.y, which composes with the lean).
+        this._moveWithLean(this.radar, mast);
+        this.radar.rotation.z = 0.26;
+      }
+      antennae.sort((a, b) => a.position.z - b.position.z);
+      if (antennae[0]) this._leanMeshAboutBase(antennae[0], 0.31, 'z');
+    }
+  }
+  // Bridge band 3: one antenna gone. Heli: the second (taller, aft)
+  // whip. BB: the mainmast radar — the small mast-top fitting.
+  _hideOneAntenna() {
+    if (this.shipType === 'helibattleship') {
+      let radar = null;
+      this.group.traverse(o => { if (o.isMesh && o.name === 'island_mainmast_radar') radar = o; });
+      if (radar) radar.visible = false;
+      return;
+    }
+    const antennae = [];
+    this.group.traverse(o => { if (o.isMesh && o.name === 'islandAntenna') antennae.push(o); });
+    antennae.sort((a, b) => a.position.z - b.position.z);
+    if (antennae[1]) antennae[1].visible = false;
+  }
+  // Pod signature (§1h): ragged rotor + slight tilt, visual only —
+  // lift numbers untouched. The blur disc's material is per-carrier
+  // (cloned at construction), so the ragged atlas map is safe to set
+  // here; its opacity keeps following spool per frame. The tilt is
+  // stored on the pod and applied as the BASELINE in the per-frame
+  // rotor update (the wobble shudder rides on top of it, and the
+  // wobble reset restores the tilt instead of 0) — the per-frame code
+  // writes rotorSpin.rotation.x/z every frame, so a one-time tilt
+  // there would be overwritten. The blur-disc group (rotorAsm_i) is
+  // never written per frame, so it takes the same tilt directly.
+  // Tilt is 4 deg (0.07 rad): a 19 m fan rim moves ~1.3 m, inside the
+  // duct (fan mid-duct, cap 1.8 m below, lip 2.5 m below) — verified
+  // on a side frame.
+  _dmgPodRotor(i, pod) {
+    if (pod.blur && pod.blur.material) {
+      pod.blur.material.map = dmgAtlas().ragged;
+      pod.blur.material.needsUpdate = true;
+    }
+    const a = _dmgHash('pod:' + i + ':tilt');
+    const mag = 0.07;
+    pod.dmgTiltX = mag * Math.cos(a);
+    pod.dmgTiltZ = mag * Math.sin(a);
+    const asm = pod.blur && pod.blur.parent;
+    if (asm) { asm.rotation.x = pod.dmgTiltX; asm.rotation.z = pod.dmgTiltZ; }
   }
   // v1.6.0 duplicates fix (B): hide an assembly's meshes inside every
   // piece — held or already released — whose segment contains it (d
@@ -6682,9 +7320,11 @@ export class Helicarrier {
     }
     const clone = this.group.clone(true);
     // Crack ribbons + buckle overlays belong to the intact group, not
-    // to a piece clone.
+    // to a piece clone. v1.9.6: fireGlow too — a piece never inherits
+    // a glow patch (only the parent's live fires glow, and the parent
+    // keeps its own glow while it survives as the core).
     const ribbons = [];
-    clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup') ribbons.push(o); });
+    clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup' || o.name === 'fireGlow') ribbons.push(o); });
     for (const r of ribbons) r.parent.remove(r);
     clone.visible = true;
     const clipMats = [];
@@ -7311,15 +7951,22 @@ export class Helicarrier {
       // wobbles — the fan disc tilts and shudders on its axis while
       // it still spins, decaying over ~1 s. Tilt only; the spin
       // rate/direction and the duct housing are untouched.
+      // v1.9.6: the wobble rides ON TOP of the damage tilt
+      // (pod.dmgTiltX/Z, set at band 2+ in _dmgPodRotor) and the
+      // reset restores the tilt instead of 0 — the per-frame code
+      // writes these rotations every frame, so a one-time tilt here
+      // would be overwritten. A healthy pod has no tilt, so this is
+      // identical to before for undamaged pods.
       const wobEff = Math.max(pod.wobble, (1 - fPod) * 0.35);
+      const tiltX = pod.dmgTiltX || 0, tiltZ = pod.dmgTiltZ || 0;
       if (wobEff > 0.01) {
         pod.wobble *= Math.exp(-dt * 0.8);
         const w = wobEff * 0.04 * Math.sin(ctx.time * 9 + pod.spinAngle * 0.5);
-        pod.rotorSpin.rotation.x = w;
-        pod.rotorSpin.rotation.z = w * 0.7;
-      } else if (pod.rotorSpin.rotation.x !== 0 || pod.rotorSpin.rotation.z !== 0) {
-        pod.rotorSpin.rotation.x = 0;
-        pod.rotorSpin.rotation.z = 0;
+        pod.rotorSpin.rotation.x = w + tiltX;
+        pod.rotorSpin.rotation.z = w * 0.7 + tiltZ;
+      } else if (pod.rotorSpin.rotation.x !== tiltX || pod.rotorSpin.rotation.z !== tiltZ) {
+        pod.rotorSpin.rotation.x = tiltX;
+        pod.rotorSpin.rotation.z = tiltZ;
       }
       if (pod.blur) pod.blur.material.opacity = 0.10 + 0.22 * Math.max(0, Math.min(1, pod.spinRate / 30)); // v1.2.1: fan disc reads solid from below
       // v1.7.0 graded lift: a pod below 25% thrust vents a thin grey
@@ -7565,6 +8212,41 @@ export class Helicarrier {
           this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
         }
         } // !quenched
+        // v1.9.6 §1e: fire glow on the deck — one emissive patch per
+        // active fire (keyed by zone; ignite() allows one fire per
+        // zone), created on the first tick the fire is seen and
+        // removed when the fire is spent (see the spent filter below)
+        // or at breakup (fireGlow meshes are excluded from
+        // _separatePiece clones, so pieces never inherit a glow).
+        // The patch tracks the travelling front, sits just above the
+        // decal layer (deckY+0.7 vs +0.6), and flickers ~5-8 Hz
+        // pseudo-random at +/-25% amplitude — the per-tick opacity
+        // write is the only per-frame cost, and there is no pool
+        // spend. A quenched fire (under the waterline) goes dark.
+        // Reactor fires glow pale blue, matching their white-blue
+        // core flames; everything else glows orange.
+        {
+          this._fireGlow = this._fireGlow || {};
+          const fz = f.zone;
+          let glow = this._fireGlow[fz];
+          const gx = f.frontLx !== undefined ? f.frontLx : f.lx;
+          const gz = f.frontLz !== undefined ? f.frontLz : f.lz;
+          if (!glow) {
+            const r0 = Math.max(8, f.height * 0.55);
+            glow = new THREE.Mesh(new THREE.PlaneGeometry(r0 * 2, r0 * 2),
+              new THREE.MeshBasicMaterial({ color: fz === 'reactor' ? 0xbfd8ff : 0xff6a1e, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }));
+            glow.rotation.x = -Math.PI / 2;
+            glow.name = 'fireGlow';
+            glow.userData.r0 = r0;
+            this.group.add(glow);
+            this._fireGlow[fz] = glow;
+          }
+          const flick = 0.5 * Math.sin((ctx.time || 0) * 37 + f.lz) + 0.5 * Math.sin((ctx.time || 0) * 23 + f.lx * 0.7);
+          glow.material.opacity = quenched ? 0 : 0.35 * (1 + 0.25 * flick);
+          glow.scale.setScalar(Math.max(8, f.height * 0.55) / glow.userData.r0);
+          glow.position.set(gx, this.deckYAt(gz) + 0.7, gz);
+          glow.rotation.x = -Math.PI / 2 + this._deckTilt(gz);
+        }
       }
       // Cook-off: a hot magazine/reactor fire throws secondary bursts
       // as it matures — visual only, no extra damage. Priority: a
@@ -7610,7 +8292,16 @@ export class Helicarrier {
     // v1.7.2: drop spent fires (see the reactor-drain branch above) —
     // a fire whose zone is at 0 and whose detonation was refused must
     // not keep calling detonate() every frame.
-    if (this.fires.some(f => f.spent)) this.fires = this.fires.filter(f => !f.spent);
+    // v1.9.6 §1e: a spent fire takes its glow patch with it — a stale
+    // glow on a dead fire is the most visible bug in the package.
+    if (this.fires.some(f => f.spent)) {
+      if (this._fireGlow) for (const f of this.fires) {
+        if (!f.spent) continue;
+        const gl = this._fireGlow[f.zone];
+        if (gl) { if (gl.parent) gl.parent.remove(gl); gl.geometry.dispose(); gl.material.dispose(); delete this._fireGlow[f.zone]; }
+      }
+      this.fires = this.fires.filter(f => !f.spent);
+    }
     if (this.fireT <= 0) this.fireT = 0.15;
     // v1.9.4 item 4b: visible damage re-check, once a second — fire
     // drain moves zone HP continuously between hits, and the bands
