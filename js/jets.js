@@ -1224,6 +1224,7 @@ export class AirSquadron {
       }
       j.formOffset = i === 0 ? { x: 0, z: 0 } : { x: 60, z: -40 };
       j.state = 'catapult'; j.catT = i === 0 ? 0 : -1; // wingman fires 1 s later
+      j.steamT = 0; // v1.9.4 (item 2): catapult-steam burst clock (HF 0.12 s cadence)
       j.ordnance = loadout === 'cap' ? 0 : 2; // CAP jets carry no bombs — gun passes only
       j.capAmmo = loadout === 'cap' ? CAP_GUN_AMMO : 0; j.capGunT = 0; j.capBounceT = 0;
       j.hp = 100; j.fired = false; j.stalled = false;
@@ -1257,7 +1258,20 @@ export class AirSquadron {
       this.state = 'deckReady'; this.queuedLoadout = null; this.queuedTarget = null;
       return;
     }
-    if (['deckReady', 'rearm'].includes(this.state)) return;
+    // v1.9.4 (items 1+3): a squadron whose jets are still ON the deck
+    // ('catapult' mid-stroke, 'taxi' just trapped) must NOT be recalled
+    // to 'rtb' — the jets keep their deck-bound state while the squadron
+    // flies the return pattern in its head, so the wingman is never
+    // steered again (_formFly skips deck-bound jets; FighterJet.update
+    // does nothing for them) and freezes in mid-air at its last deck
+    // position (probed: a wingman frozen 28 game-s at deck altitude
+    // after its carrier died, recovering only by the trap-catch
+    // teleport). A deck-bound squadron is already home: the launch
+    // completes and the flight comes home through the normal flying
+    // paths, or the trap/rearm cycle finishes and it stands down to
+    // deckReady — either way the jets stay based on a live carrier.
+    // (autoAirOps' (3a)/(3b) recalls are the callers.)
+    if (['deckReady', 'rearm', 'catapult', 'taxi'].includes(this.state)) return;
     this.state = 'rtb'; this.t = 0; this.patLeg = 0;
   }
   // v1.4.0 (item 5) CAP harassment — the enemy side of a CAP gun hit.
@@ -1427,6 +1441,15 @@ export class AirSquadron {
     }
     const carrier = this.homeCarrier;
     const L = this.leader, W = this.wingman;
+    // v1.9.4 (items 1+3): deck-jet reconciliation (see _reconcileDeckJets).
+    // A jet in a deck-bound state is only ever legal on a live deck, and
+    // the carrier-death handlers only resolve deck jets for squadrons in
+    // deck states — a squadron in a flying state can still own a
+    // deck-bound jet (a single-jet sortie leaves one parked; a rehomed
+    // squadron leaves one parked on its old carrier), and if that
+    // carrier then dies no handler touches the jet: it freezes in
+    // mid-air at its last deck position (the floating-line bug).
+    this._reconcileDeckJets(ctx, carrier);
     const seaH = ctx.sea.waveHeight(L.x, L.z, ctx.time);
     const deckY = carrier && carrier.alive ? carrier.deckTopY() : seaH;
     const tgt = this.target;
@@ -1464,14 +1487,61 @@ export class AirSquadron {
           const p = carrier.deckPoint(CATAPULTS[i].x, CATAPULTS[i].z0 - along);
           j.x = p.x; j.y = p.y + 2.4; j.z = p.z;
           j.heading = carrier.heading;
+          // v1.9.4 (item 2, HF updateCatapult): sit FLAT on the deck
+          // through the whole stroke — pitch/roll from the carrier
+          // every frame, not launch-time values. (placeOnDeck sets them
+          // once at the hold; as the carrier banks/pitches during the
+          // 2.4 s stroke the jet's attitude went stale.)
+          j.pitch = carrier.pitch || 0; j.roll = carrier.roll || 0;
           const fx = Math.sin(j.heading), fz = -Math.cos(j.heading);
           j.vx = fx * spd; j.vz = fz * spd; j.vy = 0;
           j.speed = spd;
-          if (Math.random() < dt * 8) ctx.vfx.spawnParticle(j.x, j.y - 1, j.z, 0, 1, 0, 0.8, 0.9, 0.9, 0.9, 0.5);
+          // v1.9.4 (item 2, HF updateCatapult): deterministic steam — a
+          // burst every 0.12 s, 4 white sprites astern of the jet ON
+          // THE TRACK (deck-local z+2 behind it), 3–5 m, life 0.5. The
+          // old code rolled one small point-particle at the jet's own
+          // position on a random dt*8 chance — sparse, clustered, and
+          // invisible in the baseline frames (no steam in any of the 5).
+          j.steamT -= dt;
+          if (j.steamT <= 0) {
+            j.steamT = 0.12;
+            const bp = carrier.deckPoint(CATAPULTS[i].x, CATAPULTS[i].z0 - along + 2);
+            for (let k = 0; k < 4; k++) {
+              ctx.vfx.spawnSprite(bp.x + (Math.random() - 0.5) * 3, bp.y + 0.5 + Math.random(), bp.z + (Math.random() - 0.5) * 3, 0.5, 3 + Math.random() * 2, 3 + Math.random() * 2, 0.5, 0xffffff, 0.5);
+            }
+          }
           if (along >= trackLen || j.catT >= 6) {
-            j.state = 'climb'; j.vy = 12; j.pitch = 0.35;
+            // v1.9.4 (item 2): inherit the carrier's velocity at the
+            // bow — the deck is moving at up to ~22 m/s plus
+            // climb/descent, so a bow velocity of forward·75 alone
+            // drops ~17 m/s at the bow (baseline probe: jet 74.3 m/s
+            // vs carrier 17.3 m/s, same direction — the jet checks
+            // relative to the deck it just left). v = carrierVel +
+            // forward·75; the +12 rotation is relative to the deck, so
+            // vy = carrierVy + 12. (HF omits this — its carriers crawl
+            // at sea level; the inheritance is the airborne-moving-deck
+            // adaptation.) Launch speed 75, 90 m track, ~2.4 s stroke
+            // all UNCHANGED.
+            j.state = 'climb';
+            j.vx = (carrier.vx || 0) + fx * JET_CATAPULT_SPEED;
+            j.vz = (carrier.vz || 0) + fz * JET_CATAPULT_SPEED;
+            j.vy = (carrier.vy || 0) + 12;
+            j.pitch = 0.35;
           } else allClimbing = false;
         });
+        // v1.9.4 (item 2, HF squadron 'catapult' case L6768): a jet
+        // already off the bow climbs away NOW, toward the same
+        // climb-out aim the 'climb' case uses — it must not fly ~1 s
+        // unguided (baseline probe: leader ballistic t 79.9..80.8
+        // while the squadron was still 'catapult') while the wingman
+        // finishes the stroke.
+        for (const j of this.jets) {
+          if (j.state !== 'climb') continue;
+          const laneX = (this.id === 1 ? -120 : 120) + (this.wing.strikeLaneOffset || 0);
+          const aim = carrier.deckPoint(laneX, -160);
+          aim.y = deckY + 120 + (this.id - 1) * 60 + (this.wing.strikeAltOffset || 0);
+          steerJetTo(j, aim, 120, JET_CRUISE_SPEED, dt, { flight: true, seaH });
+        }
         if (allClimbing) { this.state = 'climb'; this.t = 0; }
         break;
       }
@@ -1722,7 +1792,7 @@ export class AirSquadron {
         if (!carrier || !carrier.alive) {
           // Re-home to another live carrier of the same side, else divert.
           const other = this.wing.findOtherCarrier();
-          if (other) { this.wing.rehomeTo(other, ctx); break; }
+          if (other) { this.wing.rehomeTo(other, ctx, this); break; }
           this.state = 'divert'; this.t = 0; break;
         }
         // Per-squadron pattern offset: squadrons of one wing must not
@@ -1814,7 +1884,20 @@ export class AirSquadron {
           // trap attempt boltered on entry.)
           if (l.lz < WIRE.z - 60) { this.state = 'rtb'; this.t = 0; this.patLeg = 1; } // bolter
         }
-        if (this.t > 90) { this.state = 'rtb'; this.t = 0; this.patLeg = 1; }
+        // v1.9.4 (item 1, second desync — found by the v194-scan re-audit):
+        // the 90 s trap timeout MUST NOT fire in the same update as a
+        // wire catch. The catch above sets state='taxi' (jets 'taxi'),
+        // but this line ran unguarded afterwards, so a flight whose
+        // final lasted > 90 s caught the wire and was instantly reset
+        // to 'rtb' with its jets still 'taxi' — the squadron then flew
+        // the return pattern in its head while both jets rode the deck
+        // (steerJetTo drives the taxi leader nowhere, _formFly skips
+        // deck-bound jets), and rtb t>180 -> trap -> t>90 -> rtb looped
+        // forever: the squadron never rearmed or launched again.
+        // Probed pre-fix in a natural round: ENEMY-2 sq2, sq 'rtb' +
+        // jets 19/20 'taxi' on a live deck, flagged 44 times over
+        // t=626..702 with the jets riding the deck at carrier speed.
+        if (this.state === 'trap' && this.t > 90) { this.state = 'rtb'; this.t = 0; this.patLeg = 1; }
         break;
       }
       case 'taxi': {
@@ -1851,7 +1934,7 @@ export class AirSquadron {
         this._formFly(W, L, dt, ctx, JET_CRUISE_SPEED, seaH);
         if (this.t > 30) {
           const other = this.wing.findOtherCarrier();
-          if (other) this.wing.rehomeTo(other, ctx);
+          if (other) this.wing.rehomeTo(other, ctx, this);
           else this.jets.forEach(j => { if (j.state !== 'crashed') j.crash('ditched — no deck left', ctx); });
         }
         break;
@@ -1866,6 +1949,80 @@ export class AirSquadron {
   // catch, bolter, timeout, or 'lost' — so the hold cannot deadlock).
   _trapBusy() {
     return this.wing.squadrons.some(s => s !== this && s.state === 'trap');
+  }
+  // v1.9.4 (items 1+3): deck-jet reconciliation. A jet in a deck-bound
+  // state (deck/taxi/rearm/catapult) is only ever legal on a live deck:
+  // rideDeck carries it while its carrier is 'alive'/'falling', and the
+  // carrier-death handlers (handleCarrierFalling/Breakup/Sinking)
+  // resolve deck jets for squadrons in deck states. But a squadron in a
+  // flying state can still own a deck-bound jet — a single-jet sortie
+  // leaves one parked (legal while its carrier lives), and a rehomed
+  // squadron leaves one parked on its old carrier — and if that carrier
+  // then dies, no handler touches the jet: it freezes in mid-air at its
+  // last deck position (the floating-line bug: a wingman probed frozen
+  // 28 game-s at deck altitude over the sea). Reconcile every frame:
+  // a deck-bound jet whose deck is gone resolves the same way the
+  // carrier handlers resolve deck jets — slide off a sinking/capsizing
+  // deck, ditch once the deck is gone — and a deck-bound jet found in
+  // the AIR (far from any deck footprint) with a flying squadron joins
+  // the flight as 'climb' instead of being killed for a stale state.
+  // Jets on a live deck are left alone. The slide-off/crash calls are
+  // idempotent (both guard on jet state), so a jet the carrier handlers
+  // already resolved is skipped here.
+  _reconcileDeckJets(ctx, carrier) {
+    const DECK_JET = ['deck', 'taxi', 'rearm', 'catapult'];
+    const FLY_SQ = ['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'patrol', 'intercept', 'divert'];
+    // v1.9.4 (item 1, belt-and-braces for the trap-timeout desync):
+    // if EVERY live jet of this squadron is 'taxi'/'rearm' on a live
+    // deck while the squadron itself is in a flying state, the
+    // squadron has desynced from its jets (the trap-timeout overwrite
+    // above, or any equivalent path) — rejoin it to the jets' state
+    // so the taxi -> rearm -> deckReady cycle completes and the
+    // squadron can launch again. Deliberately NOT applied when any
+    // jet is 'deck' (a single-jet sortie legitimately leaves one jet
+    // parked while its leader flies) or 'catapult', and not when any
+    // jet is actually flying — then the squadron state is correct.
+    if (FLY_SQ.includes(this.state)) {
+      const live = this.jets.filter(j => !['crashed', 'sinking', 'spinout'].includes(j.state));
+      if (live.length && live.every(j => j.state === 'taxi' || j.state === 'rearm')) {
+        const dc = live[0].deckLocal ? live[0].deckLocal.carrier : null;
+        if (dc && (dc.state === 'alive' || dc.state === 'falling') && live.every(j => j.deckLocal && j.deckLocal.carrier === dc)) {
+          this.state = live.some(j => j.state === 'taxi') ? 'taxi' : 'rearm';
+          this.t = 0;
+          if (this.state === 'rearm') this.rearmT = 20;
+        }
+      }
+    }
+    for (const j of this.jets) {
+      if (!DECK_JET.includes(j.state)) continue;
+      const dc = j.deckLocal ? j.deckLocal.carrier : null;
+      // A live deck ('alive' or 'falling' — rideDeck's own gate) carries
+      // the jet; a parked jet on ANY live carrier is legal basing.
+      if (dc && (dc.state === 'alive' || dc.state === 'falling')) continue;
+      // No live deck. Is the jet actually ON that (dying/gone) deck, or
+      // in the air with a stale deck-bound state? Within the deck
+      // footprint and near deck height it is a deck jet; anything else
+      // is airborne and joins the flight.
+      let onDeck = false;
+      if (dc && dc.group) {
+        const l = dc.localFromWorld(j.x, j.z);
+        const deckY = dc.y + (dc.deckYAt ? dc.deckYAt(l.lz) : 0);
+        onDeck = Math.abs(l.lx) <= 34 && Math.abs(l.lz) <= 166 && Math.abs(j.y - deckY) < 40;
+      }
+      if (onDeck) {
+        if (dc.state === 'sinking' || dc.state === 'capsizing') j.startSlideOff(dc, ctx);
+        else j.crash('lost with ' + dc.name, ctx);
+      } else if (FLY_SQ.includes(this.state)) {
+        // Airborne with a stale deck-bound state (e.g. the leader of a
+        // desynced squadron flying the return pattern): join the flight
+        // at its current position and velocity — no teleport, steering
+        // resumes from here.
+        j.state = 'climb';
+      }
+      // Otherwise (deck-bound, no deck, not on a deck footprint,
+      // squadron not flying): leave it — the next carrier-handler pass
+      // or launch resolves it.
+    }
   }
   _formFly(wingman, leader, dt, ctx, speed, seaH) {
     if (!wingman || wingman.state === 'crashed' || wingman.state === 'sinking' || wingman.state === 'spinout') return;
@@ -2013,8 +2170,14 @@ export class AirWing {
     if (!this._fleet) return null;
     return this._fleet.find(c => c.side === this.side && c.alive && c !== this.carrier) || null;
   }
-  rehomeTo(other, ctx) {
-    const sq = this.squadrons.find(s => s.state !== 'deckReady');
+  // v1.9.4 (item 3): rehome the squadron that ASKED (the one returning
+  // with no home), not the first non-deckReady squadron in the array —
+  // the old pick could yank a strike squadron mid-attack while the
+  // diverting squadron it was meant for kept circling with no home.
+  // Callers pass `this`; the fallback keeps the old behaviour for any
+  // caller that does not.
+  rehomeTo(other, ctx, sq) {
+    sq = sq || this.squadrons.find(s => s.state !== 'deckReady');
     if (!sq) return;
     // Move the squadron's live jets to the other carrier's wing.
     const otherWing = other.wing;

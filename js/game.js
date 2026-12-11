@@ -1818,7 +1818,10 @@ function playerDirector(dt) {
 //       as before, beside it).
 //   (3) Recalls: a carrier leaving 'alive' recalls its wing once
 //       (squadrons RTB / divert to a sister carrier — squadron
-//       .recall() is a no-op for deckReady/rearm, but it RESETS the
+//       .recall() is a no-op for deckReady/rearm/catapult/taxi
+//       (v1.9.4: recalling a deck-bound squadron desynced it from its
+//       jets and froze the wingman in mid-air — the floating-line bug),
+//       but it RESETS the
 //       RTB timer (t = 0) for a squadron already RTB, so the recall
 //       must fire once per death, not every frame — hence the
 //       _autoRecallDead flag, cleared when she is 'alive' again, so

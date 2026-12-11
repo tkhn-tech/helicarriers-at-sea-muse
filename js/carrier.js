@@ -4261,6 +4261,10 @@ export class Helicarrier {
       if (zoneKey === 'magazine' && z.hp <= 0) this._addListStep(0.087, 'magazine floods', lx);
       if (before > 0 && z.hp <= 0) ctx.vfx.burst(wp.x, wp.y, wp.z, 30, [1, 0.5, 0.1], 8, 5);
     }
+    // v1.9.4 item 4b: the hit shows on the ship at once — zone bands
+    // are re-checked here (and once a second in update(), for fire
+    // drain). Visual only; no damage numbers move.
+    this._updateDamageVisuals(ctx);
     if (detonate) { this.detonate(ctx, zoneKey); return; }
     // Structural failure: total zone HP exhausted, or all pods dead.
     if (this.lift <= 0 || this.hpFrac <= 0.12) {
@@ -4642,7 +4646,7 @@ export class Helicarrier {
   //   world-space planes once, so tumbling clones showed each other's
   //   decks/islands/pods (the "duplicates" glitch).
   //   energy  = severity x speed x altitude x attitude (x1.3 detonation)
-  //   cuts    = 1 + one per energy band (2..6 pieces)
+  //   cuts    = 1–2 (v1.9.4 hard cap: 4 big pieces worst case; see below)
   //   cut positions: first through the hit, the rest spread around it
   //     with jitter, min 40 m apart — so piece sizes vary too
   //   tumble: faster near the blast, wilder at speed/altitude
@@ -4694,6 +4698,15 @@ export class Helicarrier {
   }
   breakUp(ctx, reason, opts = {}) {
     if (this.state === 'gone' || this.state === 'rested' || this.breakState !== 'none' || this.state === 'capsizing') return;
+    // v1.9.4 item 4a — backstop: the budget is already spent. This
+    // carrier has produced 4 big pieces (only reachable after a
+    // crippled first breakup that spent its core reserve — the reserve
+    // below keeps it unreachable in practice). She goes down whole
+    // instead of adding a fifth piece; callers already tolerate a
+    // no-op breakUp (see the guard above).
+    const _isBigPiece0 = (p) => !p.assembly || p.assembly === 'island' || p.assembly === 'pod' || p.assembly === 'turret';
+    const alreadyBig0 = this.pieces.filter(_isBigPiece0).length;
+    if (alreadyBig0 >= 4) return;
     const fallVy = this.state === 'falling' ? this.vy : -5; // capture before state flips
     const hit = this.lastHit || {
       zone: 'reactor', amount: 30, lx: 0, lz: 0,
@@ -4774,36 +4787,62 @@ export class Helicarrier {
       }
       mode = 'transverse';
     }
+    // v1.9.4 item 4a — HULL-SECTION BUDGET (the hard cap, first half).
+    // This breakup may add at most 4 - alreadyBig0 new hull sections.
+    // A crippled breakup reserves one slot for its core: the core is
+    // a future piece if it breaks again at the water, so the first
+    // breakup must not spend the core's slot — without the reserve,
+    // the BB kinetic kill in the v194 protocol reached 6 big pieces
+    // (first breakup 4 big, core re-breakup +2). Longitudinal needs
+    // 3 sections and crippled needs 2 (1 shed + core); below that
+    // they fall back to transverse, which can always run on 1 section
+    // (the whole surviving range as one piece).
+    const segBudget = Math.max(1, 4 - alreadyBig0 - (mode === 'crippled' ? 1 : 0));
+    if (mode === 'longitudinal' && segBudget < 3) mode = 'transverse';
+    if (mode === 'crippled' && segBudget < 2) mode = 'transverse';
     // v1.5.0 D1: the diagonal cut angle, 20-40° off transverse, either
     // way. One angle for the whole breakup, so the wedges match.
     const diagAngle = mode === 'diagonal' ? (0.35 + rng() * 0.35) * (rng() < 0.5 ? 1 : -1) : 0;
     const asymmetric = mode === 'asymmetric';
-    // Cut count from energy: 2 pieces for a light kill, up to 6 for a
-    // violent one. A forced count (water impact) overrides.
-    // v1.6.6 rebalance: a normal battle-speed detonation (energy
-    // ~2.8-3.2) splits the hull into 3 big sections (2 cuts), not 4-5;
-    // 4 sections only above 3.8, 5 only above 5.0, 6 only above 6.5.
-    // v1.7.6 ladder move: the wild-detonation band measured in live
-    // combat (E 4.12-4.77, ordinary 40-dmg hits at 13 m/s and 438-550 m)
-    // sat ABOVE the old 3.8 step, so ordinary wild detonations cut 4
-    // solid sections even with pulverisation gated off (E < 6.0). The
-    // whole ladder shifts up so the ordinary wild band stays at 2 cuts
-    // (3 sections): 4 sections only above 5.0, 5 only above 6.5, 6 only
-    // above 8.0. Head-on collision detonations (E 7.71-9.06) still cut
-    // 4-5 (5-6 sections) and pulverise (gate 6.0, unchanged). A wild
-    // kill violent enough to cross 5.0 still cuts 4 — the ladder is
-    // energy-driven, not capped; the 5.0 step sits 0.23 above the
-    // measured ordinary-wild max (4.77), and the E 9.13 wild outlier
-    // still reaches the top step. Piece count and pulverisation now
-    // escalate together (see D7 below), so the most violent kills —
-    // and only those — get both many pieces and a debris cloud.
+    // v1.9.4 item 4a — HARD FRAGMENTATION CAP (Nicholas, 2026-12-11):
+    // worst case is 4 BIG pieces, full stop — hull sections +
+    // detached assemblies (island/pod/turret) together. Most kills
+    // are whole (capsize/sinking paths) or 2–3 pieces. This supersedes
+    // the v1.7.6 energy-driven ladder (which cut 4–5 sections and
+    // pulverised on top, 7–9 pieces for head-on collision detonations
+    // at E 7.7–9.1) and the 2026-12-03 no-hard-cap position. The cut
+    // ladder below is therefore 1–2 cuts only; violence above that
+    // shows as PULVERISATION of the hit segment (a debris cloud +
+    // small remnants, not more big pieces) and as the tear-off
+    // budget below. Kill-type → breakup mapping (explicit, for
+    // Nicholas to correct):
+    //   railgun/kinetic hit (structural, hp→0, no detonation) — falls;
+    //     whole if she survives the water, else water-impact breakup.
+    //   rocket blast — same as kinetic: structural/fire path, 2 max.
+    //   magazine detonation — 3 sections (2 cuts); E≥6 pulverises the
+    //     hit segment → 2 big sections + debris cloud.
+    //   reactor detonation — same as magazine (3 sections; E≥6
+    //     pulverises the hit segment).
+    //   collision — high-energy detonation E 7.7–9.1 → 3 sections with
+    //     the hit segment pulverised (2 big + debris); the old 7–9
+    //     piece outcome is gone. Low-energy collision → whole/capsize.
+    //   water impact — shatter 3 sections max (2 cuts), partial 2,
+    //     intact whole.
+    //   fire cook-off (fire kill / mid-fall stress) — slow peel, 2
+    //     sections, or crippled shed (segments + core), or capsize
+    //     at hpFrac ≤ 0.35.
+    //   sinking — NO breakup at all; she sinks whole (sinking branch).
+    // BIG piece = a hull section or a detached assembly (island/pod/
+    // turret). Pulverised deck-slab remnants and peel strips are small
+    // debris, not big pieces (capped separately in _pulveriseSegment).
     let nCuts = 1;
     if (energy > 1.8) nCuts = 2;
-    if (energy > 5.0) nCuts = 3;
-    if (energy > 6.5) nCuts = 4;
-    if (energy > 8.0) nCuts = 5;
     if (opts.cuts) nCuts = opts.cuts;
-    nCuts = Math.max(1, Math.min(5, nCuts));
+    // v1.9.4: sections are capped by the hull budget too — a second
+    // (core) breakup after a crippled first breakup may only cut what
+    // the budget has left. 0 cuts = the whole surviving range as one
+    // piece (the budget's last slot).
+    nCuts = Math.max(0, Math.min(2, nCuts, segBudget - 1));
     // v1.7.6: an assembly already shed in this fall/descent counts as
     // one of the breakup's pieces, so the remaining hull breaks into
     // one fewer section (min 1 cut — a breakup still breaks apart).
@@ -4832,7 +4871,7 @@ export class Helicarrier {
         cutOff = Math.max(-150, Math.min(150, -zoneLz[weak] * 0.33));
       }
     }
-    const cuts = [cutOff];
+    const cuts = nCuts > 0 ? [cutOff] : []; // v1.9.4: 0 cuts = one whole piece (budget's last slot)
     // Extra cuts: the spread pattern itself varies per kill —
     // clustered near the hit, spread along the hull, or one near each
     // end — alternating sides, jittered, so every cut lands ≥35 m
@@ -4862,7 +4901,8 @@ export class Helicarrier {
       // v1.6.6: the clustered additions are capped at the
       // energy-justified cut count — an asymmetric breakup must not
       // add cuts the kill's energy does not justify.
-      const asymMax = Math.min(3, nCuts);
+      // v1.9.4: and at the hard cap — 2 cuts max, like everything else.
+      const asymMax = Math.min(2, nCuts);
       if (kept.length < asymMax) {
         for (const rOff of [35, 70, 105]) {
           const cand = cutOff + hitSide * rOff + (rng() - 0.5) * 8;
@@ -4879,6 +4919,18 @@ export class Helicarrier {
     if (opts.bowCrumple && !cuts.some(c => Math.abs(c - 130) < 30)) cuts.push(130);
     if (opts.midshipCut && !cuts.some(c => Math.abs(c) < 30)) cuts.push(0);
     cuts.sort((a, b) => a - b);
+    // v1.9.4 item 4a — the hard cap bites here too: bowCrumple /
+    // midshipCut / asymmetric can push the cut list past the budget.
+    // Keep the first cut (through the hit) and the cuts nearest it,
+    // up to the budget; the rest merge back into their neighbours'
+    // sections. A budget of 1 section means no cuts at all.
+    const cutCap = Math.max(0, segBudget - 1);
+    if (cuts.length > cutCap) {
+      const keep = cutCap > 0 ? [cutOff, ...cuts.filter(c => c !== cutOff)
+        .sort((a, b) => Math.abs(a - cutOff) - Math.abs(b - cutOff)).slice(0, cutCap - 1)] : [];
+      cuts.length = 0;
+      cuts.push(...keep.sort((a, b) => a - b));
+    }
     // v1.6.0 duplicates fix (C): a breakUp after a D9 crippled core
     // (breakState reset, carrier falling) must only re-segment the
     // SURVIVING core — re-cutting the full hull would respawn pieces
@@ -4930,12 +4982,15 @@ export class Helicarrier {
     // pulverises (1.35 headroom above the wild max) while collisions
     // still pulverise hit + centre (1.71 headroom below the
     // collision min). Both gates move together: a centre gate left
-    // v1.7.6 ladder move (Nicholas, 2026-12-03): the cut ladder moved
-    // with the gate — 3 cuts above 5.0 (was 3.8), 4 above 6.5 (was
-    // 5.0), 5 above 8.0 (was 6.5) — so an ordinary wild detonation
-    // (E 4.12-4.77) now cuts 2 (3 solid sections) instead of 3 (4
-    // sections). A wild kill violent enough to cross 5.0 still cuts
-    // 4; the ladder stays energy-driven, not capped.
+    // behind would pulverise a segment the ladder no longer cuts.
+    // v1.9.4 (Nicholas, 2026-12-11): the v1.7.6 ladder above is
+    // SUPERSEDED by the hard 4-big-piece cap — the ladder is now
+    // 1–2 cuts and violence past that shows as pulverisation, not
+    // more sections. The 6.0 gates are UNCHANGED: only the most
+    // violent kills (E ≥ 6.0, e.g. a catastrophic collision
+    // detonation) pulverise, and a pulverised segment yields at most
+    // 2 deck-slab remnants + 1 pod/island if the live budget allows
+    // (see _pulveriseSegment), never a fresh crop of big pieces.
     let hitSeg = 0;
     for (let i = 1; i < segments.length; i++) {
       if (Math.abs(segments[i].centre - cutOff) < Math.abs(segments[hitSeg].centre - cutOff)) hitSeg = i;
@@ -5076,15 +5131,62 @@ export class Helicarrier {
       tearoffs.push({ at: releaseStart + 0.1 + rng() * 0.4, kind: 'pod', podIdx: dp.i, fired: false });
     }
     // v1.9.0: a battleship's turrets are own assemblies, never cut by
-    // the hull plan — on ANY breakup (not just detonation) all four
-    // tear off as separate pieces, staggered 0.35 s apart so they
-    // leave one at a time instead of popping off together. A turret
-    // already destroyed by damage still tears off as a husk — it is
-    // a physical part of the ship until she breaks up.
-    if (this.shipType === 'helibattleship') {
+    // the hull plan — on a VIOLENT breakup they tear off as separate
+    // pieces, staggered 0.35 s apart so they leave one at a time
+    // instead of popping off together. A turret already destroyed by
+    // damage still tears off as a husk — it is a physical part of the
+    // ship until she breaks up.
+    // v1.9.4 item 4a: turret tear-off is gated on energy >= 5.0 (the
+    // detonation mid-air gate — the same "violent breakup" line the
+    // codebase already uses). Ungated, every BB breakup spent its
+    // fourth big-piece slot on a turret (3 sections + 1 turret = 4
+    // on most kills), so the 4-piece outcome was the norm instead of
+    // the worst case. Now a water-impact or low-energy breakup keeps
+    // its turrets mounted on their hull sections and lands at 2-3
+    // big pieces; only a detonation-class breakup (E >= 5) shears a
+    // turret off and reaches 4.
+    if (this.shipType === 'helibattleship' && energy >= DETONATION_MIDAIR_GATE) {
       for (let ti = 0; ti < HB_TURRET_STATIONS.length; ti++) {
         tearoffs.push({ at: releaseStart + 0.2 + ti * 0.35 + rng() * 0.3, kind: 'turret', podIdx: ti, fired: false });
       }
+    }
+    // v1.9.4 item 4a — TEAR-OFF BUDGET (the hard cap, second half).
+    // Hull sections above are at most 3; every tear-off assembly is
+    // another big piece, so the plan's total is capped at 4 INCLUDING
+    // big pieces this carrier already shed (a descent tear-off, or
+    // segments released by an earlier D9 crippled breakup — a second
+    // core breakup must not re-spend the budget). Assemblies that
+    // lose the budget stay mounted on their hull section — the
+    // _spawnAssemblyPiece hide only runs for assemblies that actually
+    // tear off, so a kept turret/island/pod still renders on its
+    // section and is never duplicated or vanished. Priority is
+    // nearest the hit: the assembly the blast actually struck shears
+    // off; the rest ride their sections down. Tear-offs skipped at
+    // runtime by assemblyReleased (segment already gone with the
+    // assembly aboard) only lower the real count further.
+    const hullBig = segments.filter(s => !s.pulverised && s.releaseAt !== Infinity).length;
+    // v1.9.4: a crippled breakup reserves one slot for its core (see
+    // the hull budget above) — the core is a future piece if it
+    // breaks again at the water, so the tear-offs must not spend it.
+    const coreReserve = (mode === 'crippled') ? 1 : 0;
+    let tearBudget = Math.max(0, 4 - alreadyBig0 - hullBig - coreReserve);
+    const _tearDist = (tf) => {
+      if (tf.kind === 'turret') { const st = HB_TURRET_STATIONS[tf.podIdx]; return st ? Math.abs(st.z - hit.lz) : 999; }
+      if (tf.kind === 'island') return Math.abs(-72 - hit.lz);
+      if (tf.kind === 'pod') { const pd = this.pods[tf.podIdx]; return pd ? Math.abs(pd.local.z - hit.lz) : 999; }
+      return 999;
+    };
+    const _capTrimmed = Math.max(0, tearoffs.length - tearBudget);
+    if (_capTrimmed > 0) {
+      tearoffs.sort((a, b) => _tearDist(a) - _tearDist(b));
+      tearoffs.length = tearBudget;
+    }
+    if (this.lastBreakup) {
+      this.lastBreakup.bigPieces = hullBig + tearoffs.length;
+      this.lastBreakup.capTrimmed = _capTrimmed;
+      this.lastBreakup.alreadyBig = alreadyBig0;
+      this.lastBreakup.coreReserved = coreReserve;
+      this.lastBreakup.segBudget = segBudget;
     }
     tearoffs.sort((a, b) => a.at - b.at);
     // v1.5.0 fix: a tear-off scheduled past the last release never
@@ -5321,6 +5423,150 @@ export class Helicarrier {
     // false drives the spin target to 0) — the wind-down is the tell
     // that the pod died instead of leaving.
     if (pod.rotorSpin) pod.rotorSpin.visible = true;
+  }
+  // v1.9.4 item 4b — VISIBLE DAMAGE ON THE SHIP (AF "damage is
+  // painted on": the ship carries its hits visibly, not just a health
+  // bar). Every zone shows its damage AT its own location, scaled to
+  // how damaged it is — burnt deck sections, scorched/broken
+  // structures, damaged guns — while the ship is still whole, BEFORE
+  // any fragmentation (the hierarchy rule: fire, smoke and on-ship
+  // damage first, fragmentation is the outcome, not the display).
+  // Bands from zone HP fraction: 0 healthy (>75%), 1 scorched
+  // (>50%), 2 badly damaged (>25%), 3 wrecked (≤25% / dead).
+  //   band 1 — a charred deck patch at the zone's anchor.
+  //   band 2 — a bigger charred patch + the structure itself darkens
+  //     (island/tower or pod meshes take a scorched material; a BB
+  //     turret lists on its train and one barrel bends).
+  //   band 3 — the biggest charred patch + a second, offset patch
+  //     (torn deck); dead pods/turrets already go full husk via
+  //     _killPodVisual / _killTurretVisual.
+  // Decals are MESHES (flat circles on the deck / turret roof), not
+  // sprites: _separatePiece clones the group and clips mesh materials
+  // to the piece, so the damage carries onto fragments exactly where
+  // it was — a sprite would ignore the clip planes and float on every
+  // piece. One-way only (damage never heals), rebuilt only when a
+  // zone crosses a band, so the per-frame cost is a few comparisons.
+  _dmgBandFor(frac) { return frac > 0.75 ? 0 : frac > 0.5 ? 1 : frac > 0.25 ? 2 : 3; }
+  _dmgClearDecal(key) {
+    const old = this._dmgDecals && this._dmgDecals[key];
+    if (!old) return;
+    for (const m of old) { if (m.parent) m.parent.remove(m); m.geometry.dispose(); m.material.dispose(); }
+    this._dmgDecals[key] = [];
+  }
+  _dmgDecal(key, lx, ly, lz, radius, band) {
+    this._dmgClearDecal(key);
+    if (!band || radius <= 0) return;
+    const op = [0, 0.45, 0.6, 0.75][band];
+    const mk = (r, o, dy) => {
+      const mesh = new THREE.Mesh(new THREE.CircleGeometry(r, 24),
+        new THREE.MeshBasicMaterial({ color: 0x070707, transparent: true, opacity: o, depthWrite: false }));
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(lx, ly + dy, lz);
+      mesh.name = 'dmgDecal';
+      this.group.add(mesh);
+      return mesh;
+    };
+    // Two concentric discs: a wide faint char ring + a smaller dark
+    // heart — reads as a burnt patch with a soft edge, not a black coin.
+    this._dmgDecals[key] = [mk(radius, op * 0.6, 0), mk(radius * 0.55, op, 0.05)];
+  }
+  _dmgScorchMeshes(pred) {
+    const mat = new THREE.MeshStandardMaterial({ color: 0x2a2a2e, roughness: 1, metalness: 0.1 });
+    this.group.traverse(o => { if (o.isMesh && pred(o)) { o.material = mat; o.visible = true; } });
+  }
+  _updateDamageVisuals(ctx) {
+    if (!this.group || this.state === 'gone' || this.state === 'rested') return;
+    this._dmgDecals = this._dmgDecals || {};
+    this._dmgBand = this._dmgBand || {};
+    this._dmgApplied = this._dmgApplied || {};
+    const isIslandMesh = (o) => o.isMesh && (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
+      o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
+      o.name === 'islandAntenna' || o.name === 'islandPanelLine');
+    // Hull zones — anchor from the established zoneAnchors (deck at
+    // midships, since the deck zone IS the deck).
+    const anchor = {};
+    for (const a of this.zoneAnchors) anchor[a.zone] = a;
+    anchor.deck = { zone: 'deck', lx: 0, lz: 0 };
+    for (const zk of Object.keys(this.zones)) {
+      const z = this.zones[zk];
+      const band = this._dmgBandFor(z.hp / z.max);
+      const key = 'zone:' + zk;
+      if (this._dmgBand[key] === band) continue;
+      this._dmgBand[key] = band;
+      const a = anchor[zk] || { lx: 0, lz: 0 };
+      const radius = [0, 12, 20, 30][band] * (zk === 'magazine' || zk === 'reactor' ? 1.2 : 1);
+      if (band === 0) this._dmgClearDecal(key);
+      else {
+        this._dmgDecal(key, a.lx, this.deckYAt(a.lz) + 0.6, a.lz, radius, band);
+        if (band === 3) this._dmgDecal(key + ':tear', a.lx + radius * 0.5, this.deckYAt(a.lz) + 0.6, a.lz + radius * 0.4, radius * 0.6, 2);
+      }
+      // Band 2+: the structure itself scorches. Bridge = the island
+      // (heli) / tower (BB — same island_* mesh names); a burnt-out
+      // bridge leaves the superstructure visibly blackened.
+      if (zk === 'bridge' && band >= 2 && !this._dmgApplied[key]) {
+        this._dmgApplied[key] = true;
+        this._dmgScorchMeshes(isIslandMesh);
+      }
+    }
+    // Lift pods — anchor at the pod, decal on the deck beneath it.
+    for (let i = 0; i < this.pods.length; i++) {
+      const pod = this.pods[i];
+      const band = pod.alive ? this._dmgBandFor(pod.hp / 100) : 3;
+      const key = 'pod:' + i;
+      if (this._dmgBand[key] === band) continue;
+      this._dmgBand[key] = band;
+      const radius = [0, 12, 18, 24][band];
+      if (band === 0) this._dmgClearDecal(key);
+      else this._dmgDecal(key, pod.local.x, this.deckYAt(pod.local.z) + 0.6, pod.local.z, radius, band);
+      // Band 2+: the pod housing itself scorches (dead pods go full
+      // husk in _killPodVisual; this is the damaged-but-alive state).
+      if (band >= 2 && pod.alive && !this._dmgApplied[key]) {
+        this._dmgApplied[key] = true;
+        const names = new Set();
+        for (const m of pod.meshes) m.traverse(o => { if (o.isMesh) names.add(o.name); });
+        this._dmgScorchMeshes(o => o.isMesh && names.has(o.name));
+      }
+    }
+    // BB turrets — roof scorch from band 1; band 2+: the turret lists
+    // on its train and one outer barrel bends, and the barrels
+    // scorch. (RailgunSystem writes only train.rotation.y and
+    // elevGroup.rotation.x, so a train roll and a barrel-mesh tilt
+    // survive training; dead turrets go full husk in
+    // _killTurretVisual.) Roof decals are circles, so they stay
+    // aligned when the turret trains.
+    if (this.shipType === 'helibattleship' && this.turrets) {
+      for (let ti = 0; ti < this.turrets.length; ti++) {
+        const t = this.turrets[ti];
+        const band = t.dead ? 3 : this._dmgBandFor(t.hp / t.max);
+        const key = 'turret:' + ti;
+        if (this._dmgBand[key] === band) continue;
+        this._dmgBand[key] = band;
+        const st = HB_TURRET_STATIONS[ti];
+        if (!st) continue;
+        const radius = [0, 9, 12, 15][band];
+        if (band === 0) this._dmgClearDecal(key);
+        else this._dmgDecal(key, 0, st.barrelY + 2.95, st.z, radius, band);
+        if (band >= 2 && !this._dmgApplied[key]) {
+          this._dmgApplied[key] = true;
+          const def = this.turretDefs && this.turretDefs[ti];
+          if (def) {
+            if (def.train) def.train.rotation.z = 0.05; // housing lists
+            // Bend one outer barrel: the railgun never writes a barrel
+            // mesh's own rotation, so the bend survives training.
+            let outer = null;
+            def.elevGroup.traverse(o => {
+              if (o.isMesh && /_barrel_\d$/.test(o.name || '')) {
+                if (!outer || Math.abs(o.position.x) > Math.abs(outer.position.x)) outer = o;
+              }
+            });
+            if (outer) outer.rotation.z = (outer.position.x >= 0 ? -1 : 1) * 0.35;
+            const barrelNames = new Set();
+            def.elevGroup.traverse(o => { if (o.isMesh && /_(barrel|rail|muzzle)_\d$/.test(o.name || '')) barrelNames.add(o.name); });
+            this._dmgScorchMeshes(o => o.isMesh && barrelNames.has(o.name));
+          }
+        }
+      }
+    }
   }
   // v1.6.0 duplicates fix (B): hide an assembly's meshes inside every
   // piece — held or already released — whose segment contains it (d
@@ -6335,21 +6581,35 @@ export class Helicarrier {
     const inset = 34 * Math.abs(Math.tan(diagA));
     const safeLo = seg.lo + inset, safeHi = seg.hi - inset;
     const safeLen = safeHi - safeLo;
-    const podsLeaving = podsHere.slice(0, 2);
-    const nDeck = safeLen >= 20 ? Math.max(1, Math.min(3, Math.round(safeLen / 60))) : 0;
+    const podsLeaving = podsHere.slice(0, 1);
+    // v1.9.4 item 4a — a pulverised segment's debris is capped too:
+    // at most 2 deck slabs (was up to 3) and 1 pod (was 2) leave as
+    // small pieces; the rest of the segment is the debris cloud.
+    const nDeck = safeLen >= 20 ? Math.max(1, Math.min(2, Math.round(safeLen / 60))) : 0;
     for (let i = 0; i < nDeck; i++) {
       const deckLen = Math.min(44, safeLen / nDeck);
       const cD = safeLo + safeLen * (i + 0.5) / nDeck;
       const rp = this.group.localToWorld(new THREE.Vector3((rng() - 0.5) * 20, this.deckYAt(-cD) + 2, -cD));
       this._spawnAssemblyPiece(ctx, 'deck', undefined, rp, undefined, i, { deckLen, podIdxs: podsLeaving.map(p => this.pods.indexOf(p)) });
     }
-    if (spawnIsland) {
+    // v1.9.4 item 4a — a pulverised segment's island/pod are BIG
+    // pieces too, so they only leave if the live budget allows: 4
+    // minus big pieces already born minus tear-offs still scheduled
+    // in this breakup's plan (they fire after this release). Deck
+    // slabs are small debris and are not budgeted.
+    const _bigNow = () => this.pieces.filter(p => !p.assembly || p.assembly === 'island' || p.assembly === 'pod' || p.assembly === 'turret').length;
+    const _plannedLeft = (plan && plan.tearoffs) ? plan.tearoffs.filter(tf => !tf.fired).length : 0;
+    let _pulvBudget = Math.max(0, 4 - _bigNow() - _plannedLeft);
+    if (spawnIsland && _pulvBudget > 0) {
+      _pulvBudget--;
       const ib = plan.islBox;
       const cx = (ib.min.x + ib.max.x) / 2, cy = (ib.min.y + ib.max.y) / 2, cz = (ib.min.z + ib.max.z) / 2;
       const wpI = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
       this._spawnAssemblyPiece(ctx, 'island', undefined, wpI);
     }
-    for (const pod of podsHere.slice(0, 2)) {
+    for (const pod of podsHere.slice(0, 1)) {
+      if (_pulvBudget <= 0) break;
+      _pulvBudget--;
       const wpP = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
       this._spawnAssemblyPiece(ctx, 'pod', this.pods.indexOf(pod), wpP);
     }
@@ -7243,14 +7503,26 @@ export class Helicarrier {
         // short BASE GLOW at the fire's foot, anchoring the column
         // to the deck it burns on (before-frames: the column floated
         // above the deck, unanchored).
-        const colSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(10, f.height * 0.6), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.8, true, 'fire');
+        // v1.9.4 item 4b — fire FIRST, louder: the columns are wider
+        // and hotter still (outer 0.6 -> 0.72 x height, opacity 0.8
+        // -> 0.85; core 0.32 -> 0.38, opacity 0.9 -> 0.95; base glow
+        // 0.9 -> 1.1 x height) and they SWAY — each tick's sprites
+        // are offset sideways by a slow sine of game time, so the
+        // column leans and curls instead of reading as the straight
+        // beam the v1.9.1 frames still showed. No extra sprites:
+        // the pool already saturates in a busy round, so the upgrade
+        // is size/brightness/motion, not count.
+        const sway = Math.sin((ctx.time || 0) * 1.3 + f.lz * 0.05) * f.height * 0.05;
+        const colSpr = ctx.vfx.spawnSprite(wp.x + sway, wp.y + f.height * 0.45, wp.z, 0.35, Math.max(10, f.height * 0.72), f.height, 0.5, f.zone === 'magazine' ? 0xff6a1e : 0xff8c2e, 0.85, true, 'fire');
         colSpr.vy = 2;
-        const coreSpr = ctx.vfx.spawnSprite(wp.x, wp.y + f.height * 0.4, wp.z, 0.35, Math.max(6, f.height * 0.32), f.height * 0.75, 0.5, 0xffd27a, 0.9, true, 'fire');
+        const coreSpr = ctx.vfx.spawnSprite(wp.x + sway * 0.6, wp.y + f.height * 0.4, wp.z, 0.35, Math.max(6, f.height * 0.38), f.height * 0.75, 0.5, 0xffd27a, 0.95, true, 'fire');
         coreSpr.vy = 2.5;
-        const baseSpr = ctx.vfx.spawnSprite(wp.x, wp.y + 1.5, wp.z, 0.3, Math.max(12, f.height * 0.9), Math.max(4, f.height * 0.3), 0.5, 0xff6a1e, 0.7, true, 'fire');
+        const baseSpr = ctx.vfx.spawnSprite(wp.x, wp.y + 1.5, wp.z, 0.3, Math.max(12, f.height * 1.1), Math.max(4, f.height * 0.3), 0.5, 0xff6a1e, 0.75, true, 'fire');
         // Hot fires throw embers; reactor/magazine fires throw more.
+        // v1.9.4: a mature fire (burnFrac > 0.5) throws half again as
+        // many — a heavily damaged ship reads as heavily damaged.
         if (f.intensity > 0.7) {
-          for (let i = 0; i < Math.round(2 * visScale); i++) {
+          for (let i = 0; i < Math.round((burnFrac > 0.5 ? 3 : 2) * visScale); i++) {
             ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 4, wp.y + 2, wp.z + (Math.random() - 0.5) * 4,
               (Math.random() - 0.5) * 4, 4 + Math.random() * 3, (Math.random() - 0.5) * 4, 1.2, 1, 0.5, 0.1, -6);
           }
@@ -7280,8 +7552,14 @@ export class Helicarrier {
         f.smokeTick = (f.smokeTick || 0) + 1;
         if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1 && f.smokeTick % 2 === 0) {
           const smokeCol = f.zone === 'reactor' ? 0xd8ecf2 : burnFrac > 0.5 ? 0x0a0a0a : (f.zone === 'magazine' ? 0x241812 : 0x141414);
-          const sm = ctx.vfx.spawnSprite(vent.x, vent.y + f.height * 0.9, vent.z, 4.5, (6 + f.intensity * 3 + burnFrac * 4) * visScale, (6 + f.intensity * 3 + burnFrac * 4) * visScale, 0.65,
-            smokeCol, 0.5);
+          // v1.9.4 item 4b: a mature fire's smoke is bigger and
+          // darker (×1.15 size, opacity 0.5 -> 0.62) — the column
+          // over a heavily damaged ship reads as heavy damage, not
+          // a wisp. Same one-puff-per-two-ticks cadence, no extra
+          // sprites: the pool stays where v1.9.1 left it.
+          const smSize = (6 + f.intensity * 3 + burnFrac * 4) * visScale * (burnFrac > 0.5 ? 1.15 : 1);
+          const sm = ctx.vfx.spawnSprite(vent.x, vent.y + f.height * 0.9, vent.z, 4.5, smSize, smSize, 0.65,
+            smokeCol, burnFrac > 0.5 ? 0.62 : 0.5);
           sm.vy = 4;
           sm.vx = -this.vx * 0.3; sm.vz = -this.vz * 0.3; // trail behind the motion
           this._smokeEmitted++; // v1.7.5 probe counter (orb-gate check)
@@ -7334,6 +7612,12 @@ export class Helicarrier {
     // not keep calling detonate() every frame.
     if (this.fires.some(f => f.spent)) this.fires = this.fires.filter(f => !f.spent);
     if (this.fireT <= 0) this.fireT = 0.15;
+    // v1.9.4 item 4b: visible damage re-check, once a second — fire
+    // drain moves zone HP continuously between hits, and the bands
+    // are what paint the damage on the ship. Cheap (a few
+    // comparisons); decals rebuild only on a band change.
+    this._dmgVisT = (this._dmgVisT || 0) - dt;
+    if (this._dmgVisT <= 0) { this._dmgVisT = 1; this._updateDamageVisuals(ctx); }
     // Hurt smoke (no fire): hp < 70% dark smoke, < 40% thicker + embers
     // (v1.3.0 H grading — was smoke-only at both thresholds).
     // v1.6.4: same controlled-flight gate as fire smoke (see above) —
