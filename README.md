@@ -1,4 +1,4 @@
-# Helicarriers at Sea — v1.6.4
+# Helicarriers at Sea — v1.9.8
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets

@@ -128,12 +128,34 @@ const G = {
   // the helm stay with the selected live carrier — spectate never locks
   // them. Null = follow the selected carrier as usual.
   camSpectate: null,
-  // v1.2.0 pitch: spring-return pitch-track value, -1..1 (+ = nose up).
+  // v1.9.8 pitch: normalised mirror of the selected ship's held
+  // pitch trim, -1..1 (+ = nose up); see syncTrimUI.
   pitchTrack: 0,
   // v1.4.0 throttle: collective-style rotor strength, 0..1. 0.69 hovers
   // (1/1.45); above it the excess lift climbs, below it the ship sinks.
   // Set on the selected carrier each frame (updateSteering), like pitch.
   throttle: PHYSICS.THROTTLE_HOVER,
+  // v1.9.8 selected-ship throttle auto-compensation (Nicholas,
+  // 2026-12-13: "Auto compensation if I'm not flying that ship").
+  // "Actively flying" here means VERTICAL input only: throttle track
+  // held, throttle keys (Shift+W/S, =/-), Q/E altitude keys, or a
+  // non-zero pitch trim (pitch track drag / ArrowUp/ArrowDown steps;
+  // v1.9.8 trim controls — compensation resumes when pitch trim is
+  // centred). Rudder/roll trims, telegraph, camera, waypoint and
+  // ship-switching do NOT suspend compensation.
+  // _autoHoldAlt is kept separately from carrier.targetAlt because
+  // carrier physics rewrites targetAlt to current altitude during
+  // pitch/throttle climb and gravity descent; reapplying the held
+  // altitude each frame is what lets the shared AI hover/boost rule
+  // climb back to it without erasing the player's chosen altitude.
+  _verticalPointer: { throttle: false, pitch: false },
+  _verticalManualKind: null, // 'throttle' | 'pitch' | 'altitude'
+  _verticalManualUntil: 0, // brief latch for discrete throttle-key steps
+  _verticalWasManual: false,
+  _verticalManualActive: false,
+  _autoTrimActive: false,
+  _autoTrimShip: null,
+  _autoHoldAlt: null,
   rudderInput: 0, keys: {},
   enemyTimers: new Map(), enemyLoadout: new Map(), playerLoadout: new Map(),
   // v1.4.0 (item 3) enemy AI director state. focus = the fleet-wide
@@ -425,6 +447,73 @@ function setTelegraph(i) {
   if (G.selected && G.selected.alive) G.selected.telegraphIdx = G.telegraphIdx;
   updateTeleBox();
 }
+// v1.9.8 trim controls (Nicholas: "trim style for ALL controls"):
+// roll/pitch/rudder are set-and-hold trims stored per ship. Caps:
+// roll ±15° (1° steps), pitch ±12° (the existing pitch limit, 1°
+// steps), rudder ±35° (5° button/key steps, continuous by stick).
+// Positive roll trim banks to port (A / P), negative to starboard
+// (D / S), matching carrier roll sign. Altitude target and the
+// telegraph notch already hold; the trim panel footer reads them
+// back alongside the three trims so every control shows its set
+// value in one place.
+const TRIM_CAPS = { roll: 15, pitch: 12, rudder: 35 };
+function trimField(kind) { return kind + 'TrimDeg'; }
+function fmtSideTrim(v) {
+  // Roll sign: positive banks to port.
+  const r = Math.round(v);
+  return r === 0 ? '0°' : (r > 0 ? 'P' + r + '°' : 'S' + (-r) + '°');
+}
+function fmtRudderTrim(v) {
+  // Rudder sign is opposite: positive rudder turns to starboard.
+  const r = Math.round(v);
+  return r === 0 ? '0°' : (r > 0 ? 'S' + r + '°' : 'P' + (-r) + '°');
+}
+function syncTrimUI() {
+  const s = G.selected;
+  if (!s) return;
+  // HUD mirrors of the selected ship's stored trims. G.rudderInput /
+  // G.pitchTrack are kept as normalised mirrors: pitchTrack non-zero
+  // is what tells throttle auto-compensation that a pitch trim is
+  // actively flying her vertically (manual until centred).
+  G.rudderInput = clamp((s.rudderTrimDeg || 0) / 35, -1, 1);
+  G.pitchTrack = clamp((s.pitchTrimDeg || 0) / 12, -1, 1);
+  const joy = $('joy'), knob = $('joyKnob');
+  if (joy && knob) {
+    const travel = G.joyMode === 'float' ? 38 : Math.max(0, joy.clientWidth / 2 - 28);
+    knob.style.transform = `translateX(${G.rudderInput * travel}px)`;
+  }
+  const pt = $('pitchTrack'), pk = $('pitchKnob');
+  if (pt && pk) pk.style.transform = `translateY(${-G.pitchTrack * Math.max(0, pt.clientHeight / 2 - 26)}px)`;
+  if ($('trimRollVal')) $('trimRollVal').textContent = fmtSideTrim(s.rollTrimDeg || 0);
+  if ($('trimPitchVal')) {
+    const p = Math.round(s.pitchTrimDeg || 0);
+    $('trimPitchVal').textContent = (p > 0 ? '+' : '') + p + '°';
+  }
+  if ($('trimRudderVal')) $('trimRudderVal').textContent = fmtRudderTrim(s.rudderTrimDeg || 0);
+  if ($('trimAltTele')) {
+    // Show the altitude actually being held: carrier physics rewrites
+    // targetAlt to current altitude during a climb, while throttle
+    // auto-compensation keeps the chosen hold in G._autoHoldAlt.
+    const manualVertical = G._verticalManualActive && G._verticalManualKind !== 'altitude';
+    const displayAlt = (!manualVertical && G._autoTrimShip === s && Number.isFinite(G._autoHoldAlt))
+      ? G._autoHoldAlt : s.targetAlt;
+    $('trimAltTele').textContent = `ALT →${Math.round(displayAlt)}m · TELE ${TELEGRAPH[G.telegraphIdx].name}`;
+  }
+  $('rudderReadout').textContent = '↔ ' + Math.round(s.rudderTrimDeg || 0) + '°';
+}
+function setTrim(kind, value) {
+  const s = G.selected;
+  if (!s || !s.alive || !(kind in TRIM_CAPS)) return;
+  s[trimField(kind)] = clamp(value, -TRIM_CAPS[kind], TRIM_CAPS[kind]);
+  if (kind === 'pitch') G._verticalManualKind = 'pitch';
+  syncTrimUI();
+}
+function adjustTrim(kind, delta) {
+  const s = G.selected;
+  if (!s) return;
+  setTrim(kind, (s[trimField(kind)] || 0) + delta);
+}
+function centreTrim(kind) { setTrim(kind, 0); }
 function switchShip(next) {
   if (!next || !next.alive) return;
   G.camSpectate = null; // v1.2.0: tapping another live ship exits spectate
@@ -434,20 +523,33 @@ function switchShip(next) {
   // v1.6.0 reverse — copying the old ship's notch onto the new one —
   // is gone). The ship switched away from keeps her own state, and
   // the AI resumes from it with no capture and no snap: the spool
-  // slews smoothly to whatever the AI orders next. Rudder stick and
-  // pitch track are spring-return inputs, so they reset to neutral.
-  // The waypoint is NOT cleared on switch (v1.9.3): it belongs to the
-  // AI fleet, not to the selected ship — it stays until the fleet's
-  // AI ships arrive at it.
+  // slews smoothly to whatever the AI orders next. v1.9.8: rudder,
+  // pitch and roll are per-ship trims, so the HUD mirrors the new
+  // ship's stored trim values (syncTrimUI below) instead of
+  // resetting to neutral; her actual rudder/pitch/roll then ease to
+  // them through the normal slew/rate/lag limits — no snap. The
+  // ship switched away from keeps her stored trims inactive under
+  // AI. The waypoint is NOT cleared on switch (v1.9.3): it belongs
+  // to the AI fleet, not to the selected ship — it stays until the
+  // fleet's AI ships arrive at it.
   G.telegraphIdx = next.telegraphIdx;
   G.throttle = next.throttle;
-  G.rudderInput = 0;
-  G.pitchTrack = 0;
+  // v1.9.8: auto-compensation identity/hold follow the ship just
+  // taken over. The hold starts at the altitude target the AI left
+  // her with; G.throttle above is her actual (possibly AI-trimmed)
+  // throttle, so the HUD shows it before compensation next acts.
+  G._autoTrimShip = next;
+  G._autoHoldAlt = next.targetAlt;
+  G._verticalWasManual = false;
+  G._verticalManualKind = null;
+  G._verticalManualUntil = 0;
+  G._autoTrimActive = false;
   G.selected = next;
   G.camFollow = next;
   msg('Command: ' + next.name);
   updateTeleBox();
   syncThrottleUI();
+  syncTrimUI();
   renderFleetPanels();
 }
 // Collision debug hook (?collide=1|gentle|drift, or the debug-panel
@@ -730,6 +832,40 @@ function aiTelegraphFor(c, desiredMs) {
   }
   return best;
 }
+// v1.9.8: the ONE altitude-hold throttle rule, shared by AI ships
+// and by the selected ship's hands-off auto-compensation. Hover at
+// the station altitude; hover + 0.15 boost when more than 30 m
+// below it; full power when she cannot hover at any throttle
+// (physics stays honest — compensation never invents lift). The
+// +0.0001 on hover is load-bearing: exact hover throttle can
+// produce lift thrust 0.9999999999999999 in floating point (S1
+// pods), which carrier physics reads as gravity descent and uses
+// to erase targetAlt — Q/E descent then does nothing. A ten-
+// thousandth of throttle keeps her in controlled flight where the
+// altitude hold (and Q/E) actually works; climb bias is nil.
+function altitudeHoldThrottle(c, desiredAlt) {
+  const hov = c.hoverThrottle;
+  if (hov > 1) return 1;
+  if (desiredAlt - c.y > 30) return Math.min(1, hov + 0.15);
+  return Math.min(1, hov + 0.0001);
+}
+// v1.9.8: is Nicholas actively flying the selected ship VERTICALLY?
+// Returns the input kind, or null hands-off. Priority only decides
+// what altitude is held on release when inputs overlap: a physical
+// throttle/pitch input wins over a Q/E target tap made during it.
+// Discrete throttle-key steps latch for 0.35 game-seconds so a tap
+// released between simulation frames still registers as manual
+// before compensation resumes.
+function verticalManualKind() {
+  const k = G.keys;
+  if (G._verticalPointer.throttle || k['='] || k['+'] || k['-'] || k['_'] ||
+      ((k['Shift']) && (k['w'] || k['W'] || k['s'] || k['S']))) return 'throttle';
+  if (G._verticalPointer.pitch || Math.abs(G.pitchTrack) > 0.02 ||
+      k['ArrowUp'] || k['ArrowDown']) return 'pitch';
+  if (k['q'] || k['Q'] || k['e'] || k['E']) return 'altitude';
+  if (G.time < G._verticalManualUntil) return G._verticalManualKind || 'throttle';
+  return null;
+}
 function aiDrive(c, dt) {
   if (!c.alive) return;
   if (!c.ai) c.ai = { target: null, stance: 'caution', reevalAt: 0, orbitDir: (c.id % 2 === 0) ? 1 : -1 };
@@ -847,11 +983,8 @@ function aiDrive(c, dt) {
   const altOff = ai.stance === 'pullback' ? AI.ALT_PULLBACK : ai.stance === 'caution' ? AI.ALT_CAUTION : 0;
   const desAlt = clamp(G.baseAlt + c.slot.dy + altOff, 200, 5000);
   c.targetAlt = desAlt;
-  const hov = c.hoverThrottle;
   const dy = desAlt - c.y;
-  if (hov > 1) c.throttle = 1;
-  else if (dy > 30) c.throttle = Math.min(1, hov + 0.15);
-  else c.throttle = hov;
+  c.throttle = altitudeHoldThrottle(c, desAlt); // v1.9.8: shared with selected-ship auto-compensation
   c.pitchInput = clamp(dy * 0.005, -0.25, 0.25);
   // --- Drive through the shared helm interface ---
   const rudderDeg = clamp(aiAngleDiff(desHeading, c.heading) * 1.5, -1, 1) * 35;
@@ -861,7 +994,8 @@ function aiDrive(c, dt) {
 function updateSteering(dt) {
   // v1.9.3: FLEET/INDV/ANCHOR are gone — one state only. The selected
   // ship is player-driven (manual rudder + telegraph + throttle +
-  // pitch, and she IGNORES the waypoint entirely); EVERY other live
+  // pitch, and she IGNORES the waypoint entirely; v1.9.8 adds
+  // hands-off throttle auto-compensation, below); EVERY other live
   // carrier on BOTH sides is driven by aiDrive below, through the
   // same helm interface the player uses (telegraph notch, throttle,
   // targetAlt, rudder via driveCarrier). Handover is a pure display
@@ -873,16 +1007,74 @@ function updateSteering(dt) {
   // ship — but the surviving ships are AI-driven either way (the old
   // no-live-selection stop is gone: with no live selection there is
   // no helm, but the fleet still fights).
+  // v1.9.8: the trim layer acts only on the selected live ship;
+  // every other ship's stored trims stay inactive under AI.
+  for (const c of G.allCarriers) c.playerTrimActive = (c === G.selected && c.alive);
   if (G.selected) {
-    const keyPitch = (G.keys['ArrowUp'] ? 1 : 0) + (G.keys['ArrowDown'] ? -1 : 0);
-    G.selected.pitchInput = clamp(G.pitchTrack + keyPitch, -1, 1);
-    G.selected.throttle = clamp(G.throttle, 0, 1);
+    const selShip = G.selected;
+    // v1.9.8 auto-compensation identity: switchShip/startGame set
+    // this, but attract mode and any direct selection change land
+    // here too — initialise the hold from the ship's own target.
+    if (G._autoTrimShip !== selShip) {
+      G._autoTrimShip = selShip;
+      G._autoHoldAlt = selShip.targetAlt;
+      G._verticalWasManual = false;
+      G._verticalManualKind = null;
+      G._verticalManualUntil = 0;
+    }
+    // v1.9.8 pitch trim: pitchInput mirrors the held trim (the
+    // carrier servos attitude to it; the climb model reads the same
+    // signal a held pitch input used to give). ArrowUp/Down now STEP
+    // the trim on keydown instead of adding a momentary input.
+    selShip.pitchInput = clamp((selShip.pitchTrimDeg || 0) / 12, -1, 1);
+    const manualKind = verticalManualKind();
+    G._verticalManualActive = !!manualKind;
+    // Compensation only flies a ship that can still answer it:
+    // alive, falling (recovery spool-up) or sinking at the surface
+    // (S6 lift-out / hold at draft). Never during breakup, never
+    // crippled, never capsizing/gone/rested — those sequences own
+    // the throttle. Insufficient lift still gets full power and
+    // descends; altitudeHoldThrottle caps at 1, it invents nothing.
+    const autoEligible = (selShip.state === 'alive' || selShip.state === 'falling' ||
+      selShip.state === 'sinking') && selShip.breakState === 'none' && !selShip._crippled;
+    if (manualKind) {
+      // Manual vertical input overrides immediately and completely:
+      // the player's throttle stands exactly as given.
+      G._verticalManualKind = manualKind;
+      G._verticalWasManual = true;
+      G._autoTrimActive = false;
+      selShip.throttle = clamp(G.throttle, 0, 1);
+    } else if (autoEligible) {
+      if (G._verticalWasManual) {
+        // Release: hold the then-current altitude. Q/E already chose
+        // a target, so hold that target; pitch/throttle flew her to
+        // wherever she now is, so hold her actual altitude.
+        G._autoHoldAlt = G._verticalManualKind === 'altitude' ? selShip.targetAlt : selShip.y;
+        G._verticalWasManual = false;
+        G._verticalManualKind = null;
+      }
+      if (!Number.isFinite(G._autoHoldAlt)) G._autoHoldAlt = selShip.targetAlt;
+      G._autoHoldAlt = clamp(G._autoHoldAlt, -100, 5000);
+      selShip.targetAlt = G._autoHoldAlt;
+      const trim = altitudeHoldThrottle(selShip, G._autoHoldAlt);
+      if (Math.abs(trim - G.throttle) > 0.0005) { G.throttle = trim; syncThrottleUI(); }
+      else G.throttle = trim;
+      selShip.throttle = clamp(G.throttle, 0, 1);
+      G._autoTrimActive = true;
+    } else {
+      G._autoTrimActive = false;
+      selShip.throttle = clamp(G.throttle, 0, 1);
+    }
+  } else {
+    G._verticalManualActive = false;
+    G._autoTrimActive = false;
   }
   // v1.7.0 graded lift: AI carriers hold at their EFFECTIVE hover — a
   // hurt AI ship at the old 0.69 default would slowly sink while its
-  // throttle said hover. Player throttle is theirs; the hover tick
-  // shows them where hover is. Ships that cannot hover at any
-  // throttle (hover > 1) get no floor — they sink per gravity.
+  // throttle said hover. (v1.9.8: the selected ship now compensates
+  // the same way hands-off, above; while Nicholas gives vertical
+  // input her throttle is entirely his.) Ships that cannot hover at
+  // any throttle (hover > 1) get no floor — they sink per gravity.
   for (const c of G.allCarriers) {
     if (!c.alive || c === G.selected) continue;
     const hov = c.hoverThrottle;
@@ -927,14 +1119,14 @@ function updateSteering(dt) {
     }
   }
   const sel = G.selected;
-  // Player helm: manual rudder only. The waypoint belongs to the AI
-  // fleet now — the selected ship ignores it entirely and stays fully
-  // manual (no waypoint rudder, no waypoint-cancel on manual helm).
+  // Player helm: v1.9.8 rudder trim — the commanded rudder angle
+  // holds until changed/centred, so she keeps turning hands-off at
+  // that rate (driveCarrierPhysics still slews the actual rudder to
+  // it). The waypoint belongs to the AI fleet now — the selected
+  // ship ignores it entirely and stays fully manual (no waypoint
+  // rudder, no waypoint-cancel on manual helm).
   if (sel && sel.alive) {
-    const manualRudder = Math.abs(G.rudderInput) > 0.02 || G.keys['ArrowLeft'] || G.keys['ArrowRight'] || G.keys['a'] || G.keys['d'];
-    const rudderKeys = (G.keys['ArrowLeft'] || G.keys['a'] ? -1 : 0) + (G.keys['ArrowRight'] || G.keys['d'] ? 1 : 0);
-    const rudderTarget = manualRudder ? (G.rudderInput !== 0 ? G.rudderInput * 35 : rudderKeys * 35) : 0;
-    if (!inCollidePair(sel)) driveCarrier(sel, dt, rudderTarget, true);
+    if (!inCollidePair(sel)) driveCarrier(sel, dt, clamp(sel.rudderTrimDeg || 0, -35, 35), true);
   }
   // AI fleet: every other live carrier, both sides, same model.
   // The enemy-flagship premium for director scoring (+8) is the
@@ -1310,19 +1502,21 @@ function updateTeleBox() {
   const s = G.selected;
   // v1.4.1: icon readouts — speed ➤, rudder ⎋, mode as icon + code.
   $('teleSub').textContent = (s ? `➤ ${Math.abs(s.forwardSpeed).toFixed(0)} · ⎋ ${Math.round(s.rudderDeg)}°` : '—');
-  $('rudderReadout').textContent = '↔ ' + (s ? Math.round(s.rudderDeg) + '°' : '0°');
+  // v1.9.8: bottom readout is the commanded rudder TRIM (holds);
+  // the telegraph head above keeps showing the actual rudder angle
+  // as it slews to the trim.
+  $('rudderReadout').textContent = '↔ ' + (s ? Math.round(s.rudderTrimDeg || 0) + '°' : '0°');
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b => b.classList.toggle('on', +b.dataset.idx === G.telegraphIdx));
 }
 function updateStatus() {
   const s = G.selected;
   if (!s) return;
-  // v1.2.0: pitch readout follows the selected carrier's real pitch
-  // angle whenever the pitch track / arrow keys are not actively held.
+  // Pitch readout follows the selected carrier's real pitch angle;
+  // the commanded pitch trim itself reads in the trim panel.
   // v1.4.1: icon arrow + number, no word.
-  if (Math.abs(G.pitchTrack) < 0.02 && !G.keys['ArrowUp'] && !G.keys['ArrowDown']) {
-    const pd = Math.round(s.pitch * 57.2958);
-    $('pitchReadout').textContent = (pd >= 0 ? '▲ +' : '▼ ') + pd + '°';
-  }
+  const pd = Math.round(s.pitch * 57.2958);
+  $('pitchReadout').textContent = (pd >= 0 ? '▲ +' : '▼ ') + pd + '°';
+  syncTrimUI(); // keep trim panel + alt/tele footer on live state
   // v1.1.0: the wide centred status strip is gone — its facts live in the
   // Hurricane-style top pill bar (ship / nav / air) and the minimap stats.
   // v1.4.1: icons/bars/dots/numbers — ship icon + code + lift mini-bar
@@ -2361,6 +2555,7 @@ function bindInput() {
   const JOY_R_MAX = mm(16), JOY_DEAD = mm(3);
   let joyCentre = null; // {x, y} live centre in client coords
   let joyGhostT = null;
+  let joyTrimBase = 0; // v1.9.8: rudder trim at touch-down (drag adjusts from it)
   const joyPlace = (cx, cy) => {
     joy.style.left = (cx - 60) + 'px'; joy.style.top = (cy - 60) + 'px'; joy.style.bottom = 'auto';
   };
@@ -2384,16 +2579,15 @@ function bindInput() {
       // does not feel sticky. r >= JOY_DEAD here, so dx/r is safe.
       input = clamp(mag * (dx / r), -1, 1);
     }
-    G.rudderInput = input;
-    knob.style.transform = `translateX(${input * (JOY_R_MAX - 22)}px)`;
-    $('rudderReadout').textContent = '↔ ' + Math.round(input * 35) + '°';
+    // v1.9.8 rudder trim: the drag adjusts the held trim from its
+    // touch-down value (first sample is zero displacement, so the
+    // trim does not jump), and release leaves the trim where it is.
+    setTrim('rudder', joyTrimBase + input * 35);
   };
   const joyResetFloat = () => {
     const last = joyCentre;
     joyCentre = null;
-    G.rudderInput = 0;
-    knob.style.transform = '';
-    $('rudderReadout').textContent = '↔ 0°';
+    syncTrimUI(); // knob rests at the held trim offset in the ghost ring
     if (last) G.joyGhost = last; // ghost ring rests at the last centre
     if (joyGhostT) clearTimeout(joyGhostT);
     joyGhostT = setTimeout(() => {
@@ -2413,6 +2607,7 @@ function bindInput() {
   joyZone.addEventListener('pointerdown', e => {
     if (G.joyMode !== 'float') return;
     if (!claim(e, 'rudder')) return;
+    joyTrimBase = G.selected ? (G.selected.rudderTrimDeg || 0) : 0;
     joyCentre = { x: e.clientX, y: e.clientY };
     G.joyGhost = { ...joyCentre };
     joy.classList.remove('ghost');
@@ -2435,9 +2630,7 @@ function bindInput() {
     const r = joy.getBoundingClientRect();
     let dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
     dx = clamp(dx, -1, 1);
-    G.rudderInput = dx;
-    knob.style.transform = `translateX(${dx * (r.width / 2 - 28)}px)`;
-    $('rudderReadout').textContent = '↔ ' + Math.round(dx * 35) + '°';
+    setTrim('rudder', dx * 35); // v1.9.8: drag sets the trim, release holds it
   };
   joy.addEventListener('pointerdown', e => {
     if (G.joyMode === 'float') return;
@@ -2448,14 +2641,15 @@ function bindInput() {
   joy.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'rudder' && G.joyMode !== 'float') joyMoveFixed(e); });
   const joyFixedEnd = e => {
     if (releasePointer(e) !== 'rudder') return;
-    G.rudderInput = 0; knob.style.transform = '';
+    syncTrimUI(); // knob stays at the held trim
   };
   joy.addEventListener('pointerup', joyFixedEnd);
   joy.addEventListener('pointercancel', joyFixedEnd);
   joy.addEventListener('lostpointercapture', joyFixedEnd);
 
-  // v1.2.0 pitch track — vertical spring-return drag beside the
-  // rudder. v1.4.0: adds the missing dead zone mm(3) ≈ 11 px
+  // v1.2.0 pitch track — vertical drag beside the rudder; v1.9.8
+  // it sets the pitch trim and holds on release (no spring return).
+  // v1.4.0: adds the missing dead zone mm(3) ≈ 11 px
   // (spec §3) — a resting thumb used to pitch the ship — and moves
   // onto the shared pointer Map (own 'pitch' role, lostpointercapture
   // handled). Max travel stays the track half-height. Hit area: the
@@ -2471,15 +2665,19 @@ function bindInput() {
     let dy = 0;
     if (Math.abs(offPx) >= PITCH_DEAD)
       dy = clamp(Math.sign(offPx) * (Math.abs(offPx) - PITCH_DEAD) / (half - PITCH_DEAD), -1, 1);
-    G.pitchTrack = dy;
-    pk.style.transform = `translateY(${-dy * (r.height / 2 - 26)}px)`;
+    setTrim('pitch', dy * 12); // drag sets the trim; knob/readouts sync from it
     $('pitchReadout').textContent = (dy >= 0 ? '▲ +' : '▼ ') + Math.round(dy * 12) + '°';
   };
-  pt.addEventListener('pointerdown', e => { if (!claim(e, 'pitch')) return; try { pt.setPointerCapture(e.pointerId); } catch (_) {} ptMove(e); });
+  pt.addEventListener('pointerdown', e => { if (!claim(e, 'pitch')) return; G._verticalPointer.pitch = true; G._verticalManualKind = 'pitch'; try { pt.setPointerCapture(e.pointerId); } catch (_) {} ptMove(e); });
   pt.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'pitch') ptMove(e); });
   const ptEnd = e => {
     if (releasePointer(e) !== 'pitch') return;
-    G.pitchTrack = 0; pk.style.transform = ''; $('pitchReadout').textContent = '▲ +0°';
+    // Release holds the pitch trim. A non-zero trim keeps flying her
+    // vertically (G.pitchTrack mirror), so throttle auto-compensation
+    // stays suspended until the trim is centred; centring hands
+    // vertical control back to compensation at the current altitude.
+    G._verticalPointer.pitch = false;
+    syncTrimUI();
   };
   pt.addEventListener('pointerup', ptEnd);
   pt.addEventListener('pointercancel', ptEnd);
@@ -2505,9 +2703,9 @@ function bindInput() {
     G.throttle = clamp(v, 0, 1);
     syncThrottleUI();
   };
-  th.addEventListener('pointerdown', e => { if (!claim(e, 'throttle')) return; try { th.setPointerCapture(e.pointerId); } catch (_) {} thMove(e); });
+  th.addEventListener('pointerdown', e => { if (!claim(e, 'throttle')) return; G._verticalPointer.throttle = true; G._verticalManualKind = 'throttle'; try { th.setPointerCapture(e.pointerId); } catch (_) {} thMove(e); });
   th.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'throttle') thMove(e); });
-  const thEnd = e => { releasePointer(e); };
+  const thEnd = e => { if (releasePointer(e) === 'throttle') G._verticalPointer.throttle = false; }; // v1.9.8: release resumes auto-compensation at current altitude
   th.addEventListener('pointerup', thEnd);
   th.addEventListener('pointercancel', thEnd);
   th.addEventListener('lostpointercapture', thEnd);
@@ -2568,8 +2766,16 @@ function bindInput() {
     if (e.key === '-' || e.key === '_') adjustThrottle(-0.05);
     if (e.key === 'q' || e.key === 'Q') adjustAlt(25);
     if (e.key === 'e' || e.key === 'E') adjustAlt(-25);
-    // v1.2.0: ArrowUp/Down pitch (ArrowLeft/Right already rudder).
-    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
+    // v1.9.8 trim keys (key repeat steps while held): ArrowUp/Down
+    // step pitch trim ±1°, ArrowLeft/Right step rudder trim ∓/±5°
+    // (port/starboard), A/D step roll trim to port/starboard ±1°.
+    // A/D no longer steer the rudder — roll trim owns them now.
+    if (e.key === 'ArrowUp') { e.preventDefault(); adjustTrim('pitch', 1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); adjustTrim('pitch', -1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); adjustTrim('rudder', -5); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); adjustTrim('rudder', 5); }
+    else if (e.key === 'a' || e.key === 'A') adjustTrim('roll', 1);
+    else if (e.key === 'd' || e.key === 'D') adjustTrim('roll', -1);
     if (e.key === 'r' || e.key === 'R') resetCamera();
     if (e.key === 'c' || e.key === 'C') cycleTactical();
   });
@@ -2590,6 +2796,11 @@ function bindInput() {
   // action with no remaining control is laying smoke by hand.
   $('teleUp').addEventListener('click', () => setTelegraph(G.telegraphIdx - 1));
   $('teleDn').addEventListener('click', () => setTelegraph(G.telegraphIdx + 1));
+  // v1.9.8 trim panel buttons: step / centre, set-and-hold.
+  document.querySelectorAll('[data-trim]').forEach(b =>
+    b.addEventListener('click', () => adjustTrim(b.dataset.trim, +b.dataset.delta)));
+  document.querySelectorAll('[data-trim-centre]').forEach(b =>
+    b.addEventListener('click', () => centreTrim(b.dataset.trimCentre)));
   $('btnAgain').addEventListener('click', () => location.reload());
   // v1.6.2: the round ends only when Nicholas ends it — 🏁 End round
   // in the top bar shows the end card (the decided outcome, or the
@@ -2642,13 +2853,25 @@ function cycleShip() {
 function adjustAlt(d) {
   if (!G.selected) return;
   G.selected.targetAlt = clamp(G.selected.targetAlt + d, 200, 5000); // v1.6.7: was 600, then 2100 — ceiling is now 5000 m
+  // v1.9.8: Q/E is manual vertical input, and the adjusted target is
+  // the altitude auto-compensation holds once the key is released
+  // (recorded here so even a sub-frame tap keeps its target).
+  G._verticalManualKind = 'altitude';
+  G._autoTrimShip = G.selected;
+  G._autoHoldAlt = G.selected.targetAlt;
   msg(`${G.selected.name} target altitude ${Math.round(G.selected.targetAlt)} m`);
 }
 // v1.4.0 throttle: collective-style rotor strength, 0..1 (69% hovers).
-// Not spring-return — it stays where the player leaves it, like a real
-// collective. Updates the track knob + readout to match.
+// Updates the track knob + readout to match. v1.9.8: a throttle-key
+// step is manual vertical input; it latches briefly (see
+// verticalManualKind) and on release auto-compensation resumes
+// holding the then-current altitude, so a stepped-down throttle no
+// longer stays stepped down hands-off — hold the track/keys, pitch
+// down, or Q/E a lower target to descend.
 function adjustThrottle(d) {
   G.throttle = clamp(G.throttle + d, 0, 1);
+  G._verticalManualKind = 'throttle';
+  G._verticalManualUntil = G.time + 0.35;
   syncThrottleUI();
 }
 function syncThrottleUI() {
@@ -2705,12 +2928,10 @@ function applyJoyMode(mode) {
   if (isFloat) {
     G.joyGhost = { x: cx, y: cy };
     joy.style.left = (cx - 60) + 'px'; joy.style.top = (cy - 60) + 'px'; joy.style.bottom = 'auto';
-    const knob = $('joyKnob'); if (knob) knob.style.transform = '';
   } else {
     joy.style.left = ''; joy.style.top = ''; joy.style.bottom = '';
-    const knob = $('joyKnob'); if (knob) knob.style.transform = '';
-    G.rudderInput = 0;
   }
+  syncTrimUI(); // v1.9.8: knob rests at the held rudder trim in either mode
 }
 function clickPick(cx, cy) {
   // Click a carrier to follow it (raycast against carrier groups).
@@ -2946,9 +3167,15 @@ async function startGame() {
   // had touched nothing; now both types hover at 0.69, but the
   // assignment still reads the flagship so a damaged flagship holds
   // at her own effective hover. The AI escorts already auto-hold at
-  // their own effective hover, game.js:717 — the selected ship is
-  // the one case that did not.)
+  // their own effective hover; v1.9.8 the selected ship does too,
+  // hands-off — see updateSteering.)
   G.throttle = G.selected.hoverThrottle;
+  G._autoTrimShip = G.selected;
+  G._autoHoldAlt = G.selected.targetAlt;
+  G._verticalWasManual = false;
+  G._verticalManualKind = null;
+  G._verticalManualUntil = 0;
+  G._autoTrimActive = false;
   G.telegraphIdx = 1; // FULL
   for (const c of G.playerFleet) c.telegraphIdx = 1;
   bindInput();
@@ -2959,6 +3186,7 @@ async function startGame() {
   // ("touch down anywhere bottom-left to steer").
   renderFleetPanels();
   updateTeleBox();
+  syncTrimUI();
   msg(`Fleet launched — ${G.playerN}v${G.enemyN}, ${SKILLS[G.skill].label} enemy, ${STAGES[G.stage].name} sea. Launch a flight to strike.`);
   G.started = true;
   window.__game = G; // debug handle for the verification agent

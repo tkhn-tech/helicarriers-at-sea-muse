@@ -570,8 +570,6 @@ const DM = {
   // texture's base colour x 0.169 renders near-black under the game
   // lights, so the infill is near-black too).
   deckInfill: new THREE.MeshStandardMaterial({ color: 0x1e2126, roughness: 0.85, metalness: 0.1 }),
-  // Deck patches on the light pod/side decks (Ford pod grey).
-  patchLight: new THREE.MeshStandardMaterial({ color: 0x8a9aa8, roughness: 0.65, metalness: 0.25 }),
   whiteMark: new THREE.MeshStandardMaterial({ color: 0xdfe9f2, roughness: 0.6, metalness: 0.05 }),
   darkMark: new THREE.MeshStandardMaterial({ color: 0x1c2833, roughness: 0.7, metalness: 0.2 }),
   ductDark: new THREE.MeshStandardMaterial({ color: 0x23262a, roughness: 0.7, metalness: 0.4, side: THREE.DoubleSide }),
@@ -1569,19 +1567,6 @@ function buildCarrierDetail(group, podLocals, deckLocalY, deckHalfX, deckHalfZ) 
   infillSlope.rotation.x = -Math.atan2(DECK_PROFILE.sternY - DECK_PROFILE.bowY, DECK_PROFILE.rampZ1 - DECK_PROFILE.rampZ0);
   infillSlope.name = 'deckInfillSlope';
   group.add(infillSlope);
-  // Three small seams in the SOURCE model's deck triangulation (found
-  // by the node-side solidity raycast, verified against the STL
-  // itself — not conversion artifacts): a vertical joint on the port
-  // side deck, a seam on the stern deck by the engine block, and a
-  // sparse-triangulation gap on the starboard side deck. Each is
-  // <=5 m across; a flush patch at deck level closes it. The two side
-  // patches sit on the light pod decks (patchLight), the stern one on
-  // the dark textured deck (deckInfill).
-  for (const [px, pz, mat] of [[-45, 45, DM.patchLight], [-15, 135, DM.deckInfill], [85, -35, DM.patchLight]]) {
-    const patch = dbox(12, 0.5, 12, mat, px, deckLocalYAt(pz) + 0.05, pz);
-    patch.name = 'deckPatch';
-    group.add(patch);
-  }
   // --- Deck markings (each at its own local deck height) ---
   const markY = lz => deckLocalYAt(lz) + 0.35;
   for (let i = 0; i < 12; i++) group.add(dbox(0.9, 0.12, 7, DM.whiteMark, 0, markY(-120 + i * 22), -120 + i * 22));
@@ -3700,6 +3685,14 @@ export class Helicarrier {
     this.vy = 0; this.vx = 0; this.vz = 0;
     this.forwardSpeed = 0; this.rudder = 0; // -1..1
     this.rudderDeg = 0;
+    // v1.9.8 player trim layer (set-and-hold, per ship): rudder trim
+    // is the commanded rudder angle; pitch/roll trims are attitude
+    // offsets in degrees. They persist across handover but only act
+    // while this ship is player-selected (playerTrimActive), so AI
+    // ships keep their automatic behaviour and taking a ship back
+    // re-applies her stored trims through the normal rate limits.
+    this.rudderTrimDeg = 0; this.pitchTrimDeg = 0; this.rollTrimDeg = 0;
+    this._rollTrimApplied = 0; this.playerTrimActive = false;
     this.telegraphIdx = 5; // ALL STOP
     this.spoolSpeed = 0;
     // v1.9.2 (item 5, defect a) / v1.9.3: orderedSpeed = the speed the
@@ -8513,8 +8506,13 @@ export class Helicarrier {
       this._pitchTrim += (pitchTrimTarget - this._pitchTrim) * Math.min(1, dt * 2);
       // v1.4.0 roll: bank (coordinated-turn result, lagged at TAU_ROLL
       // in game.js) + damage list + blast heel. Bank is never eased
-      // here — it arrives already lagged.
-      this.roll = this.bank + this.list + this.heelKick;
+      // here — it arrives already lagged. v1.9.8: player roll trim is
+      // an offset added to that automatic bank (steering unchanged);
+      // it eases in/out at the same roll lag so handover and centre
+      // never snap, and the damage list still applies on top of it.
+      const rollTrimTarget = this.playerTrimActive ? this.rollTrimDeg * Math.PI / 180 : 0;
+      this._rollTrimApplied += (rollTrimTarget - this._rollTrimApplied) * (1 - Math.exp(-dt / this.tauRoll));
+      this.roll = this.bank + this.list + this.heelKick + this._rollTrimApplied;
       // v1.4.0 pitch (spec §7.2): pitchRate chases pitchInput x
       // PITCH_RATE_MAX at the mass-limited PITCH_ACCEL (0.0173 rad/s^2
       // from the measured 65.1 m lever — full 12 deg in ~5.2 s from
@@ -8536,10 +8534,16 @@ export class Helicarrier {
       // pilot trims against it with pitch input like any trim.
       const auth = 0.5 + 0.5 * this.liftFrac;
       let pitchRateTarget;
-      if (Math.abs(this.pitchInput) > 0.05) {
+      if (!this.playerTrimActive && Math.abs(this.pitchInput) > 0.05) {
+        // AI pitch command: rate command, as before.
         pitchRateTarget = Math.max(-1, Math.min(1, this.pitchInput)) * this.pitchRateMax * auth;
       } else {
-        pitchRateTarget = Math.max(-this.pitchRateMax * auth, Math.min(this.pitchRateMax * auth, -(this.pitch - this._pitchTrim) * 1.0));
+        // v1.9.8: the selected ship servos to damage trim + player
+        // pitch trim and HOLDS that attitude (pitchInput still mirrors
+        // the trim for the climb model below). AI ships servo to the
+        // damage trim alone when their pitch command is neutral.
+        const pitchTarget = this._pitchTrim + (this.playerTrimActive ? this.pitchTrimDeg * Math.PI / 180 : 0);
+        pitchRateTarget = Math.max(-this.pitchRateMax * auth, Math.min(this.pitchRateMax * auth, -(this.pitch - pitchTarget) * 1.0));
       }
       this.pitchRate += Math.max(-this.pitchAccel * dt, Math.min(this.pitchAccel * dt, pitchRateTarget - this.pitchRate));
       this.pitch += this.pitchRate * dt;
@@ -8938,7 +8942,10 @@ export class Helicarrier {
       }
       const listErr = cap.listTarget - this.list;
       this.list += Math.max(-0.06 * dt, Math.min(0.06 * dt, listErr));
-      this.roll = this.bank + this.list + this.heelKick;
+      // Player roll trim bleeds out through the capsize (no snap at
+      // the alive -> capsizing boundary); the staged list owns her.
+      this._rollTrimApplied += (0 - this._rollTrimApplied) * (1 - Math.exp(-dt / this.tauRoll));
+      this.roll = this.bank + this.list + this.heelKick + this._rollTrimApplied;
       this.pitch += (cap.trimTarget - this.pitch) * Math.min(1, dt * 0.2);
       // Settle slowly while listing; once the roll to 90° is running
       // (last stage) she sinks sideways, intact.

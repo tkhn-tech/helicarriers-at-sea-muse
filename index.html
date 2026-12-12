@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.7</title>
+<title>Helicarriers at Sea — v1.9.8</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -101,6 +101,20 @@
   #dockRight{position:fixed;right:10px;top:calc(176px + env(safe-area-inset-top));bottom:calc(10px + env(safe-area-inset-bottom));z-index:6;width:170px;
     display:flex;flex-direction:column;gap:8px;align-items:stretch;overflow-y:auto;scrollbar-width:none;}
   #dockRight::-webkit-scrollbar{display:none;}
+  /* v1.9.8 trim controls: roll/pitch/rudder are set-and-hold trims.
+     The panel lives in the right dock above the telegraph so the
+     bottom helm cluster and the v1.9.7 top-bar/fleet/minimap layout
+     keep their geometry at phone and tablet widths. */
+  #trimPanel{pointer-events:auto;padding:6px 8px;flex:none;}
+  #trimPanel .trimHead{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#ffd166;font-weight:800;text-align:center;margin-bottom:4px;}
+  .trimRow{display:grid;grid-template-columns:1fr auto;gap:2px 6px;align-items:center;margin:5px 0;}
+  .trimLab{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#9db8cc;font-weight:800;}
+  .trimVal{font-size:11px;font-weight:800;color:#e8f1f8;white-space:nowrap;}
+  .trimBtns{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr 1fr;gap:3px;}
+  .trimBtn{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;
+    border-radius:8px;padding:4px 1px;font-size:11px;font-weight:800;cursor:pointer;pointer-events:auto;min-height:40px;}
+  .trimBtn:active{background:#ffd166;color:#1a2a33;border-color:#ffd166;}
+  #trimAltTele{font-size:9.5px;color:#9db8cc;text-align:center;white-space:nowrap;margin-top:5px;}
   /* v1.9.1 (telegraph height): the telegraph is reworked shorter
      without going wider — Nicholas, 2026-12-10. Notch + step buttons
      48 -> 44 px (the Apple/WCAG floor — the notch buttons are
@@ -197,9 +211,9 @@
   .joyLab{position:absolute;top:50%;transform:translateY(-50%);font-size:10px;letter-spacing:.1em;color:#9db8cc;font-weight:800;pointer-events:none;}
   #rudderReadout{position:fixed;left:14px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:6;
     font-size:12px;font-weight:800;letter-spacing:.08em;color:#ffd166;text-shadow:0 1px 6px rgba(0,0,0,.8);pointer-events:none;}
-  /* v1.2.0 pitch track — vertical spring-return drag beside the rudder:
-     drag up = nose up, drag down = nose down, returns to level on release.
-     Own pointer, independent of the rudder track. */
+  /* v1.2.0 pitch track — vertical drag beside the rudder; v1.9.8 it
+     sets the pitch trim: drag up = nose up, drag down = nose down,
+     holds on release. Own pointer, independent of the rudder track. */
   #pitchTrack{position:fixed;left:242px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:6;width:56px;height:110px;border-radius:28px;
     background:rgba(6,18,30,.45);border:1px solid rgba(140,190,230,.35);backdrop-filter:blur(4px);touch-action:none;pointer-events:auto;}
   #pitchKnob{position:absolute;left:50%;top:50%;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;
@@ -298,6 +312,7 @@
     .teleStep{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
     .teleStep button{padding:5px 0;font-size:11px;min-height:44px;}
     #teleSub{font-size:9px;}
+    .trimBtn{min-height:44px;}
     #joy{left:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:180px;height:56px;}
     #joyKnob{width:40px;height:40px;margin:-20px 0 0 -20px;}
     #rudderReadout{left:12px;bottom:calc(76px + env(safe-area-inset-bottom));font-size:11px;}
@@ -334,7 +349,10 @@
        same top after the max-height block. */
     #fleetPanel{--fleetTop:142px;top:calc(var(--fleetTop) + env(safe-area-inset-top));
       max-height:max(64px,calc(100dvh - var(--fleetTop) - env(safe-area-inset-top) - 116px));}
-    #dockRight{width:132px;top:calc(130px + env(safe-area-inset-top));}
+    /* v1.9.8: dock starts below the wrapped top bar's second row
+       (bottom ~165 px at 390 px) so the trim panel never covers the
+       timescale segment; the telegraph stays bottom-anchored. */
+    #dockRight{width:132px;top:calc(173px + env(safe-area-inset-top));}
     .teleBtn{min-height:44px;}
     #joy{width:132px;}
     #pitchTrack{left:150px;width:44px;}
@@ -449,7 +467,36 @@
   <div id="dockRight">
     <!-- v1.9.1: the Air Ops panel is gone — air ops are fully automatic
          (game.js autoAirOps) — and its non-air controls were dropped
-         with it (Nicholas, 00:18). The dock holds only the telegraph. -->
+         with it (Nicholas, 00:18). v1.9.8: the dock holds the trim
+         panel above the telegraph. -->
+    <div id="trimPanel" class="panel" aria-label="Trim controls">
+      <div class="trimHead">Trim · set &amp; hold</div>
+      <div class="trimRow">
+        <span class="trimLab">Roll</span><span class="trimVal" id="trimRollVal">0°</span>
+        <div class="trimBtns">
+          <button class="trimBtn" data-trim="roll" data-delta="1" title="Roll trim to port (A)">P</button>
+          <button class="trimBtn" data-trim-centre="roll" title="Centre roll trim">0</button>
+          <button class="trimBtn" data-trim="roll" data-delta="-1" title="Roll trim to starboard (D)">S</button>
+        </div>
+      </div>
+      <div class="trimRow">
+        <span class="trimLab">Pitch</span><span class="trimVal" id="trimPitchVal">0°</span>
+        <div class="trimBtns">
+          <button class="trimBtn" data-trim="pitch" data-delta="-1" title="Pitch trim down (ArrowDown)">−</button>
+          <button class="trimBtn" data-trim-centre="pitch" title="Centre pitch trim">0</button>
+          <button class="trimBtn" data-trim="pitch" data-delta="1" title="Pitch trim up (ArrowUp)">+</button>
+        </div>
+      </div>
+      <div class="trimRow">
+        <span class="trimLab">Rudder</span><span class="trimVal" id="trimRudderVal">0°</span>
+        <div class="trimBtns">
+          <button class="trimBtn" data-trim="rudder" data-delta="-5" title="Rudder trim to port (ArrowLeft)">P</button>
+          <button class="trimBtn" data-trim-centre="rudder" title="Centre rudder trim">0</button>
+          <button class="trimBtn" data-trim="rudder" data-delta="5" title="Rudder trim to starboard (ArrowRight)">S</button>
+        </div>
+      </div>
+      <div id="trimAltTele">ALT →550m · TELE FULL</div>
+    </div>
     <div id="telePanel" class="panel">
       <div class="teleHead">≣ <span id="teleNotch">ALL STOP</span> · <span id="teleSub">➤ 0 · ⎋ 0°</span></div>
       <div class="teleBtns" id="teleBtns">
@@ -487,7 +534,7 @@
     <span class="joyLab" style="left:10px">PORT</span><span class="joyLab" style="right:10px">STBD</span>
     <div id="joyKnob"></div>
   </div>
-  <div id="hint">Drag orbit · wheel/pinch zoom · Shift+drag pan · <kbd>Tab</kbd> switch ship · <kbd>1–8</kbd> telegraph · <kbd>W/S</kbd> telegraph · <kbd>Shift+W/S</kbd> or <kbd>+</kbd>/<kbd>−</kbd> throttle · <kbd>←/→</kbd> rudder · <kbd>↑/↓</kbd> pitch · <kbd>Q/E</kbd> altitude · <kbd>R</kbd> reset camera · <kbd>P</kbd>/<kbd>Esc</kbd> pause · click a carrier to follow it · click a falling carrier to watch her go down</div>
+  <div id="hint">Drag orbit · wheel/pinch zoom · Shift+drag pan · <kbd>Tab</kbd> switch ship · <kbd>1–8</kbd> telegraph · <kbd>W/S</kbd> telegraph · <kbd>Shift+W/S</kbd> or <kbd>+</kbd>/<kbd>−</kbd> throttle · <kbd>←/→</kbd> rudder trim · <kbd>↑/↓</kbd> pitch trim · <kbd>A/D</kbd> roll trim · <kbd>Q/E</kbd> altitude · <kbd>R</kbd> reset camera · <kbd>P</kbd>/<kbd>Esc</kbd> pause · click a carrier to follow it · click a falling carrier to watch her go down</div>
 </div>
 <div id="joyZone"></div>
 <div id="waterTint"></div>
@@ -496,7 +543,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.7 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.8 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
@@ -517,7 +564,7 @@
   <div class="pick"><label>Enemy attacks</label><select id="selEnemyAI"><option value="auto" selected>Automatic (enemy launches on its own)</option><option value="passive">Passive (enemy never launches — target practice)</option></select></div>
   <div class="pick"><label>Rudder stick</label><div class="seg" id="segJoyMode">
     <button data-v="float">Floating</button><button data-v="fixed">Fixed</button></div></div>
-  <p class="hint">Floating (default on touch screens): touch down anywhere bottom-left to steer — the stick appears under your thumb. Fixed: the classic track. Sound off also silences vibration.</p>
+  <p class="hint">Floating (default on touch screens): touch down anywhere bottom-left and drag to set rudder trim — the stick appears under your thumb and the rudder holds where you leave it. Fixed: the classic track. Sound off also silences vibration.</p>
   <button id="startBtn" class="go">▶ &nbsp;LAUNCH THE FLEET</button>
   <p class="hint" style="margin-top:12px;">Scale: 1 unit = 1 m. Helicarrier 333 m, F-18 18.79 m. Sea: JONSWAP/Gerstner lifted from Hurricane Fleet. Damage is per-zone — pods, reactor, magazine, bridge, deck, engines. Lose all four lift pods and a carrier falls out of the sky under gravity. HELIBATTLESHIPs (first slot by default) carry 12 railguns in 4 triple turrets (40 damage per slug, 75 s reload per turret, 3-barrel salvos) and a 4-rocket VLS volley — heavier (136,000 t) with uprated rotors so she hovers at the same 0.69 throttle, but slower to respond, wider in the turn, and longer to stop; her turrets are damage zones of their own. In Hurricane weather, freak waves roll in — a 25 m wall of water you cannot sail around: turn into it bow-on or be rolled.</p>
 </div></div>
