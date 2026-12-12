@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.6</title>
+<title>Helicarriers at Sea — v1.9.7</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -317,9 +317,23 @@
      132 px dock with a gap. */
   @media (max-width:560px){
     .hudTop{padding-right:calc(112px + env(safe-area-inset-right));flex-wrap:wrap;overflow:visible;}
+    /* v1.9.7: .miniBtn strips the pill surface, leaving End round's
+       pale-blue label camouflaged against the sky even once uncovered
+       (only the flag glyph showed in the frame). Restore the pill
+       surface on phones so the whole button reads as a button. */
+    #btnEndRound{background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);color:#e8f1f8;}
     #segTimeScale button{padding:8px 10px;min-height:34px;min-width:38px;}
     #minimap{width:96px;height:96px;}
-    #fleetPanel{top:calc(108px + env(safe-area-inset-top));max-height:calc(100dvh - 260px);}
+    /* v1.9.7: the wrapped top bar is taller than the old 108 px fleet
+       offset once End round + timescale joined it, so the fleet panel
+       covered End round (fully at 390 px). --fleetTop is the bar's
+       worst-case bottom for each phone sub-band (live pill text can
+       add a wrap) + a small gap; the max-height keeps the panel's
+       bottom clear of the bottom-left helm cluster and lets it
+       scroll instead. Short-screen companion below re-asserts the
+       same top after the max-height block. */
+    #fleetPanel{--fleetTop:142px;top:calc(var(--fleetTop) + env(safe-area-inset-top));
+      max-height:max(64px,calc(100dvh - var(--fleetTop) - env(safe-area-inset-top) - 116px));}
     #dockRight{width:132px;top:calc(130px + env(safe-area-inset-top));}
     .teleBtn{min-height:44px;}
     #joy{width:132px;}
@@ -328,6 +342,11 @@
     #thrTrack{left:200px;width:44px;}
     #thrReadout{left:200px;}
   }
+  /* v1.9.7 phone sub-bands: narrower screens wrap the top bar to
+     more rows, so the fleet panel starts lower (see --fleetTop). */
+  @media (max-width:444px){ #fleetPanel{--fleetTop:174px;} }
+  @media (max-width:429px){ #fleetPanel{--fleetTop:219px;} }
+  @media (max-width:309px){ #fleetPanel{--fleetTop:251px;} }
   /* v1.4.1 very narrow phones (≤380 px): shrink the cluster and the
      dock together so the throttle track still clears the dock. */
   @media (max-width:380px){
@@ -352,12 +371,23 @@
   @media (max-width:380px) and (orientation:portrait){
     #telePanel{width:120px;}
   }
-  /* Single-row scrollable top bar on mid-width screens (tablets) —
-     scoped above 560 px so it never forces the narrow-phone bar
-     into one clipped row. */
+  /* v1.9.7: mid-width screens (tablets, 561–900 px) wrap the top
+     bar like the narrow phones instead of forcing one row. The old
+     nowrap row was wider than the space left of the minimap, so
+     flex-shrink crushed the buttons (End round's label clipped to
+     half width) and squeezed the timescale seg into a vertical
+     stack against the minimap. Wrapped, every pill keeps its
+     natural width clear of the minimap reserve; the fleet panel
+     drops below the bar (two rows at the wide end, three at the
+     narrow end, hence 154 px) so no wrapped pill hides under it. */
   @media (max-width:900px) and (min-width:561px){
-    .hudTop{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;}
-    .hudTop::-webkit-scrollbar{display:none;}
+    .hudTop{flex-wrap:wrap;overflow:visible;}
+    /* Same camouflage as phones: .miniBtn strips the pill surface, so
+       End round's pale-blue label vanishes against the sky in this
+       band too (only the flag glyph showed in the assembly frame).
+       Restore the pill surface so the whole button reads. */
+    #btnEndRound{background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);color:#e8f1f8;}
+    #fleetPanel{top:calc(154px + env(safe-area-inset-top));}
   }
   @media (max-height:500px){
     .hudTop{padding-right:calc(112px + env(safe-area-inset-right));}
@@ -378,6 +408,20 @@
     #joy{width:190px;height:52px;}
     #rudderReadout{bottom:calc(72px + env(safe-area-inset-bottom));}
     #hint{display:none;}
+  }
+  /* v1.9.7: short mid-width screens keep the fleet panel below the
+     wrapped top bar (the max-height block above would otherwise
+     pull it back up over the second row). */
+  @media (max-width:900px) and (min-width:561px) and (max-height:500px){
+    #fleetPanel{top:calc(154px + env(safe-area-inset-top));max-height:calc(100dvh - 170px);}
+  }
+  /* v1.9.7: short phone screens keep the fleet panel below the
+     wrapped top bar too (the max-height block above would otherwise
+     pull it back up to 52 px over End round). --fleetTop already
+     carries the width sub-band, so one rule re-asserts every band;
+     the panel scrolls within its max-height instead. */
+  @media (max-width:560px) and (max-height:500px){
+    #fleetPanel{top:calc(var(--fleetTop) + env(safe-area-inset-top));}
   }
 </style>
 </head>
@@ -452,7 +496,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.6 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.7 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>

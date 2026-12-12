@@ -3416,21 +3416,26 @@ function _dmgDrawBlotch(seed) {
 }
 function _dmgDrawStarburst(seed) {
   const { c, g, rnd } = _dmgCanvas(seed);
-  // Radial blast scar: 11 spokes fading out from a dark centre.
+  // Radial blast scar: 11 soft lobes radiating from a dark centre.
+  // v1.9.7: the lobes are elongated radial gradients (soft in EVERY
+  // direction), NOT triangles — the v1.9.6 triangles had hard side
+  // edges, so the starburst read as a solid black star on the deck
+  // (Nicholas's photo). A radial gradient drawn in a rotated+scaled
+  // frame becomes an ellipse that fades along AND across the lobe.
   const n = 11;
   for (let i = 0; i < n; i++) {
     const a = (i / n) * Math.PI * 2 + (rnd() - 0.5) * 0.25;
-    const len = 88 + rnd() * 30, w = 5 + rnd() * 6;
-    const x0 = 128 + Math.cos(a) * 10, y0 = 128 + Math.sin(a) * 10;
-    const x1 = 128 + Math.cos(a) * len, y1 = 128 + Math.sin(a) * len;
-    const px = -Math.sin(a) * w / 2, py = Math.cos(a) * w / 2;
-    const grad = g.createLinearGradient(x0, y0, x1, y1);
-    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
-    grad.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = grad;
-    g.beginPath();
-    g.moveTo(x0 + px, y0 + py); g.lineTo(x1, y1); g.lineTo(x0 - px, y0 - py);
-    g.closePath(); g.fill();
+    const len = 88 + rnd() * 30, w = 9 + rnd() * 10;
+    const mx = 128 + Math.cos(a) * (len / 2 + 10), my = 128 + Math.sin(a) * (len / 2 + 10);
+    g.save();
+    g.translate(mx, my); g.rotate(a); g.scale(len / 2, w / 2);
+    const lg = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+    lg.addColorStop(0, 'rgba(255,255,255,0.9)');
+    lg.addColorStop(0.7, 'rgba(255,255,255,0.4)');
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg;
+    g.beginPath(); g.arc(0, 0, 1, 0, Math.PI * 2); g.fill();
+    g.restore();
   }
   const core = g.createRadialGradient(128, 128, 0, 128, 128, 26);
   core.addColorStop(0, 'rgba(255,255,255,0.98)');
@@ -3446,19 +3451,23 @@ function _dmgDrawStreakFan(seed) {
   // carrier -z (bow) — so canvas-bottom streaks trail toward the
   // stern (+z). The axis sign is verified on a rendered frame, not
   // trusted from this comment (design §1b risk i).
+  // v1.9.7: each streak is a soft elongated radial lobe, NOT a
+  // triangle — the v1.9.6 triangles had hard side edges, so the fan
+  // read as solid black slashes. Same rotated+scaled radial-gradient
+  // ellipse as the starburst lobes: soft along AND across the streak.
   for (let i = 0; i < 7; i++) {
     const a = Math.PI / 2 + (rnd() - 0.5) * 1.2; // straight down +/- ~34 deg
-    const len = 95 + rnd() * 30, w = 4 + rnd() * 7;
-    const x0 = 128 + (rnd() - 0.5) * 14, y0 = 128 + (rnd() - 0.5) * 14;
-    const x1 = x0 + Math.cos(a) * len, y1 = y0 + Math.sin(a) * len;
-    const px = -Math.sin(a) * w / 2, py = Math.cos(a) * w / 2;
-    const grad = g.createLinearGradient(x0, y0, x1, y1);
-    grad.addColorStop(0, 'rgba(255,255,255,0.85)');
-    grad.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = grad;
-    g.beginPath();
-    g.moveTo(x0 + px, y0 + py); g.lineTo(x1, y1); g.lineTo(x0 - px, y0 - py);
-    g.closePath(); g.fill();
+    const len = 95 + rnd() * 30, w = 7 + rnd() * 10;
+    const mx = 128 + (rnd() - 0.5) * 14 + Math.cos(a) * (len / 2), my = 128 + (rnd() - 0.5) * 14 + Math.sin(a) * (len / 2);
+    g.save();
+    g.translate(mx, my); g.rotate(a); g.scale(len / 2, w / 2);
+    const lg = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+    lg.addColorStop(0, 'rgba(255,255,255,0.8)');
+    lg.addColorStop(0.7, 'rgba(255,255,255,0.35)');
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg;
+    g.beginPath(); g.arc(0, 0, 1, 0, Math.PI * 2); g.fill();
+    g.restore();
   }
   const core = g.createRadialGradient(128, 128, 0, 128, 128, 22);
   core.addColorStop(0, 'rgba(255,255,255,0.9)');
@@ -3471,9 +3480,18 @@ function _dmgDrawRing(seed) {
   const { c, g, rnd } = _dmgCanvas(seed);
   // Ring-with-hot-centre: a dark annulus (the crater rim read) with a
   // less-dense centre — the reactor scorch shape.
-  g.strokeStyle = 'rgba(255,255,255,0.92)';
-  g.lineWidth = 17;
-  g.beginPath(); g.arc(128, 128, 46, 0, Math.PI * 2); g.stroke();
+  // v1.9.7: the annulus is a radial-gradient band, NOT a stroked
+  // circle — the v1.9.6 stroke (lineWidth 17) had hard inner/outer
+  // edges, so the ring read as a solid black circle on the deck
+  // (Nicholas's photo). The gradient feather spans ~10 px each side.
+  const ring = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  ring.addColorStop(0, 'rgba(255,255,255,0)');
+  ring.addColorStop(0.26, 'rgba(255,255,255,0)');
+  ring.addColorStop(0.33, 'rgba(255,255,255,0.85)');
+  ring.addColorStop(0.42, 'rgba(255,255,255,0.85)');
+  ring.addColorStop(0.50, 'rgba(255,255,255,0)');
+  ring.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = ring; g.fillRect(0, 0, 256, 256);
   const core = g.createRadialGradient(128, 128, 0, 128, 128, 20);
   core.addColorStop(0, 'rgba(255,255,255,0.55)');
   core.addColorStop(1, 'rgba(255,255,255,0)');
@@ -3545,12 +3563,14 @@ function _dmgDrawRagged(seed) {
   g.globalCompositeOperation = 'destination-out';
   for (let i = 0; i < 9; i++) {
     const a = (i / 9) * Math.PI * 2 + (rnd() - 0.5) * 0.4;
-    const depth = 14 + rnd() * 22, w = 8 + rnd() * 14;
+    const rad = 10 + rnd() * 14;
     const x = 128 + Math.cos(a) * 116, y = 128 + Math.sin(a) * 116;
-    g.save(); g.translate(x, y); g.rotate(a);
-    g.fillStyle = 'rgba(0,0,0,0.9)';
-    g.beginPath(); g.moveTo(-w / 2, 0); g.lineTo(0, -depth); g.lineTo(w / 2, 0); g.closePath(); g.fill();
-    g.restore();
+    // v1.9.7: soft radial cutouts, not hard triangles — the v1.9.6
+    // triangle notches had hard edges on the rotor-blur disc.
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(0,0,0,0.85)');
+    lg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
   }
   g.globalCompositeOperation = 'source-over';
   return new THREE.CanvasTexture(c);
@@ -3564,6 +3584,35 @@ function dmgAtlas() {
     ragged: _dmgDrawRagged(1107),
   };
   return _dmgAtlas;
+}
+// v1.9.7: the firelight texture. The v1.9.6 fire-glow patch was a
+// PLAIN additive plane with NO map — a solid square of flat orange,
+// the pale square in Nicholas's photo. This texture is a soft,
+// irregular radial glow (hot core fading to nothing, a few offset
+// lobes so the falloff is never a clean disc, rim bites so the edge
+// is torn, never straight). White-on-transparent; the material's
+// colour tints it orange (or pale blue for reactor fires).
+let _dmgGlowTex = null;
+function _dmgGlowTexture() {
+  if (_dmgGlowTex) return _dmgGlowTex;
+  const { c, g, rnd } = _dmgCanvas(1108);
+  const core = g.createRadialGradient(128, 128, 0, 128, 128, 92);
+  core.addColorStop(0, 'rgba(255,255,255,1)');
+  core.addColorStop(0.45, 'rgba(255,255,255,0.55)');
+  core.addColorStop(0.8, 'rgba(255,255,255,0.12)');
+  core.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = core; g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 6; i++) {
+    const a = rnd() * Math.PI * 2, r = 20 + rnd() * 45;
+    const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r, rad = 22 + rnd() * 30;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, `rgba(255,255,255,${0.25 + rnd() * 0.3})`);
+    lg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  _dmgRimBites(g, rnd, 10, 16);
+  _dmgGlowTex = new THREE.CanvasTexture(c);
+  return _dmgGlowTex;
 }
 // FNV-1a string hash — the seed for every deterministic damage choice.
 function _dmgHash(str) {
@@ -3722,7 +3771,15 @@ export class Helicarrier {
     this._brkSeed = (Math.random() * 2 ** 32) >>> 0;
     this._brkRng = mulberry32(this._brkSeed);
     this._breakList = 0; this._breakListTarget = 0; // v1.4.1: pre-breakup list (eases in during cracking/hinging)
-    this._sinkDur = 30; // v1.4.1: intact-sinking duration, varied per kill (24–38 s)
+    this._sinkDur = 30; // v1.9.7: dormant — the sink is a two-phase model now, not a clock (kept so probes reading it do not break)
+    // v1.9.7 (two-phase sink state, set at _waterImpact; see the
+    // 'sinking' branch in update()): _sinkFloodV = flooding-phase
+    // descent rate (m/s), _sinkVTerm = plunge terminal velocity,
+    // _sinkVy = current descent speed, _sinkPhase = 0 flooding /
+    // 1 plunge, _sinkBaseY = integrated depth, _sinkSettleT =
+    // draft-settle clock, _sinkActiveT = sinking-active clock.
+    this._sinkFloodV = 0; this._sinkVTerm = 10; this._sinkVy = 0; this._sinkPhase = 0;
+    this._sinkBaseY = null; this._sinkPlungeY = null; this._sinkSettleT = 0; this._sinkActiveT = 0; this._sinkRestY = null;
     this._washAcc = 0; // v1.4.2: downwash spray/mist emission accumulator
     // v1.5.0: damage-detail state (§6). _damageList is the stepped list
     // (radians toward the dead side) added by damage events — pod lost
@@ -4861,9 +4918,11 @@ export class Helicarrier {
       }
       this.state = 'sinking';
       this.sinkT = 0;
-      // v1.4.1: an intact sink takes 24–38 s (seeded per kill),
-      // not a fixed 30 s — no two sinkings run the same clock.
-      this._sinkDur = 24 + this._brkRng() * 14;
+      // v1.9.7 (two-phase sink): the sink is no longer a clock. The
+      // 24–38 s random base is gone — the descent is now a flooding
+      // phase followed by a drag-limited plunge (see the 'sinking'
+      // branch in update()). floodFrac is still computed below: it
+      // sets the flooding-phase rate, and the roster reads it.
       this.impactY = seaH;
       // v1.7.7 (item 4): the sink curve starts at the CONTACT altitude
       // (this.y when the true lowest point touched the water — ~46 m
@@ -4888,35 +4947,43 @@ export class Helicarrier {
       // property of the ship, so the level reference puts the broad
       // hull at the waterline whatever the arrival attitude.
       this._draftY = seaH - this.draftM - CARRIER_LEVEL_LOW_OFF; // v1.9.0: per-ship draft (14.0 m battleship, 12 m helicarrier), level keel reference
-      // v1.7.1: the seabed moved to -250 m. Scale the sink duration by
-      // the drop ratio so the sink SPEED is unchanged (the 24–38 s was
-      // tuned against the -90 m floor) and only the time to the floor
-      // grows (~3.6x for a level hull).
-      this._sinkDur *= sinkDurScale(this.impactY, this._floorRestY(), floorY(this.x, this.z));
-      // v1.7.5: FLOODING-DRIVEN sink rate — the sink is not a fixed
-      // timer. floodFrac is the share of the ship's compartments
-      // already destroyed (zones + pods, by HP); a holed ship sinks
-      // faster than a healthy one that fell intact. Duration scales
-      // down up to 35% at full flooding; the max descent speed
-      // (2*drop/duration on the quadratic curve) is recorded for the
-      // roster and probes.
+      // v1.9.7: floodFrac is the share of the ship's compartments
+      // already destroyed (zones + pods, by HP). It no longer scales
+      // a duration — it sets the flooding-phase descent rate below.
       {
         let hpSum = 0, maxSum = 0;
         for (const k of Object.keys(this.zones)) { hpSum += this.zones[k].hp; maxSum += this.zones[k].max; }
         this.pods.forEach(p => { hpSum += Math.max(0, p.hp); maxSum += ZONE_HP.pod; });
         this.floodFrac = maxSum > 0 ? Math.max(0, Math.min(1, 1 - hpSum / maxSum)) : 0;
-        this._sinkDur *= (1 - 0.35 * this.floodFrac);
-        // v1.7.7 (item 4): the drop is measured from the CONTACT
-        // altitude (_sinkPrevY), not the sea surface — the ship starts
-        // ~46 m higher than the old impactY-anchored curve assumed.
-        // The duration is scaled by the drop ratio so the sink SPEED
-        // (and the roster's sinkRate, 2*drop/duration) is unchanged —
-        // only the time to the seabed grows, because she starts higher.
-        const sinkDropImpact = Math.max(55, this.impactY - this._floorRestY() + 5);
-        const sinkDrop = Math.max(55, this._sinkPrevY - this._floorRestY() + 5);
-        this._sinkDur *= sinkDrop / sinkDropImpact;
-        this.sinkRate = 2 * sinkDrop / this._sinkDur;
       }
+      // v1.9.7 (two-phase sink, audit §6; stronger damage effect per
+      // Nicholas, 12 Dec): flooding-phase descent rate (m/s) —
+      // constant while the deck is above water, set by how holed she
+      // is: v_flood = 0.2 + 2.3·floodFrac, so a lightly-holed ship
+      // (flood 0.38) settles at 1.07 m/s and a shattered one (0.96)
+      // at 2.41 m/s — damage matters ~2.25x between low and high
+      // flood. Terminal plunge velocity
+      // (drag-limited; Titanic's bow averaged 11–13 m/s): 10 m/s
+      // helicarrier, 11 m/s battleship. The depth behaviour falls out
+      // naturally now — the plunge covers a longer drop at the same
+      // terminal velocity, so duration still grows with depth.
+      this._sinkFloodV = 0.2 + 2.3 * this.floodFrac;
+      this._sinkVTerm = this.shipType === 'helibattleship' ? 11 : 10;
+      this._sinkVy = 0;            // current descent speed (m/s, positive down)
+      this._sinkPhase = 0;         // 0 = flooding (deck above water), 1 = plunge
+      // The deck edge (DECK_PROFILE: deck surface at origin -4.65 m
+      // bow / +0.86 m stern) is fully under when the origin reaches
+      // ~1 m below the local sea — that is where the flooding phase
+      // ends and the plunge begins. (The audit's rough -10 m estimate
+      // would make shallow sinks ~35% longer than v1.9.6 and breaks
+      // the shallow criterion; the code's own deck profile is the
+      // authority, and -1 m keeps shallow totals within ~5% of now
+      // while the deep total lands on the audit's ~70 s at 460 m.)
+      this._sinkPlungeY = this.impactY - 1;
+      this._sinkBaseY = this.y;    // integrated depth (settle + wave ride on top)
+      this._sinkSettleT = 0;       // draft-settle clock (freezes while climbing out)
+      this._sinkActiveT = 0;       // sinking-active clock (safety rest, below)
+      this.sinkRate = 0;
       // v1.8.1: the event feed is gone — the sinking stays visible in
       // the fleet roster (SINKING line with flood % and sink rate).
       // v1.4.0 mass (audit F10): the final list comes from the
@@ -6757,7 +6824,9 @@ export class Helicarrier {
         { listDeg: 32, dur: 3.5, event: 'free surface — stability gone' },
         { listDeg: 90, dur: 6, event: 'rolls onto her side' },
       ],
-      listTarget: 10 * Math.PI / 180 * side, sinkT: 0, sinkDur: 30, trimTarget: -0.05,
+      listTarget: 10 * Math.PI / 180 * side, trimTarget: -0.05,
+      // v1.9.7: the final stage is a drag-limited plunge now (see the
+      // 'capsizing' branch) — it has no sinkT/sinkDur clock any more.
       impactY: ctx.sea ? ctx.sea.waveHeight(this.x, this.z, ctx.time) : 0,
     };
     this.lastCapsize = { side, stages: [{ t: 0, listDeg: 10, event: 'compartment floods' }], rollDeg: 0, durationS: 0 };
@@ -8234,7 +8303,7 @@ export class Helicarrier {
           if (!glow) {
             const r0 = Math.max(8, f.height * 0.55);
             glow = new THREE.Mesh(new THREE.PlaneGeometry(r0 * 2, r0 * 2),
-              new THREE.MeshBasicMaterial({ color: fz === 'reactor' ? 0xbfd8ff : 0xff6a1e, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }));
+              new THREE.MeshBasicMaterial({ color: fz === 'reactor' ? 0xbfd8ff : 0xff6a1e, map: _dmgGlowTexture(), transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }));
             glow.rotation.x = -Math.PI / 2;
             glow.name = 'fireGlow';
             glow.userData.r0 = r0;
@@ -8853,26 +8922,18 @@ export class Helicarrier {
         const ns = cap.stages[cap.stage];
         cap.listTarget = ns.listDeg * Math.PI / 180 * cap.side;
         if (this.lastCapsize) this.lastCapsize.stages.push({ t: +cap.t.toFixed(1), listDeg: ns.listDeg, event: ns.event });
-        // v1.7.1: the final stage is the sink to the seabed — scale its
-        // duration by the drop ratio (same rule as the intact sink) so
-        // the sink speed is unchanged and only the time grows.
+        // v1.9.7: the final stage is a drag-limited plunge (same
+        // shape as the intact sink) — there is no duration to scale
+        // any more. The plunge is anchored at the y when the last
+        // stage STARTS (the pre-last stages ease her down at 0.5 m/s
+        // from the contact altitude, so anchoring at impactY would
+        // teleport her ~37 m down in one frame at the stage boundary
+        // — the same snap the sinking branch had in v1.7.7).
         if (cap.stage === cap.stages.length - 1 && !cap._sinkScaled) {
           cap._sinkScaled = true;
-          cap.sinkDur *= sinkDurScale(cap.impactY, this._floorRestY(), floorY(this.x, this.z));
-          // v1.7.7 (item 4): the last-stage curve below is anchored at
-          // the y when the last stage STARTS, not at the sea level —
-          // the pre-last stages ease her down at 0.5 m/s from the
-          // contact altitude (~37 m up at stage entry), so a curve
-          // anchored at impactY teleports her ~37 m down in one frame
-          // at the stage boundary (the same snap the sinking branch
-          // had — measured 37.3 -> -0.3 in one sample interval).
-          // Scale the duration by the drop ratio so the sink SPEED
-          // is unchanged and only the time to the seabed grows.
           cap._sinkStartY = this.y;
-          const capRestY0 = Math.max(this._floorRestY(), this._supportRestY());
-          const capDropStart = Math.max(55, cap._sinkStartY - capRestY0 + 5);
-          const capDropImpact = Math.max(55, cap.impactY - capRestY0 + 5);
-          cap.sinkDur *= capDropStart / capDropImpact;
+          cap._baseY = this.y;
+          cap._plungeVy = 0.5; // she was easing down at 0.5 m/s in staging
         }
       }
       const listErr = cap.listTarget - this.list;
@@ -8883,26 +8944,32 @@ export class Helicarrier {
       // (last stage) she sinks sideways, intact.
       const seaHc = ctx.sea.waveHeight(this.x, this.z, ctx.time);
       if (cap.stage >= cap.stages.length - 1) {
-        cap.sinkT += dt / cap.sinkDur;
-        const f = Math.min(1, cap.sinkT);
-        // v1.6.0 Item 2: the sink ends on the seabed — the curve is
-        // clamped at the floor (see _floorRestY) and the wreck rests
-        // there, visible, instead of going 'gone' at -55 m.
+        // v1.9.7: the final stage is a drag-limited plunge, same
+        // shape as the intact sink — the deck is already under (she
+        // rolled 90°), so there is no flooding phase here: she goes
+        // straight to the plunge from the staging altitude, at the
+        // same terminal velocity (10 m/s heli, 11 m/s BB) and tau.
+        const vTermCap = this.shipType === 'helibattleship' ? 11 : 10;
+        if (cap._plungeVy === undefined || cap._plungeVy === null) cap._plungeVy = 0.5;
+        if (cap._baseY === undefined || cap._baseY === null) cap._baseY = this.y;
+        cap._plungeVy += (vTermCap - cap._plungeVy) * (1 - Math.exp(-dt / 3));
+        cap._baseY -= cap._plungeVy * dt;
+        // v1.6.0 Item 2: the sink ends on the seabed — clamped at the
+        // floor (see _floorRestY) and the wreck rests there, visible,
+        // instead of going 'gone' at -55 m.
         const capRestY = Math.max(this._floorRestY(), this._supportRestY());
-        // Item 2 fix (27 Nov): same floor-reach depth as the piece
-        // branch — a level hull rests at -60 m, deeper than the old
-        // fixed 55 m drop, so it would hover at -55 m and snap.
-        // v1.7.7 (item 4): anchor the curve at the last-stage-entry
-        // altitude (cap._sinkStartY, ~37 m), NOT at impactY — see the
+        // v1.7.7 (item 4): the plunge is anchored at the last-stage-
+        // entry altitude (cap._sinkStartY), NOT at impactY — see the
         // stage-advance block above. The bubbles still rise from the
         // sea level (cap.impactY), which is where they belong.
         const capStartY = (cap._sinkStartY !== undefined && cap._sinkStartY !== null) ? cap._sinkStartY : cap.impactY;
-        const capDrop = Math.max(55, capStartY - capRestY + 5);
-        const capCurveY = capStartY - f * f * capDrop + seaHc * (1 - f) * 0.8;
-        this.y = Math.max(capCurveY, capRestY);
+        const waveKc = Math.max(0, Math.min(1, 1 + (cap._baseY - seaHc) / 50));
+        this.y = Math.max(cap._baseY + seaHc * 0.8 * waveKc, capRestY);
+        // Progress fraction for the bubble cadence (was cap.sinkT).
+        const f = Math.max(0, Math.min(1, (capStartY - this.y) / Math.max(1, capStartY - capRestY)));
         this.bubbleT = (this.bubbleT || 0) - dt;
         if (this.bubbleT <= 0 && f < 0.9) { this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, cap.impactY, this.z, 6 + Math.floor(f * 8), 200); }
-        if (capCurveY <= capRestY || cap.sinkT >= 1.5) {
+        if (cap._baseY <= capRestY || cap.t > 600) {
           this.state = 'rested';
           // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
           this._applyFloorSlope();
@@ -9018,7 +9085,12 @@ export class Helicarrier {
       // already at/below it). The 1 s wait cannot close the S6 window:
       // the sink curve descends < 1 m in that second, so y stays
       // far above the -60 m entry gate.
-      const settleElapsed = (this.sinkT || 0) * (this._sinkDur || 30);
+      // v1.9.7: the draft-settle clock is its own timer now (the sink
+      // clock it used to derive from is gone). It advances only while
+      // she is actually sinking — frozen while climbing out, reset on
+      // re-anchor — so a re-anchored sink re-eases to her draft over
+      // a fresh second instead of snapping there in one frame.
+      const settleElapsed = this._sinkSettleT || 0;
       const settleDone = (this._draftY === undefined || this._draftY === null
         || this.y <= this._draftY || settleElapsed >= DRAFT_SETTLE_S);
       if (this.breakState === 'none' && !submerged && liftOk && settleDone) this._climbingOut = true;
@@ -9029,7 +9101,19 @@ export class Helicarrier {
         // depth instead of snapping y back to the water-contact
         // altitude.
         this._climbingOut = false;
+        // v1.9.7: re-anchor the two-phase sink to where she is now,
+        // so the sink resumes from her current depth instead of
+        // snapping y back to the water-contact altitude. The phase
+        // follows her depth (already below the deck edge -> plunge,
+        // at her current descent speed), and the settle clock restarts
+        // so the draft ease re-runs from here if she is still above
+        // her draft waterline.
         this._sinkPrevY = this.y;
+        this._sinkBaseY = this.y;
+        this._sinkSettleT = 0;
+        this._sinkActiveT = 0;
+        this._sinkPhase = (this._sinkPlungeY !== undefined && this._sinkPlungeY !== null && this.y <= this._sinkPlungeY) ? 1 : 0;
+        this._sinkVy = Math.max(0, -(this.vy || 0));
         this.sinkT = 0;
       }
       const climbingOut = !!this._climbingOut;
@@ -9057,74 +9141,112 @@ export class Helicarrier {
           if (this.vy > 25) this.vy = 25;
           if (this.vy < -25) this.vy = -25;
           this.sinkT = 0; this._sinkFloodStage = 0;
+          this._sinkPhase = 0; this._sinkVy = 0; this._sinkBaseY = null; this._sinkSettleT = 0; this._sinkActiveT = 0;
           this._sinkCookInit = false; this._floatCookInit = false; this._floatCookDone = false; this._sinkElapsed = 0;
         }
       }
-      // Hurricane sinking sequence (30 s quadratic descent), only AFTER
-      // the wreck is in the water — the fall above was gravity, not this.
-      // v1.4.0 mass (audit F10): the old branch eased roll to a fixed
-      // 0.5 rad (28.6°) at τ=2 s and ignored the sea entirely, with a
-      // stale vy of −62.7 m/s for the whole sinking. Now the list
-      // develops at ≤0.035 rad/s (≈2°/s) toward the damage-derived
-      // sinkRollTarget, the hull rides the swell while near the surface
-      // (wave coupling fades as she goes down), and vy = dy/dt.
-      if (!climbingOut) this.sinkT += dt / (this._sinkDur || 30);
-      const f = Math.min(1, this.sinkT);
+      // v1.9.7 (two-phase sink): the descent is INTEGRATED, not a
+      // clock. Phase 0 (flooding): constant-rate descent at
+      // _sinkFloodV from the draft settle until the deck edge goes
+      // under (_sinkPlungeY). Phase 1 (plunge): drag-limited
+      // acceleration toward _sinkVTerm with tau ~3 s — a flooded hull
+      // reaches terminal velocity in seconds. The draft settle
+      // (v1.8.2) still eases her from the contact altitude to _draftY
+      // over the first DRAFT_SETTLE_S so a gentle arrival sits IN the
+      // water, not perched on her keel — it rides on top of the
+      // integrated depth, exactly as it rode on the old curve. The
+      // swell coupling fades with depth now (a swell does not reach
+      // 100 m down); the old code faded it with the clock instead.
+      // The settle clock advances only while she is actually sinking
+      // (frozen while climbing out).
+      if (!climbingOut) this._sinkSettleT = (this._sinkSettleT || 0) + dt;
+      if (!climbingOut) this._sinkActiveT = (this._sinkActiveT || 0) + dt;
+      // Lazy init for any entry that did not come through _waterImpact
+      // (there is none in the game today — this is a guard, not a path).
+      if (this._sinkBaseY === undefined || this._sinkBaseY === null) {
+        this._sinkBaseY = this.y;
+        this._sinkFloodV = 0.2 + 2.3 * (this.floodFrac || 0);
+        this._sinkVTerm = this.shipType === 'helibattleship' ? 11 : 10;
+        this._sinkVy = 0; this._sinkPhase = 0;
+        this._sinkPlungeY = (this.impactY || 0) - 1;
+      }
       const waveH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
       const prevY = this.y;
-      // v1.6.0 Item 2: the sink ends on the seabed — clamp the curve at
-      // the floor (see _floorRestY). She settles onto it as she rolls,
+      // v1.6.0 Item 2: the sink ends on the seabed — clamp at the
+      // floor (see _floorRestY). She settles onto it as she rolls,
       // instead of sinking through to -55 m and vanishing.
       // v1.7.2 (sinking solidity): or on a support — a wreck below her
       // holds her at its deck, so she stacks instead of phasing
       // through it. _supportRestY() is -Infinity with no support.
       const sinkRestY = Math.max(this._floorRestY(), this._supportRestY());
-      // Item 2 fix (27 Nov): see the capsize branch — the drop must
-      // reach the floor (level hull rests at -60 m).
-      // v1.7.7 (item 4): the curve is anchored at the CONTACT altitude
-      // (_sinkPrevY — the carrier's y when the true lowest point
-      // touched the water), not at impactY (the sea surface). The old
-      // impactY anchoring teleported the ship ~46 m down in one frame
-      // at sinking entry (vy spike ~−835 m/s) — the "override" Nicholas
-      // reported. _sinkPrevY is set in _waterImpact; impactY is the
-      // fallback for any other entry into this branch.
+      this._sinkRestY = sinkRestY; // v1.9.7: the roster ETA reads this
+      // v1.7.7 (item 4): the descent is anchored at the CONTACT
+      // altitude (_sinkPrevY — the carrier's y when the true lowest
+      // point touched the water), not at impactY (the sea surface).
+      // The old impactY anchoring teleported the ship ~46 m down in
+      // one frame at sinking entry (vy spike ~−835 m/s) — the
+      // "override" Nicholas reported. _sinkPrevY is set in
+      // _waterImpact; impactY is the fallback for any other entry.
       const startY = (this._sinkPrevY !== undefined && this._sinkPrevY !== null) ? this._sinkPrevY : this.impactY;
-      const sinkDrop = Math.max(55, startY - sinkRestY + 5);
-      let sinkCurveY = startY - f * f * sinkDrop + waveH * (1 - f) * 0.8;
-      // v1.8.2 (draft / waterline): settle to the draft waterline.
-      // The curve above starts at keel-touch (startY) and descends as
-      // f^2, so during the whole float window (the first 5-12 s, f ~
-      // 0.03-0.1) she sat perched with her keel at the surface and her
-      // deck ~44 m above it. A gentle arrival settles to her draft
-      // (_draftY, keel 12 m under, broad hull at the waterline) over
-      // the first DRAFT_SETTLE_S as she floods — v1.9.0: 1 s, not 3 s
-      // (the v190 draft probes showed the 3 s ease left the mean keel
-      // submersion at 7.65 m heli / 9.27 m BB over the float window) —
-      // smoothstep, a buoyancy catch, no pop — and the curve then
-      // tracks the contact-anchored curve shifted down by the settle
-      // amount, so the drop, the duration and the descent speed are
-      // unchanged (the shift is absorbed in the sinkRestY clamp: she
-      // rests at f ≈ 0.97 instead of 1.0).
-      // Skipped when _draftY was not recorded (a non-water-impact
-      // entry into this branch) or is not below the contact altitude.
+      if (!climbingOut) {
+        if (this._sinkPhase === 0) {
+          this._sinkVy = this._sinkFloodV;
+        } else {
+          // Drag-limited approach to terminal velocity:
+          // v += (v_term - v) * (1 - exp(-dt/3)).
+          this._sinkVy += (this._sinkVTerm - this._sinkVy) * (1 - Math.exp(-dt / 3));
+        }
+        this._sinkBaseY -= this._sinkVy * dt;
+      }
+      // v1.8.2 (draft / waterline): settle to the draft waterline
+      // over the first DRAFT_SETTLE_S as she floods — v1.9.0: 1 s,
+      // not 3 s (the v190 draft probes showed the 3 s ease left the
+      // mean keel submersion at 7.65 m heli / 9.27 m BB over the float
+      // window) — smoothstep, a buoyancy catch, no pop. Skipped when
+      // _draftY was not recorded (a non-water-impact entry into this
+      // branch) or is not below the contact altitude.
+      let settleShift = 0;
       if (this._draftY !== undefined && this._draftY !== null && this._draftY < startY) {
         const s01 = Math.min(1, settleElapsed / DRAFT_SETTLE_S);
         const settleF = s01 * s01 * (3 - 2 * s01);
-        sinkCurveY -= (startY - this._draftY) * settleF;
+        settleShift = (startY - this._draftY) * settleF;
       }
+      // Swell coupling, faded with depth below the local surface.
+      const waveK = Math.max(0, Math.min(1, 1 + (this._sinkBaseY - waveH) / 50));
       if (!climbingOut) {
-        this.y = Math.max(sinkCurveY, sinkRestY);
+        this.y = Math.max(this._sinkBaseY - settleShift + waveH * 0.8 * waveK, sinkRestY);
         this.vy = dt > 0 ? (this.y - prevY) / dt : 0;
       }
+      // v1.9.7: sinkT is now a PROGRESS fraction (drop completed),
+      // not a clock — the roster ETA, the bubble/boil cadence below
+      // and probes read it that way. sinkRate is the live descent
+      // speed (the roster's "m/s" line).
+      const dropTotal = Math.max(1, startY - sinkRestY);
+      this.sinkT = Math.max(0, Math.min(1, (startY - this.y) / dropTotal));
+      this.sinkRate = Math.max(0, -(this.vy || 0));
+      const f = Math.min(1, this.sinkT);
+      // The deck edge is under: the flooding phase ends and the plunge
+      // begins (judged on the visual y, so the settle and the swell
+      // count — the deck goes under when the SHIP is that deep).
+      if (!climbingOut && this._sinkPhase === 0 && this.y <= this._sinkPlungeY) this._sinkPhase = 1;
       // v1.5.0 §4.2: flooding is a CASCADE, not a fill — the list
-      // grows in steps as compartments flood (f = 0.25/0.5/0.75 each
-      // add ~3.5° toward the damage side), and the trim is set by
-      // where the water is: bow-first is common (fine bow sections
-      // have less reserve buoyancy), so she trims bow-down as she goes.
+      // grows in steps as compartments flood (each step adds ~3.5°
+      // toward the damage side), and the trim is set by where the
+      // water is: bow-first is common (fine bow sections have less
+      // reserve buoyancy), so she trims bow-down as she goes. The list
+      // itself develops at ≤0.035 rad/s (≈2°/s) toward the
+      // damage-derived sinkRollTarget (see below).
+      // v1.9.7: the steps are tied to the FLOODING phase (depth
+      // descended from the draft waterline to the deck edge), not to
+      // the old sink clock — the list develops while she is visibly
+      // settling at the surface, as it should.
       const floodSide = Math.sign(this.sinkRollTarget || this._damageList || 1);
-      if (this._sinkFloodStage === 0 && f >= 0.25) { this._sinkFloodStage = 1; this.sinkRollTarget += floodSide * 0.06; }
-      if (this._sinkFloodStage === 1 && f >= 0.5) { this._sinkFloodStage = 2; this.sinkRollTarget += floodSide * 0.06; }
-      if (this._sinkFloodStage === 2 && f >= 0.75) { this._sinkFloodStage = 3; this.sinkRollTarget += floodSide * 0.06; }
+      const floodTopY = (this._draftY !== undefined && this._draftY !== null) ? this._draftY : startY;
+      const floodSpan = Math.max(1, floodTopY - this._sinkPlungeY);
+      const floodProg = Math.max(0, Math.min(1, (floodTopY - this.y) / floodSpan));
+      if (this._sinkFloodStage === 0 && floodProg >= 0.25) { this._sinkFloodStage = 1; this.sinkRollTarget += floodSide * 0.06; }
+      if (this._sinkFloodStage === 1 && floodProg >= 0.5) { this._sinkFloodStage = 2; this.sinkRollTarget += floodSide * 0.06; }
+      if (this._sinkFloodStage === 2 && floodProg >= 0.75) { this._sinkFloodStage = 3; this.sinkRollTarget += floodSide * 0.06; }
       this._sinkTrimTarget = -0.05; // bow-first
       this.pitch += (this._sinkTrimTarget - this.pitch) * Math.min(1, dt * 0.2);
       const rollErr = this.sinkRollTarget - this.roll;
@@ -9215,12 +9337,16 @@ export class Helicarrier {
         this._sinkRingT = 2;
         ctx.vfx.sinkRing(this.x, this.impactY, this.z);
       }
-      // v1.6.0 Item 2: she rests on the seabed when the curve reaches
-      // the floor (or, as a safety, when the sink clock runs 50% past
-      // its end) — visible and selectable for the rest of the round.
-      // The old f>=1 pop hid her at -55 m. The rotation was already set
-      // above, so the rest snap uses this frame's attitude.
-      if (!climbingOut && (sinkCurveY <= sinkRestY || this.sinkT >= 1.5)) {
+      // v1.6.0 Item 2: she rests on the seabed when the descent
+      // reaches the floor — visible and selectable for the rest of
+      // the round. The rest test reads the wave-free descent
+      // (_sinkBaseY minus the settle shift), so a swell crest cannot
+      // hold her off the seabed. The old f>=1 pop hid her at -55 m.
+      // The safety is a 600 s sinking-active cap (a real sink is
+      // < 100 s); it can only fire if the floor test somehow never
+      // does. The rotation was already set above, so the rest snap
+      // uses this frame's attitude.
+      if (!climbingOut && (this._sinkBaseY - settleShift <= sinkRestY || (this._sinkActiveT || 0) > 600)) {
         this.state = 'rested';
         // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
         this._applyFloorSlope();

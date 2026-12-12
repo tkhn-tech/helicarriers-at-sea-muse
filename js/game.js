@@ -1218,8 +1218,16 @@ function zoneLine(c) {
     extra += `<br><span class="risk">⚠ CAPSIZE RISK ${Math.round(c.capsizeRisk * 100)}%</span>`;
   }
   if (c.state === 'sinking') {
-    const eta = Math.max(0, Math.ceil((1 - Math.min(1, c.sinkT)) * (c._sinkDur || 30)));
-    extra += `<br><span class="sink">💀 SINKING ${Math.round(c.floodFrac * 100)}% flooded · ${c.sinkRate.toFixed(1)} m/s · ~${eta}s to seabed</span>`;
+    // v1.9.7: rate and ETA read from the live sink model — the rate
+    // is the current descent speed (sinkRate), the ETA is the
+    // remaining drop over that rate, not the old sink clock. (Early
+    // in the sink the rate is the slow flooding rate, so the ETA
+    // reads long until the plunge starts — that is what the ship is
+    // actually doing.)
+    const rate = c.sinkRate || 0;
+    const restY = (c._sinkRestY !== undefined && c._sinkRestY !== null) ? c._sinkRestY : Math.max(c._floorRestY(), c._supportRestY());
+    const eta = rate > 0.05 ? Math.ceil(Math.max(0, c.y - restY) / rate) : null;
+    extra += `<br><span class="sink">💀 SINKING ${Math.round(c.floodFrac * 100)}% flooded · ${rate.toFixed(1)} m/s · ~${eta === null ? '—' : eta + 's'} to seabed</span>`;
   } else if (c.state === 'capsizing') {
     extra += `<br><span class="sink">💀 CAPSIZING — listing ${Math.round(Math.abs(c.list) * 57.3)}°</span>`;
   }
@@ -2110,10 +2118,13 @@ function updateFreakWave(dt, ctx) {
       ctx.vfx.splash(c.x, seaH, c.z, 30);
     } else {
       // Bow/stern-on: swamped — she takes on water and survives, but
-      // only so many times (each swamping adds 0.3 flood and sinks
-      // her 15% faster; at flood 1.0 she goes down).
+      // only so many times (each swamping adds 0.3 flood; at flood
+      // 1.0 she goes down). v1.9.7: a swamping shortens the FLOODING
+      // phase (faster flooding rate), not the plunge — the plunge
+      // terminal velocity is a property of the flooded hull, not of
+      // how she got holed.
       c.floodFrac = Math.min(1, (c.floodFrac || 0) + 0.3);
-      c._sinkDur = (c._sinkDur || 30) * 0.85;
+      if (c._sinkFloodV !== undefined && c._sinkFloodV !== null) c._sinkFloodV = 0.2 + 2.3 * c.floodFrac;
       if (c.zones && c.zones.deck) c.zones.deck.hp = Math.max(0, c.zones.deck.hp - 8);
       ctx.vfx.splash(c.x, seaH, c.z, 25);
     }

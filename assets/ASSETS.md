@@ -35,16 +35,29 @@ self-contained binary glTF (no external `.bin` or texture files).
 > treat them as their assemblies. The v1.4.0 asset is preserved at
 > `/tmp/helicarrier-v191.b64.js` (357,198 B).
 
+> Update 2026-12-12 (v1.9.7): the helicarrier model was replaced
+> with the approved rotor-pod surround fix
+> (`~/workspace/helicarrier-model/helicarrier-podfix-v3.glb`,
+> 3,768,088 B uncompressed — 50 meshes, 44,542 tris, all four pods
+> same design with chamfered aprons and smooth fairing skirts,
+> bounds unchanged). Meshopt-compressed with `gltf-transform` 4.5.1
+> `meshopt` ONLY (never `optimize`): GLB 2,649,364 B
+> (SHA-256 `186097f98c688de8…`), `helicarrier.b64.js` 3,533,153 B
+> (was 3,517,935 B). Same module format and loader; no node-name
+> changes.
+
 ## Files
 
 | File | Size | SHA-256 (first 16 hex) | GLB version |
 | --- | --- | --- | --- |
+| `helicarrier.glb` (v1.9.7) | 2,649,364 B | `186097f98c688de8…` | 2.0 |
 | `helicarrier.glb` (v1.9.2) | 2,638,036 B | `8acc19bde1cd479f…` | 2.0 |
 | `helicarrier.glb` (v1.4.0) | 267,644 B | `3b112d5288fbad7d…` | 2.0 |
 | `helicarrier.glb` (v1.3.0, retired) | 631,132 B | `84a31e2837f4ca20…` | 2.0 |
 | `fa18.glb` | 234,512 B | `cf7b1f0cb8b1d08b…` | 2.0 |
 
 Full SHA-256:
+- helicarrier (v1.9.7): `186097f98c688de8b7d409d4232517bc80fb276d13d89472ce4154e100bebb50`
 - helicarrier (v1.9.2): `8acc19bde1cd479f98ecbb31d3ea21e1348947efb46748f8f3c359901c0338f9`
 - helicarrier (v1.4.0): `3b112d5288fbad7d8b330fe34c56d97a2e943962b80cbacf66117e1c2b4d1913`
 - helicarrier (v1.3.0): `84a31e2837f4ca20d572a8c6d2986c8f7f2f798978c69675a2c0a5bfd76d30f3`
