@@ -585,13 +585,18 @@
 <div id="probeOut" class="panel"></div>
 <div id="loadErr"><div><h2>Failed to start</h2><pre id="loadErrText"></pre></div></div>
 
+<!-- Every module URL carries a release version query (see
+     tools/bump-version.mjs) so a fresh page can never pair with a
+     previous release's cached scripts. Importmap entries are exact
+     only: a prefix mapping cannot carry the query. -->
 <script type="importmap">
 {"imports":{
-  "three":"./js/vendor/three.module.js",
-  "three/addons/":"./js/vendor/addons/"
+  "three":"./js/vendor/three.module.js?v=198",
+  "three/addons/loaders/GLTFLoader.js":"./js/vendor/addons/loaders/GLTFLoader.js?v=198",
+  "three/addons/libs/meshopt_decoder.module.js":"./js/vendor/addons/libs/meshopt_decoder.module.js?v=198"
 }}
 </script>
-<script type="module" src="./js/game.js"></script>
+<script type="module" src="./js/game.js?v=198"></script>
 <script>
   // Boot watchdog: if the module failed to evaluate (bad import, CDN down),
   // say so instead of sitting on the menu forever.
