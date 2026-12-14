@@ -1,4 +1,4 @@
-# Helicarriers at Sea — v1.9.8
+# Helicarriers at Sea — v1.9.9
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
@@ -314,35 +314,37 @@ decodes them with `atob()` and feeds the bytes to `GLTFLoader.parseAsync`
 
 ## Controls
 
-- **Menu:** fleet size per side (1–4, default 4v4), enemy skill
-  (cadet/veteran/elite), weather/sea (Calm/Rough/Storm), formation
-  (Cruising wedge / Attack line), cruise altitude, enemy attacks
+- **Menu:** fleet size and battleships per side (1–8, default 4v4 with
+  1 battleship per side), enemy skill (cadet/veteran/elite), weather/sea
+  (Calm/Rough/Storm/Hurricane) and progression, formation (Cruising
+  wedge / Attack line), cruise altitude, enemy attacks
   (automatic/passive). Start button launches the round.
-- **Helm:** drag the on-screen joystick (or ←/→, A/D) for rudder (35° max,
-  returns to midships on release). `W/S` or `1–8` or the +/− buttons step
-  the 8-notch Engine Order Telegraph (FLANK…FULL ASTERN) with spooling.
-  `Tab` switches command between your carriers (slots re-derived from
-  current positions, telegraph inherited — no lurch). Mode button cycles
-  **FLEET** (flagship + escorts in formation) / **INDV** (selected ship
-  only) / **ANCHOR** (selected ship holds, the rest are driven).
-- **Altitude:** `Q/E` or the ▲/▼ buttons, 200–600 m. **Pitch:** drag the
-  vertical pitch track beside the rudder (or ↑/↓) — nose up climbs, nose
-  down dives, ±12°, altitude hold resumes at the new altitude on release.
-  **Throttle:** drag the vertical throttle track right of the pitch track
-  (or `Shift+W/S`, or `+`/`−`) — collective-style rotor strength, stays
-  where left; 69% hovers, above it the excess lift climbs, below it she
-  sinks; it also drives rotor spin rate and the rotor hum, and couples
-  with forward speed.
-- **Waypoint:** click the minimap — the fleet steers there; manual rudder
-  cancels it; arrival within 100 m clears it.
-- **Air wing:** Launch flight (bombs) / Launch flight (ASM) from the
-  selected carrier at the current target; Target button cycles
-  nearest → designated enemy carrier (or click an enemy row); Recall wings.
-- **Camera:** free orbit — drag to orbit, wheel/pinch to zoom (120–4000 m),
-  Shift+drag to pan, `R` reset, `C` cycles tactical tracking
-  (fleet → jet → ordnance → carrier), click a carrier to follow it
-  (including a dying/sinking one). The helm never locks.
-- **Win/lose:** when one side's helicarriers are all destroyed.
+- **Helm (trim-only, v1.9.9):** the right-hand rail is the only helm.
+  Roll (P/S, `A/D`, ±15°), pitch (−/+, ↑/↓, ±12°), rudder (P/S, ←/→,
+  ±35°), altitude (−/+, `Q/E`, ±25 m steps, centre resets to cruise
+  altitude) and throttle (−/+, `Shift+W/S` or `+`/`−`, ±5% steps,
+  centre sets hover throttle) are all set-and-hold trims; centre
+  buttons show the current value and reset/centre it. Hands off the
+  vertical controls, throttle auto-compensation holds altitude as
+  lift pods degrade. The telegraph below the trims steps with −/+
+  (`W/S`, `1–8`); tapping the notch opens all 8 notches directly.
+  `Tab` switches command between your live carriers (then wrecks as
+  camera targets); every other ship is AI-driven, and stored trims
+  mirror back on handover.
+- **HUD:** minimal edge rails — selected-ship status chips top-left,
+  pause/mute/End-round and timescale top-right, circular minimap,
+  compact fleet chips on the left edge (tap the toggle for detail).
+- **Waypoint:** click open ocean on the minimap — AI-driven ships
+  steer there as a loose fleet; the ship you control stays manual.
+  Click an enemy contact to designate it.
+- **Air wing:** fully automatic on both sides (launch, CAP, strike,
+  recall, rehome). HELIBATTLESHIPs have no air wing.
+- **Camera:** free orbit — drag to orbit, wheel/pinch to zoom
+  (120–4000 m), Shift+drag to pan, `R` reset, `C` cycles tactical
+  tracking, click a carrier to follow it (including a dying/sinking
+  one). The helm never locks.
+- **Round end:** the round never force-ends; 🏁 End round shows the
+  outcome/score card, and Keep playing continues.
 
 ## Scale decision
 

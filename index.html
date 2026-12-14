@@ -4,240 +4,120 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.8</title>
+<title>Helicarriers at Sea — v1.9.9</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
   canvas{display:block;touch-action:none;}
   #hud *{box-sizing:border-box;}
-  .panel{background:rgba(8,24,34,.82);border:1px solid rgba(140,200,230,.25);border-radius:10px;backdrop-filter:blur(3px);}
-  #hud{position:fixed;inset:0;pointer-events:none;display:none;z-index:5;
-    /* v1.4.0 pitch fix (cause A): no selectable text anywhere on the
-       HUD. The first mouse drag on the pitch/rudder track used to select
-       the UP/DN (PORT/STBD) label text; the next drag then started a
-       native text drag-and-drop, which fired pointercancel and killed
-       the track until something cleared the selection. user-select:none
-       on the whole HUD fixes both tracks (and every readout/button)
-       at once; touch was never affected. */
-    user-select:none;-webkit-user-select:none;}
+  #hud{position:fixed;inset:0;pointer-events:none;display:none;z-index:5;user-select:none;-webkit-user-select:none;}
   #hud.on{display:block;}
-  /* v1.1.0 HUD rework — Hurricane Fleet's anchored layout: a top pill bar
-     (reserving the minimap corner in BASE css, not a breakpoint, per
-     Hurricane v11.20 — some in-app browsers report a wider viewport),
-     fleet panel top-left under the bar, minimap top-right, telegraph
-     docked right, horizontal rudder track bottom-left.
-     v1.4.1: every info dashboard is icons/bars/dots/numbers (no words
-     in the pills, no wordy fleet rows) so the
-     panels shrink and nothing overlaps at 390 px portrait. (v1.9.1:
-     the Air Ops panel is gone — air ops are fully automatic.) The dock
-     is a flex column anchored to the right edge from below the
-     minimap to the bottom, with its own scroll on short screens;
-     the bottom cluster (rudder + pitch + throttle) lives in the
-     strip left of the dock, readouts above their own tracks. */
-  .hudTop{position:fixed;left:0;right:0;top:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;
-    padding:calc(8px + env(safe-area-inset-top)) calc(168px + env(safe-area-inset-right)) 0 10px;pointer-events:none;z-index:5;}
-  .pill{background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);border-radius:999px;
-    padding:6px 11px;font-size:12.5px;font-weight:650;backdrop-filter:blur(6px);white-space:nowrap;}
-  .pill b{color:#ffd166;}
-  /* v1.6.2 timescale control: a compact 1×/2×/4×/8× pill group in the
-     top bar (same pill styling as the other top-bar items). The .on
-     button is the readable current speed; buttons are 44 px targets
-     on narrow screens so it works by touch in phone portrait. It wraps
-     with the rest of the bar (flex-wrap is on below 560 px) and sits
-     clear of the helm controls, which live at the bottom. */
-  #segTimeScale{display:flex;gap:2px;background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);border-radius:999px;padding:2px;pointer-events:auto;white-space:nowrap;}
-  #segTimeScale button{background:none;border:none;color:#9dc3d8;font-size:12px;font-weight:700;cursor:pointer;padding:5px 8px;border-radius:999px;min-height:28px;min-width:34px;}
-  #segTimeScale button.on{background:#ffd166;color:#1a2a33;}
-  /* v1.4.1 icon-dashboard bits: a lift mini-bar inside the ship pill,
-     and coloured dots in the minimap stats. */
-  .minibar{display:inline-block;width:28px;height:6px;background:rgba(255,255,255,.14);border-radius:3px;overflow:hidden;vertical-align:middle;}
-  .minibar i{display:block;height:100%;background:#7ed491;border-radius:3px;}
-  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;vertical-align:middle;}
-  .dot.you{background:#58c98a;} .dot.foe{background:#ff5a5a;}
-  .pill b{color:#ffd166;}
-  .miniBtn{background:none;border:none;color:#9dc3d8;font-size:12px;cursor:pointer;padding:0 4px;pointer-events:auto;}
-  .panelHead{display:flex;justify-content:space-between;align-items:center;font-size:10px;letter-spacing:.12em;
-    text-transform:uppercase;color:#9db8cc;font-weight:800;margin-bottom:5px;}
-  #fleetPanel{position:fixed;left:10px;top:calc(56px + env(safe-area-inset-top));z-index:6;width:172px;
-    pointer-events:auto;padding:8px;max-height:calc(100vh - 220px);max-height:calc(100dvh - 220px);overflow:auto;}
-  #fleetPanel.collapsed #fleetRows{display:none;}
-  .carrierRow{border:1px solid rgba(140,200,230,.2);border-radius:8px;padding:6px 8px;margin:6px 0;cursor:pointer;background:rgba(255,255,255,.03);}
-  .carrierRow.sel{border-color:#ffd166;background:rgba(255,209,102,.10);}
-  .carrierRow.dead{opacity:.45;}
-  .carrierRow.watch{border-color:rgba(120,200,255,.7);background:rgba(120,200,255,.10);} /* v1.2.0: spectated wreck (Hurricane v11.15) */
-  .carrierRow h4{margin:0 0 4px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:4px;}
-  .carrierRow h4 .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .carrierRow h4 .hp{color:#9db8cc;font-weight:800;flex:none;}
-  .carrierRow .fic,.carrierRow .fcode,.carrierRow .fbar{display:none;} /* v11.30 pattern: mobile-only visual row elements, hidden on desktop */
-  .bar{height:7px;border-radius:4px;background:#123;overflow:hidden;margin:2px 0;}
-  .bar>i{display:block;height:100%;background:#58c98a;}
-  .bar.hurt>i{background:#e8b13c;} .bar.crit>i{background:#e4572e;}
-  .zones{font-size:11px;line-height:1.5;color:#b8d4e2;}
-  .zones b{color:#fff;}
-  .fire{color:#ff9a3c;font-weight:700;}
-  /* v1.7.5: damage-roster extras — smoke state, capsize risk, sinking
-     line — same size/colour as the zones block, no new panel. */
-  .smk{color:#9db8cc;}
-  .risk{color:#ffd166;font-weight:700;}
-  .sink{color:#ff9a3c;font-weight:700;}
-  /* v11.16: minimap top-right corner, opposite the fleet panel. */
-  #miniWrap{position:fixed;right:10px;top:calc(8px + env(safe-area-inset-top));z-index:5;pointer-events:auto;}
-  #minimap{display:block;width:144px;height:144px;border:1px solid rgba(140,200,230,.35);border-radius:12px;
-    overflow:hidden;background:rgba(6,18,30,.6);cursor:crosshair;}
-  #miniStats{font-size:10px;color:#9db8cc;text-align:center;padding:3px 4px 4px;white-space:nowrap;}
-  #miniStats b{color:#ffd166;}
-  /* v1.4.2: the #msg toast is gone entirely (see game.js msg()) —
-     no event popup of any kind can appear. */
-  /* Right dock: telegraph only, one flex column so its height can
-     never overlap anything (Hurricane v11.25 Air Ops + v11.19
-     compact telegraph, docked instead of absolutely positioned).
-     v1.4.1: the dock runs from below the minimap to the bottom edge
-     (top-anchored, not floating mid-screen) and scrolls internally
-     on short screens, so it can never crowd the top bar or the
-     bottom tracks. v1.9.1: the Air Ops panel is gone (air ops are
-     fully automatic — see game.js autoAirOps) and its non-air
-     controls were dropped with it (Nicholas, 00:18) — the dock
-     holds only the telegraph now. */
-  #dockRight{position:fixed;right:10px;top:calc(176px + env(safe-area-inset-top));bottom:calc(10px + env(safe-area-inset-bottom));z-index:6;width:170px;
-    display:flex;flex-direction:column;gap:8px;align-items:stretch;overflow-y:auto;scrollbar-width:none;}
-  #dockRight::-webkit-scrollbar{display:none;}
-  /* v1.9.8 trim controls: roll/pitch/rudder are set-and-hold trims.
-     The panel lives in the right dock above the telegraph so the
-     bottom helm cluster and the v1.9.7 top-bar/fleet/minimap layout
-     keep their geometry at phone and tablet widths. */
-  #trimPanel{pointer-events:auto;padding:6px 8px;flex:none;}
-  #trimPanel .trimHead{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#ffd166;font-weight:800;text-align:center;margin-bottom:4px;}
-  .trimRow{display:grid;grid-template-columns:1fr auto;gap:2px 6px;align-items:center;margin:5px 0;}
-  .trimLab{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#9db8cc;font-weight:800;}
-  .trimVal{font-size:11px;font-weight:800;color:#e8f1f8;white-space:nowrap;}
-  .trimBtns{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr 1fr;gap:3px;}
-  .trimBtn{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;
-    border-radius:8px;padding:4px 1px;font-size:11px;font-weight:800;cursor:pointer;pointer-events:auto;min-height:40px;}
-  .trimBtn:active{background:#ffd166;color:#1a2a33;border-color:#ffd166;}
-  #trimAltTele{font-size:9.5px;color:#9db8cc;text-align:center;white-space:nowrap;margin-top:5px;}
-  /* v1.9.1 (telegraph height): the telegraph is reworked shorter
-     without going wider — Nicholas, 2026-12-10. Notch + step buttons
-     48 -> 44 px (the Apple/WCAG floor — the notch buttons are
-     2-column, so each tap target is still ~78 px wide); the speed /
-     rudder readout moves up into the head line (no separate sub row);
-     panel padding tightened. Desktop ~306 -> ~256 px, phone portrait
-     ~290 -> ~264 px (measured in the v191 probes). The 44 px floor
-     is the limit without breaking the touch spec — a further cut
-     would need smaller tap targets (see the build report). */
-  #telePanel{pointer-events:auto;padding:6px 8px 6px;text-align:center;flex:none;}
-  #telePanel .teleHead{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#ffd166;font-weight:800;margin-bottom:3px;}
-  #telePanel .teleHead span{color:#e8f1f8;font-size:11px;}
-  #telePanel .teleHead #teleSub{display:inline;color:#9db8cc;font-size:10px;letter-spacing:0;text-transform:none;font-weight:400;}
-  .teleBtns{display:grid;grid-template-columns:1fr 1fr;gap:3px;}
-  .teleBtn{background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;
-    border-radius:8px;padding:6px 1px;font-size:9.5px;font-weight:700;letter-spacing:.03em;cursor:pointer;pointer-events:auto;
-    min-height:44px;}
-  /* v1.4.0 (item 7, touch spec §4): hit areas — every in-round
-     control gets an invisible hit area of at least 48×48 CSS px;
-     the visible graphic does not change. Telegraph / tele-step
-     buttons grow visibly (min-height:44px since v1.9.1 — was 48px;
-     44 is the Apple/WCAG floor and the telegraph was shortened at
-     Nicholas's direction) because they are full-width rows where
-     invisible padding would overlap the neighbour; the small
-     pills/toggles grow invisibly (::before) where space allows,
-     keeping ≥8 px between neighbouring hit areas. */
-  .teleBtn.astern{color:#9db8cc;}
-  .teleBtn.on{background:#ffd166;color:#1a2a1a;border-color:#ffd166;}
-  .teleStep{display:flex;gap:6px;margin-top:4px;}
-  .teleStep button{flex:1;padding:4px 0;font-size:12px;font-weight:800;min-height:44px;}
-  /* v1.4.0 (item 7, touch spec §4): pause/mute pills are only ~18 px
-     tall visibly — their hit area grows invisibly to 48 px tall
-     (::before, vertical only: the pills are already ≥48 px wide and
-     sit 6 px apart, so horizontal padding would swallow the
-     neighbour). The fleet panel toggle (#fleetToggle) is ~18×18
-     visibly — its hit area grows to 44×48 (44 is the Apple/WCAG
-     floor; 48 wide would swallow the panel heading text). (The Air
-     Ops toggle went with the panel in v1.9.1.) Fleet rows grow
-     visibly to 48 px tall on phones (desktop rows are already ~50). */
-  .miniBtn{position:relative;}
-  /* v1.4.1: the panel toggles are 14 px glyphs whose ::before hit
-     area (inset -15 px) is CLIPPED by the panels' overflow, so the
-     effective target was only ~35 px — below the 44 px floor. The
-     buttons themselves are now 44x44 with the glyph centred (the
-     ::before is gone — it cannot extend past the panel edge). */
-  #fleetToggle{min-width:44px;min-height:44px;padding:0;display:flex;align-items:center;justify-content:center;}
-  #fleetToggle::before{content:none;}
-  /* v1.4.0 (item 7, touch spec §4): the pause/mute pills are genuinely
-     44 px tall (the 44 px floor) — NOT via ::before padding, because
-     .hudTop is scrollable (overflow-x:auto), which forces vertical
-     clipping: a ::before extending 15 px below the pill is cut off at
-     the bar's edge, leaving only ~31 px of hit area (probed 2026-11-25).
-     The ::before below only adds horizontal slop (±4 px; the pills sit
-     6 px apart, so wider padding would swallow the neighbour) plus
-     whatever vertical slop fits inside the bar. */
-  .miniBtn.pill{min-height:44px;min-width:44px;padding:0 10px;}
-  .miniBtn.pill::before{content:'';position:absolute;inset:-15px -4px;pointer-events:auto;}
+  .panel{background:rgba(7,22,32,.78);border:1px solid rgba(140,200,230,.28);border-radius:12px;backdrop-filter:blur(5px);}
   button{pointer-events:auto;background:#16405a;color:#eaf6ff;border:1px solid #3d7ea6;border-radius:8px;padding:8px 12px;font-size:14px;cursor:pointer;}
   button:hover{background:#1f5578;} button:disabled{opacity:.4;cursor:default;}
   button.warn{background:#5a2a16;border-color:#a65a3d;} button.go{background:#14532d;border-color:#3d9a5a;}
-  /* v1.4.0 (item 7, touch spec §2): the floating-rudder zone —
-     left 45% of the viewport × bottom 40%, minus the fleet panel
-     (the panel and the pitch/throttle tracks sit above it in DOM
-     order at the same z-index, so their touches still reach them).
-     Transparent, touch-action:none, owns the rudder touches in
-     floating mode; inert (.fixed) in fixed mode. Hidden until the
-     HUD is on. */
-  #joyZone{position:fixed;left:0;bottom:0;width:45vw;height:40vh;z-index:4;pointer-events:auto;
-    touch-action:none;background:transparent;display:none;}
-  /* z-index 4 is deliberate: above the canvas (so the zone owns the
-     touches there) but BELOW #hud (z-index 5, a stacking context),
-     so the pitch/throttle tracks, fleet panel and dock — all inside
-     #hud — still receive their own touches over the zone. */
-  #hud.on ~ #joyZone{display:block;}
-  #joyZone.fixed{pointer-events:none;}
-  /* Floating rudder base (spec §2.3/§2.4): a 120 px ring (2×R_MAX)
-     centred on the touch-down point, moved with centre-follow; the
-     knob travels at most R_MAX − 22 = 38 px. At rest it is a ghost
-     ring at 18% opacity at the last used centre, so the control stays
-     findable; in fixed mode #joy keeps its v1.3.0 track look and
-     pointer-events. */
-  #joy.float{width:120px;height:120px;border-radius:50%;pointer-events:none;}
-  #joy.float.ghost{opacity:.18;}
-  #joy{transition:opacity .3s;}
-  /* v1.4.0 (item 8): underwater wash (Hurricane v11.5) — a fullscreen
-     tint that fades in when the camera goes under. */
+
+  /* v1.9.9 minimal HUD: edge rails + icon/value chips only. The centre
+     of the screen belongs to the ships. Essential controls stay
+     visible; fleet detail and direct telegraph notches are on demand. */
+  #statusRail{position:fixed;left:calc(8px + env(safe-area-inset-left));top:calc(8px + env(safe-area-inset-top));
+    z-index:6;display:flex;flex-direction:column;align-items:flex-start;gap:3px;opacity:.9;transition:opacity .2s;}
+  .chip{background:rgba(6,18,30,.62);border:1px solid rgba(140,190,230,.22);border-radius:999px;
+    padding:4px 8px;font-size:11px;font-weight:650;line-height:1.25;backdrop-filter:blur(5px);white-space:nowrap;}
+  .chip b{color:#ffd166;}
+  #pillShip{font-size:12px;}
+  #pillNav,#pillAir{font-size:10.5px;color:#cfe2ef;}
+  .minibar{display:inline-block;width:30px;height:6px;background:rgba(255,255,255,.16);border-radius:3px;overflow:hidden;vertical-align:middle;}
+  .minibar i{display:block;height:100%;background:#7ed491;border-radius:3px;}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;vertical-align:middle;}
+  .dot.you{background:#58c98a;} .dot.foe{background:#ff5a5a;}
+
+  #utilityRail{position:fixed;right:calc(8px + env(safe-area-inset-right));top:calc(8px + env(safe-area-inset-top));
+    z-index:7;display:flex;flex-direction:column;align-items:flex-end;gap:3px;}
+  #utilityBtns{display:flex;gap:2px;}
+  .iconBtn{width:44px;height:44px;min-width:44px;min-height:44px;padding:0;display:flex;align-items:center;justify-content:center;
+    background:rgba(6,18,30,.62);border:1px solid rgba(140,190,230,.22);border-radius:999px;color:#e8f1f8;font-size:16px;backdrop-filter:blur(5px);}
+  .iconBtn:active{background:#ffd166;color:#1a2a33;}
+  #segTimeScale{display:flex;gap:1px;background:rgba(6,18,30,.62);border:1px solid rgba(140,190,230,.22);
+    border-radius:999px;padding:1px;pointer-events:auto;backdrop-filter:blur(5px);}
+  #segTimeScale button{width:44px;height:44px;min-width:44px;padding:0;background:none;border:none;color:#9dc3d8;
+    font-size:11px;font-weight:800;border-radius:999px;}
+  #segTimeScale button.on{background:#ffd166;color:#1a2a33;}
+
+  #miniWrap{position:fixed;right:calc(8px + env(safe-area-inset-right));top:calc(104px + env(safe-area-inset-top));
+    z-index:5;width:80px;height:80px;pointer-events:auto;opacity:.88;transition:opacity .2s;}
+  #minimap{display:block;width:80px;height:80px;border:1px solid rgba(140,200,230,.32);border-radius:50%;
+    overflow:hidden;background:rgba(6,18,30,.55);cursor:crosshair;}
+  #miniStats{position:absolute;left:50%;bottom:3px;transform:translateX(-50%);font-size:9px;font-weight:800;
+    color:#e8f1f8;text-align:center;white-space:nowrap;text-shadow:0 1px 4px #000;pointer-events:none;}
+  #miniStats b{color:#ffd166;}
+
+  /* Fleet: compact left-edge chips; detail expands on toggle. */
+  #fleetPanel{position:fixed;left:calc(8px + env(safe-area-inset-left));top:calc(104px + env(safe-area-inset-top));
+    z-index:6;width:48px;pointer-events:auto;padding:2px;opacity:.9;transition:opacity .2s,width .18s;}
+  #fleetPanel .panelHead{display:flex;justify-content:center;align-items:center;margin:0;}
+  #fleetPanel .panelHead span{display:none;}
+  #fleetToggle{width:44px;height:44px;min-width:44px;padding:0;background:none;border:none;color:#9db8cc;font-size:14px;}
+  .carrierRow{border:1px solid rgba(140,200,230,.18);border-radius:9px;padding:3px;margin:2px 0;cursor:pointer;
+    background:rgba(255,255,255,.04);min-height:44px;display:flex;flex-direction:column;justify-content:center;}
+  .carrierRow.sel{border-color:#ffd166;background:rgba(255,209,102,.14);}
+  .carrierRow.dead{opacity:.45;}
+  .carrierRow.watch{border-color:rgba(120,200,255,.75);background:rgba(120,200,255,.12);}
+  .carrierRow h4{margin:0;font-size:11px;display:flex;align-items:center;gap:3px;}
+  .carrierRow .fic{font-size:11px;flex:none;}
+  .carrierRow .fcode{font-size:10px;font-weight:800;color:#e8f1f8;}
+  .carrierRow .nm,.carrierRow .hp,.carrierRow .bar,.carrierRow .zones{display:none;}
+  .carrierRow .fbar{display:block;height:5px;margin-top:3px;background:rgba(255,255,255,.16);border-radius:3px;overflow:hidden;}
+  .carrierRow .fbar i{display:block;height:100%;background:#7ed491;border-radius:3px;}
+  .carrierRow .fbar i.mid{background:#ffd166;} .carrierRow .fbar i.low{background:#ff5a5a;}
+  #fleetPanel:not(.collapsed){width:190px;max-height:calc(100dvh - 124px);overflow:auto;padding:6px;}
+  #fleetPanel:not(.collapsed) .panelHead{justify-content:space-between;font-size:10px;letter-spacing:.12em;
+    text-transform:uppercase;color:#9db8cc;font-weight:800;margin-bottom:4px;}
+  #fleetPanel:not(.collapsed) .panelHead span{display:inline;}
+  #fleetPanel:not(.collapsed) .carrierRow{display:block;padding:6px 8px;}
+  #fleetPanel:not(.collapsed) .carrierRow h4{font-size:13px;justify-content:space-between;margin-bottom:4px;}
+  #fleetPanel:not(.collapsed) .fic,#fleetPanel:not(.collapsed) .fcode,#fleetPanel:not(.collapsed) .fbar{display:none;}
+  #fleetPanel:not(.collapsed) .nm{display:inline;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  #fleetPanel:not(.collapsed) .hp{display:inline;color:#9db8cc;font-weight:800;}
+  #fleetPanel:not(.collapsed) .bar{display:block;height:7px;border-radius:4px;background:#123;overflow:hidden;margin:2px 0;}
+  #fleetPanel:not(.collapsed) .bar>i{display:block;height:100%;background:#58c98a;}
+  #fleetPanel:not(.collapsed) .bar.hurt>i{background:#e8b13c;}
+  #fleetPanel:not(.collapsed) .bar.crit>i{background:#e4572e;}
+  #fleetPanel:not(.collapsed) .zones{display:block;font-size:11px;line-height:1.5;color:#b8d4e2;}
+  .zones b{color:#fff;} .fire{color:#ff9a3c;font-weight:700;}
+  .smk{color:#9db8cc;} .risk{color:#ffd166;font-weight:700;} .sink{color:#ff9a3c;font-weight:700;}
+
+  /* Helm rail: five trim rows + telegraph stepper. Centre button is
+     icon+value and resets/centres; side buttons step. */
+  #helmRail{position:fixed;right:calc(8px + env(safe-area-inset-right));bottom:calc(8px + env(safe-area-inset-bottom));
+    z-index:7;width:156px;display:flex;flex-direction:column;gap:3px;opacity:.96;transition:opacity .2s;}
+  #trimPanel,#telePanel{pointer-events:auto;padding:0;background:none;border:none;backdrop-filter:none;}
+  .trimRow,.teleRow{display:grid;grid-template-columns:44px 1fr 44px;gap:2px;margin:0 0 3px;}
+  .trimBtn,.teleStepBtn,.teleCentre{min-height:44px;height:44px;padding:1px 0;border-radius:10px;
+    background:rgba(6,18,30,.66);border:1px solid rgba(140,190,230,.24);color:#e8f1f8;
+    font-size:12px;font-weight:800;backdrop-filter:blur(5px);}
+  .trimBtn:active,.teleStepBtn:active,.teleCentre:active{background:#ffd166;color:#1a2a33;border-color:#ffd166;}
+  .trimCentre{display:flex;align-items:center;justify-content:center;gap:3px;font-size:11px;white-space:nowrap;}
+  .trimIcon{color:#ffd166;font-size:12px;}
+  .trimVal{font-size:11px;font-weight:800;color:#e8f1f8;white-space:nowrap;}
+  .teleCentre{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;line-height:1.05;}
+  #teleNotch{font-size:10.5px;letter-spacing:.04em;}
+  #teleSub{font-size:8.5px;color:#9db8cc;font-weight:650;white-space:nowrap;}
+  #teleDots{display:flex;gap:2px;margin-top:1px;}
+  #teleDots i{width:4px;height:4px;border-radius:50%;background:rgba(255,255,255,.22);}
+  #teleDots i.on{background:#ffd166;}
+  #teleBtns{display:none;position:absolute;right:164px;bottom:0;width:180px;grid-template-columns:1fr 1fr;gap:3px;
+    padding:5px;background:rgba(7,22,32,.88);border:1px solid rgba(140,200,230,.3);border-radius:12px;backdrop-filter:blur(6px);}
+  #telePanel.expanded #teleBtns{display:grid;}
+  .teleBtn{min-height:44px;padding:4px 1px;font-size:9.5px;font-weight:800;letter-spacing:.03em;
+    background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;border-radius:9px;}
+  .teleBtn.astern{color:#9db8cc;}
+  .teleBtn.on{background:#ffd166;color:#1a2a1a;border-color:#ffd166;}
+  #statusRail:hover,#fleetPanel:hover,#miniWrap:hover,#helmRail:hover,
+  #statusRail:focus-within,#fleetPanel:focus-within,#helmRail:focus-within{opacity:1;}
+
   #waterTint{position:fixed;inset:0;z-index:8;pointer-events:none;opacity:0;transition:opacity .4s;
     background:radial-gradient(ellipse at 50% 40%, rgba(10,60,70,.28), rgba(4,25,35,.62));}
-  #joy{position:fixed;left:14px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:6;width:216px;height:62px;border-radius:32px;
-    background:rgba(6,18,30,.45);border:1px solid rgba(140,190,230,.35);backdrop-filter:blur(4px);touch-action:none;pointer-events:auto;}
-  #joyKnob{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;
-    background:radial-gradient(circle at 35% 30%, #ffe9a8, #d9a93b 60%, #8a6d1f);box-shadow:0 4px 14px rgba(0,0,0,.5);pointer-events:none;}
-  .joyTick{position:absolute;top:8px;bottom:8px;width:2px;background:rgba(140,190,230,.4);pointer-events:none;}
-  .joyLab{position:absolute;top:50%;transform:translateY(-50%);font-size:10px;letter-spacing:.1em;color:#9db8cc;font-weight:800;pointer-events:none;}
-  #rudderReadout{position:fixed;left:14px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:6;
-    font-size:12px;font-weight:800;letter-spacing:.08em;color:#ffd166;text-shadow:0 1px 6px rgba(0,0,0,.8);pointer-events:none;}
-  /* v1.2.0 pitch track — vertical drag beside the rudder; v1.9.8 it
-     sets the pitch trim: drag up = nose up, drag down = nose down,
-     holds on release. Own pointer, independent of the rudder track. */
-  #pitchTrack{position:fixed;left:242px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:6;width:56px;height:110px;border-radius:28px;
-    background:rgba(6,18,30,.45);border:1px solid rgba(140,190,230,.35);backdrop-filter:blur(4px);touch-action:none;pointer-events:auto;}
-  #pitchKnob{position:absolute;left:50%;top:50%;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;
-    background:radial-gradient(circle at 35% 30%, #a8e6ff, #3d9ac6 60%, #1f5a7a);box-shadow:0 4px 14px rgba(0,0,0,.5);pointer-events:none;}
-  .pitchTick{position:absolute;left:8px;right:8px;height:2px;background:rgba(140,190,230,.4);pointer-events:none;}
-  .pitchLab{position:absolute;left:0;right:0;text-align:center;font-size:9px;letter-spacing:.1em;color:#9db8cc;font-weight:800;pointer-events:none;}
-  #pitchReadout{position:fixed;left:242px;bottom:calc(132px + env(safe-area-inset-bottom));z-index:6;
-    font-size:12px;font-weight:800;letter-spacing:.08em;color:#8fd4f5;text-shadow:0 1px 6px rgba(0,0,0,.8);pointer-events:none;white-space:nowrap;}
-  /* v1.4.0 throttle track — vertical collective-style drag right of the
-     pitch track, same visual family (rounded track, knob, ticks,
-     labels). Drag up = more rotor strength, drag down = less; it stays
-     where it is left (NOT spring-return). 69% hovers. */
-  #thrTrack{position:fixed;left:310px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:6;width:56px;height:110px;border-radius:28px;
-    background:rgba(6,18,30,.45);border:1px solid rgba(140,190,230,.35);backdrop-filter:blur(4px);touch-action:none;pointer-events:auto;}
-  #thrKnob{position:absolute;left:50%;top:50%;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;
-    background:radial-gradient(circle at 35% 30%, #ffe9a8, #d9a93b 60%, #8a6d1f);box-shadow:0 4px 14px rgba(0,0,0,.5);pointer-events:none;}
-  .thrTick{position:absolute;left:8px;right:8px;height:2px;background:rgba(140,190,230,.4);pointer-events:none;}
-  #thrHoverTick{position:absolute;left:5px;right:5px;height:3px;background:#ffd166;top:38%;pointer-events:none;z-index:2;}
-  .thrLab{position:absolute;left:0;right:0;text-align:center;font-size:9px;letter-spacing:.1em;color:#9db8cc;font-weight:800;pointer-events:none;}
-  #thrReadout{position:fixed;left:310px;bottom:calc(132px + env(safe-area-inset-bottom));z-index:6;
-    font-size:12px;font-weight:800;letter-spacing:.08em;color:#ffd166;text-shadow:0 1px 6px rgba(0,0,0,.8);pointer-events:none;white-space:nowrap;}
-  #hint{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(10px + env(safe-area-inset-bottom));z-index:5;
-    pointer-events:none;font-size:11.5px;color:#9db8cc;text-shadow:0 1px 6px rgba(0,0,0,.8);text-align:center;
-    max-width:calc(100vw - 430px);}
   #menu{position:fixed;inset:0;display:flex;align-items:flex-start;justify-content:center;background:radial-gradient(ellipse at 50% 30%,rgba(18,57,78,.55),rgba(6,18,26,.88) 75%);z-index:10;overflow:auto;}
   #menuCard{width:min(680px,94vw);padding:22px 26px;margin:auto;}
   #menuCard h1{margin:0 0 2px;font-size:30px;letter-spacing:.5px;}
@@ -255,7 +135,7 @@
   #pauseCard button{display:block;width:220px;margin:8px auto;}
   #endCard{padding:26px 34px;text-align:center;} #endCard h2{margin:0 0 8px;font-size:30px;}
   #endCard button{display:block;width:220px;margin:8px auto;}
-  #debugPanel{position:fixed;left:192px;top:calc(56px + env(safe-area-inset-top));width:230px;padding:10px;display:none;z-index:8;pointer-events:auto;font-size:12px;}
+  #debugPanel{position:fixed;left:64px;top:calc(104px + env(safe-area-inset-top));width:230px;padding:10px;display:none;z-index:8;pointer-events:auto;font-size:12px;}
   #debugPanel.on{display:block;} #debugPanel button{display:block;width:100%;margin:4px 0;padding:6px;font-size:12px;text-align:left;}
   #probeOut{position:fixed;left:50%;top:calc(96px + env(safe-area-inset-top));transform:translateX(-50%);max-width:min(640px,92vw);max-height:40vh;overflow:auto;padding:10px;display:none;z-index:8;font:12px/1.5 monospace;white-space:pre-wrap;}
   #probeOut.on{display:block;}
@@ -263,183 +143,27 @@
   #loadErr div{max-width:640px;} #loadErr pre{white-space:pre-wrap;color:#ffb0a0;}
   kbd{background:#22384a;border-radius:4px;padding:1px 6px;font-size:12px;}
   .hint{font-size:12px;color:#8fb4c8;line-height:1.6;}
-  /* v11.30: MOBILE phone UI only (max-width:820px) — visual fleet rows,
-     short telegraph labels, tighter dock. Desktop untouched.
-     v1.4.1: two-row top bar on narrow phones (≤560px) with a 96 px
-     minimap reserve; dock top-anchored below the minimap; bottom
-     cluster (rudder + pitch + throttle) narrowed to fit left of the
-     dock with readouts above their own tracks. */
+
+  @media (min-width:821px){
+    #statusRail{left:12px;top:12px;}
+    #utilityRail{right:12px;top:12px;}
+    #miniWrap{right:12px;top:112px;width:96px;height:96px;}
+    #minimap{width:96px;height:96px;}
+    #fleetPanel{left:12px;top:112px;}
+    #helmRail{right:12px;bottom:12px;width:156px;}
+    .trimRow,.teleRow{grid-template-columns:44px 1fr 44px;}
+    #teleBtns{right:164px;}
+  }
   @media (max-width:820px){
-    .hudTop{padding-right:calc(128px + env(safe-area-inset-right));padding-left:8px;gap:5px;}
-    .pill{padding:5px 8px;font-size:11px;}
-    /* v1.7.3: menu card on phones — top-anchor with a small margin and
-       tighten spacing so more of it fits on screen. (Base margin:auto
-       centres the card when it fits and collapses when it overflows;
-       the old align-items:center chopped the title off above the
-       scroll origin on tall cards.) */
     #menuCard{margin:12px auto 20px;padding:16px 18px;}
     #menuCard h1{font-size:24px;}
     #menuCard p.sub{margin-bottom:10px;}
     .pick{grid-template-columns:110px 1fr;gap:4px 8px;margin:8px 0;}
-    /* v1.4.2: #msg is gone — no toast rule here any more. */
-    #fleetPanel{width:104px;left:8px;top:calc(60px + env(safe-area-inset-top));padding:5px;max-height:calc(100dvh - 240px);}
-    #fleetPanel .panelHead{font-size:9px;margin-bottom:3px;}
-    .carrierRow{padding:3px 4px;margin:4px 0;display:flex;align-items:center;gap:4px;min-height:48px;}
-    .carrierRow h4{margin:0;flex:1;display:flex;align-items:center;gap:4px;min-width:0;}
-    .carrierRow .nm,.carrierRow .hp,.carrierRow .zones,.carrierRow .bar{display:none;}
-    /* v1.9.1: audit gap #3 — the damage roster was invisible by
-       default on phones. The SELECTED ship's zones line now expands
-       below its row (tap a row to select it), so fire / pod / turret
-       / sinking state is readable on the phone without opening
-       anything. Unselected rows stay compact. */
-    .carrierRow.sel{flex-wrap:wrap;}
-    .carrierRow.sel .zones{display:block;flex:1 1 100%;}
-    .carrierRow .fic{display:inline;font-size:12px;flex:none;}
-    .carrierRow .fcode{display:inline;font-size:10px;font-weight:800;color:#e8f1f8;min-width:24px;}
-    .carrierRow .fbar{display:block;flex:1;height:5px;background:rgba(255,255,255,.14);border-radius:3px;overflow:hidden;}
-    .carrierRow .fbar i{display:block;height:100%;background:#7ed491;border-radius:3px;}
-    .carrierRow .fbar i.mid{background:#ffd166;}
-    .carrierRow .fbar i.low{background:#ff5a5a;}
-    #miniWrap{right:8px;}
-    #minimap{width:112px;height:112px;}
-    #dockRight{right:8px;width:138px;gap:6px;top:calc(150px + env(safe-area-inset-top));}
-    .teleBtn[data-short]{font-size:0;padding:5px 1px;}
-    .teleBtn[data-short]::after{content:attr(data-short);font-size:9.5px;font-weight:700;letter-spacing:.03em;}
-    /* v1.4.1: the teleStep row is 2-across in a 132 px dock, so its
-       buttons are only ~60 px wide — the −/+ pair side by side.
-       v1.9.3: the mode button is gone with FLEET/ANCHOR, so the row
-       is one row, not two. Same handlers, same step behaviour. */
-    .teleStep{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
-    .teleStep button{padding:5px 0;font-size:11px;min-height:44px;}
-    #teleSub{font-size:9px;}
-    .trimBtn{min-height:44px;}
-    #joy{left:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:180px;height:56px;}
-    #joyKnob{width:40px;height:40px;margin:-20px 0 0 -20px;}
-    #rudderReadout{left:12px;bottom:calc(76px + env(safe-area-inset-bottom));font-size:11px;}
-    #pitchTrack{left:200px;bottom:calc(12px + env(safe-area-inset-bottom));width:48px;height:96px;}
-    #pitchKnob{width:36px;height:36px;margin:-18px 0 0 -18px;}
-    #pitchReadout{left:200px;bottom:calc(114px + env(safe-area-inset-bottom));font-size:11px;}
-    #thrTrack{left:256px;bottom:calc(12px + env(safe-area-inset-bottom));width:48px;height:96px;}
-    #thrKnob{width:36px;height:36px;margin:-18px 0 0 -18px;}
-    #thrReadout{left:256px;bottom:calc(114px + env(safe-area-inset-bottom));font-size:11px;}
-    #hint{display:none;}
-    #debugPanel{left:8px;right:auto;top:calc(262px + env(safe-area-inset-top));width:150px;max-height:calc(100dvh - 500px);overflow:auto;}
-  }
-  /* v1.4.1 narrow phones (Nicholas's 390 px portrait): the top bar
-     wraps to two rows (ship+nav, air+pause+mute) with a 96 px minimap
-     reserve, so no pill is ever clipped; the bottom cluster narrows
-     to 232 px (rudder 132 + pitch 44 + throttle 44) so it clears the
-     132 px dock with a gap. */
-  @media (max-width:560px){
-    .hudTop{padding-right:calc(112px + env(safe-area-inset-right));flex-wrap:wrap;overflow:visible;}
-    /* v1.9.7: .miniBtn strips the pill surface, leaving End round's
-       pale-blue label camouflaged against the sky even once uncovered
-       (only the flag glyph showed in the frame). Restore the pill
-       surface on phones so the whole button reads as a button. */
-    #btnEndRound{background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);color:#e8f1f8;}
-    #segTimeScale button{padding:8px 10px;min-height:34px;min-width:38px;}
-    #minimap{width:96px;height:96px;}
-    /* v1.9.7: the wrapped top bar is taller than the old 108 px fleet
-       offset once End round + timescale joined it, so the fleet panel
-       covered End round (fully at 390 px). --fleetTop is the bar's
-       worst-case bottom for each phone sub-band (live pill text can
-       add a wrap) + a small gap; the max-height keeps the panel's
-       bottom clear of the bottom-left helm cluster and lets it
-       scroll instead. Short-screen companion below re-asserts the
-       same top after the max-height block. */
-    #fleetPanel{--fleetTop:142px;top:calc(var(--fleetTop) + env(safe-area-inset-top));
-      max-height:max(64px,calc(100dvh - var(--fleetTop) - env(safe-area-inset-top) - 116px));}
-    /* v1.9.8: dock starts below the wrapped top bar's second row
-       (bottom ~165 px at 390 px) so the trim panel never covers the
-       timescale segment; the telegraph stays bottom-anchored. */
-    #dockRight{width:132px;top:calc(173px + env(safe-area-inset-top));}
-    .teleBtn{min-height:44px;}
-    #joy{width:132px;}
-    #pitchTrack{left:150px;width:44px;}
-    #pitchReadout{left:150px;}
-    #thrTrack{left:200px;width:44px;}
-    #thrReadout{left:200px;}
-  }
-  /* v1.9.7 phone sub-bands: narrower screens wrap the top bar to
-     more rows, so the fleet panel starts lower (see --fleetTop). */
-  @media (max-width:444px){ #fleetPanel{--fleetTop:174px;} }
-  @media (max-width:429px){ #fleetPanel{--fleetTop:219px;} }
-  @media (max-width:309px){ #fleetPanel{--fleetTop:251px;} }
-  /* v1.4.1 very narrow phones (≤380 px): shrink the cluster and the
-     dock together so the throttle track still clears the dock. */
-  @media (max-width:380px){
-    #dockRight{width:120px;}
-    #joy{width:116px;}
-    #pitchTrack{left:134px;width:40px;}
-    #pitchReadout{left:134px;}
-    #thrTrack{left:180px;width:40px;}
-    #thrReadout{left:180px;}
-  }
-  /* v1.4.2: on phone portrait the telegraph is anchored to the bottom
-     of the viewport (out of the dock flow), so collapsing or expanding
-     Air Ops can never move it and the centre camera view stays clear.
-     Width tracks the dock width at each breakpoint below. Desktop and
-     landscape are untouched — the telegraph stays in the dock flow. */
-  @media (max-width:820px) and (orientation:portrait){
-    #telePanel{position:fixed;right:8px;bottom:calc(10px + env(safe-area-inset-bottom));width:138px;z-index:6;}
-  }
-  @media (max-width:560px) and (orientation:portrait){
-    #telePanel{width:132px;}
-  }
-  @media (max-width:380px) and (orientation:portrait){
-    #telePanel{width:120px;}
-  }
-  /* v1.9.7: mid-width screens (tablets, 561–900 px) wrap the top
-     bar like the narrow phones instead of forcing one row. The old
-     nowrap row was wider than the space left of the minimap, so
-     flex-shrink crushed the buttons (End round's label clipped to
-     half width) and squeezed the timescale seg into a vertical
-     stack against the minimap. Wrapped, every pill keeps its
-     natural width clear of the minimap reserve; the fleet panel
-     drops below the bar (two rows at the wide end, three at the
-     narrow end, hence 154 px) so no wrapped pill hides under it. */
-  @media (max-width:900px) and (min-width:561px){
-    .hudTop{flex-wrap:wrap;overflow:visible;}
-    /* Same camouflage as phones: .miniBtn strips the pill surface, so
-       End round's pale-blue label vanishes against the sky in this
-       band too (only the flag glyph showed in the assembly frame).
-       Restore the pill surface so the whole button reads. */
-    #btnEndRound{background:rgba(6,18,30,.72);border:1px solid rgba(140,190,230,.25);color:#e8f1f8;}
-    #fleetPanel{top:calc(154px + env(safe-area-inset-top));}
   }
   @media (max-height:500px){
-    .hudTop{padding-right:calc(112px + env(safe-area-inset-right));}
-    #minimap{width:96px;height:96px;}
-    #fleetPanel{top:calc(52px + env(safe-area-inset-top));width:120px;}
-    #dockRight{width:132px;top:calc(130px + env(safe-area-inset-top));}
-    /* v1.4.1 landscape: the 8-button notch grid is 308 px tall and
-       runs below the fold even with Air Ops collapsed (v1.4.0
-       behaviour). On short screens the telegraph is stepper-only —
-       the −/+ buttons step through all 8 notches (same handlers),
-       the notch name stays in the head — so the whole dock fits
-       without scrolling. No control is lost. The step row is one
-       row here (v1.9.3: the mode button is gone with FLEET/ANCHOR). */
-    .teleBtns{display:none;}
-    .teleBtn{min-height:44px;}
-    .teleStep{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
-    .teleStep button{min-height:44px;}
-    #joy{width:190px;height:52px;}
-    #rudderReadout{bottom:calc(72px + env(safe-area-inset-bottom));}
-    #hint{display:none;}
-  }
-  /* v1.9.7: short mid-width screens keep the fleet panel below the
-     wrapped top bar (the max-height block above would otherwise
-     pull it back up over the second row). */
-  @media (max-width:900px) and (min-width:561px) and (max-height:500px){
-    #fleetPanel{top:calc(154px + env(safe-area-inset-top));max-height:calc(100dvh - 170px);}
-  }
-  /* v1.9.7: short phone screens keep the fleet panel below the
-     wrapped top bar too (the max-height block above would otherwise
-     pull it back up to 52 px over End round). --fleetTop already
-     carries the width sub-band, so one rule re-asserts every band;
-     the panel scrolls within its max-height instead. */
-  @media (max-width:560px) and (max-height:500px){
-    #fleetPanel{top:calc(var(--fleetTop) + env(safe-area-inset-top));}
+    #fleetPanel{top:calc(96px + env(safe-area-inset-top));max-height:calc(100dvh - 108px);overflow:auto;}
+    #miniWrap{top:calc(100px + env(safe-area-inset-top));width:68px;height:68px;}
+    #minimap{width:68px;height:68px;}
   }
 </style>
 </head>
@@ -447,103 +171,85 @@
 <div id="app"></div>
 
 <div id="hud">
-  <div class="hudTop">
-    <span class="pill" id="pillShip"><b>🚢 S1</b></span>
-    <span class="pill" id="pillNav">⬍ 350 · ➤ 0</span>
-    <span class="pill" id="pillAir">✈ 48 · 💣 0/0 · 🌊 Calm 1.4</span>
-    <button id="btnPause" class="miniBtn pill" title="Pause (P / Esc)" style="pointer-events:auto;">⏸</button>
-    <button id="btnMute" class="miniBtn pill" title="Mute / unmute sound" style="pointer-events:auto;">🔊</button>
-    <button id="btnEndRound" class="miniBtn pill" title="End round — back to menu" style="pointer-events:auto;">🏁 End round</button>
-    <div class="seg" id="segTimeScale" title="Game speed — 1× is real time" style="pointer-events:auto;"><button data-ts="1" class="on">1×</button><button data-ts="2">2×</button><button data-ts="4">4×</button><button data-ts="8">8×</button></div>
+  <div id="statusRail" aria-label="Selected ship status">
+    <span class="chip" id="pillShip"><b>🚢 S1</b></span>
+    <span class="chip" id="pillNav">⬍ 550 · ➤ 0</span>
+    <span class="chip" id="pillAir">✈ 36 · 💣 0/0 · 🌊 Calm</span>
   </div>
-  <div id="fleetPanel" class="panel">
-    <div class="panelHead"><span>Your fleet</span><button id="fleetToggle" class="miniBtn" title="Collapse fleet list">▾</button></div>
+  <div id="utilityRail">
+    <div id="utilityBtns">
+      <button id="btnPause" class="iconBtn" title="Pause (P / Esc)" aria-label="Pause">⏸</button>
+      <button id="btnMute" class="iconBtn" title="Mute / unmute sound" aria-label="Mute or unmute">🔊</button>
+      <button id="btnEndRound" class="iconBtn" title="End round — back to menu" aria-label="End round">🏁</button>
+    </div>
+    <div id="segTimeScale" title="Game speed — 1× is real time"><button data-ts="1" class="on">1×</button><button data-ts="2">2×</button><button data-ts="4">4×</button><button data-ts="8">8×</button></div>
+  </div>
+  <div id="fleetPanel" class="panel collapsed" aria-label="Your fleet">
+    <div class="panelHead"><span>Your fleet</span><button id="fleetToggle" title="Expand or collapse fleet detail" aria-label="Expand or collapse fleet detail">▸</button></div>
     <div id="fleetRows"></div>
   </div>
   <div id="miniWrap">
     <canvas id="minimap" width="380" height="380"></canvas>
     <div id="miniStats"><span class="dot you"></span> 4/4 · <span class="dot foe"></span> 4/4</div>
   </div>
-  <div id="dockRight">
-    <!-- v1.9.1: the Air Ops panel is gone — air ops are fully automatic
-         (game.js autoAirOps) — and its non-air controls were dropped
-         with it (Nicholas, 00:18). v1.9.8: the dock holds the trim
-         panel above the telegraph. -->
-    <div id="trimPanel" class="panel" aria-label="Trim controls">
-      <div class="trimHead">Trim · set &amp; hold</div>
+  <div id="helmRail">
+    <div id="trimPanel" aria-label="Trim controls">
       <div class="trimRow">
-        <span class="trimLab">Roll</span><span class="trimVal" id="trimRollVal">0°</span>
-        <div class="trimBtns">
-          <button class="trimBtn" data-trim="roll" data-delta="1" title="Roll trim to port (A)">P</button>
-          <button class="trimBtn" data-trim-centre="roll" title="Centre roll trim">0</button>
-          <button class="trimBtn" data-trim="roll" data-delta="-1" title="Roll trim to starboard (D)">S</button>
-        </div>
+        <button class="trimBtn" data-trim="roll" data-delta="1" title="Roll trim to port (A)" aria-label="Roll trim to port">P</button>
+        <button class="trimBtn trimCentre" data-trim-centre="roll" title="Centre roll trim" aria-label="Centre roll trim"><span class="trimIcon">⟳</span><span class="trimVal" id="trimRollVal">0°</span></button>
+        <button class="trimBtn" data-trim="roll" data-delta="-1" title="Roll trim to starboard (D)" aria-label="Roll trim to starboard">S</button>
       </div>
       <div class="trimRow">
-        <span class="trimLab">Pitch</span><span class="trimVal" id="trimPitchVal">0°</span>
-        <div class="trimBtns">
-          <button class="trimBtn" data-trim="pitch" data-delta="-1" title="Pitch trim down (ArrowDown)">−</button>
-          <button class="trimBtn" data-trim-centre="pitch" title="Centre pitch trim">0</button>
-          <button class="trimBtn" data-trim="pitch" data-delta="1" title="Pitch trim up (ArrowUp)">+</button>
-        </div>
+        <button class="trimBtn" data-trim="pitch" data-delta="-1" title="Pitch trim down (ArrowDown)" aria-label="Pitch trim down">−</button>
+        <button class="trimBtn trimCentre" data-trim-centre="pitch" title="Centre pitch trim" aria-label="Centre pitch trim"><span class="trimIcon">⇅</span><span class="trimVal" id="trimPitchVal">0°</span></button>
+        <button class="trimBtn" data-trim="pitch" data-delta="1" title="Pitch trim up (ArrowUp)" aria-label="Pitch trim up">+</button>
       </div>
       <div class="trimRow">
-        <span class="trimLab">Rudder</span><span class="trimVal" id="trimRudderVal">0°</span>
-        <div class="trimBtns">
-          <button class="trimBtn" data-trim="rudder" data-delta="-5" title="Rudder trim to port (ArrowLeft)">P</button>
-          <button class="trimBtn" data-trim-centre="rudder" title="Centre rudder trim">0</button>
-          <button class="trimBtn" data-trim="rudder" data-delta="5" title="Rudder trim to starboard (ArrowRight)">S</button>
-        </div>
+        <button class="trimBtn" data-trim="rudder" data-delta="-5" title="Rudder trim to port (ArrowLeft)" aria-label="Rudder trim to port">P</button>
+        <button class="trimBtn trimCentre" data-trim-centre="rudder" title="Centre rudder trim" aria-label="Centre rudder trim"><span class="trimIcon">↔</span><span class="trimVal" id="trimRudderVal">0°</span></button>
+        <button class="trimBtn" data-trim="rudder" data-delta="5" title="Rudder trim to starboard (ArrowRight)" aria-label="Rudder trim to starboard">S</button>
       </div>
-      <div id="trimAltTele">ALT →550m · TELE FULL</div>
+      <div class="trimRow">
+        <button class="trimBtn" data-alt-delta="-25" title="Altitude trim down 25 m (E)" aria-label="Altitude trim down">−</button>
+        <button class="trimBtn trimCentre" id="trimAltReset" title="Reset altitude trim to cruise altitude" aria-label="Reset altitude trim to cruise altitude"><span class="trimIcon">⬍</span><span class="trimVal" id="trimAltVal">→550m</span></button>
+        <button class="trimBtn" data-alt-delta="25" title="Altitude trim up 25 m (Q)" aria-label="Altitude trim up">+</button>
+      </div>
+      <div class="trimRow">
+        <button class="trimBtn" data-throttle-delta="-0.05" title="Throttle trim down 5% (Shift+S or −)" aria-label="Throttle trim down">−</button>
+        <button class="trimBtn trimCentre" id="trimThrottleHover" title="Set throttle trim to this ship's hover throttle" aria-label="Set throttle trim to hover"><span class="trimIcon">◉</span><span class="trimVal" id="trimThrottleVal">69%</span></button>
+        <button class="trimBtn" data-throttle-delta="0.05" title="Throttle trim up 5% (Shift+W or +)" aria-label="Throttle trim up">+</button>
+      </div>
     </div>
-    <div id="telePanel" class="panel">
-      <div class="teleHead">≣ <span id="teleNotch">ALL STOP</span> · <span id="teleSub">➤ 0 · ⎋ 0°</span></div>
-      <div class="teleBtns" id="teleBtns">
+    <div id="telePanel" aria-label="Engine order telegraph">
+      <div class="teleRow">
+        <button class="teleStepBtn" id="teleDn" title="Telegraph one notch slower (S)" aria-label="Telegraph slower">−</button>
+        <button class="teleCentre" id="teleToggle" title="Show all telegraph notches" aria-label="Show all telegraph notches">
+          <span id="teleNotch">FULL</span>
+          <span id="teleSub">➤ 0 · ⎋ 0°</span>
+          <span id="teleDots"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+        </button>
+        <button class="teleStepBtn" id="teleUp" title="Telegraph one notch faster (W)" aria-label="Telegraph faster">+</button>
+      </div>
+      <div id="teleBtns">
         <button class="teleBtn" data-idx="0">FLANK</button>
         <button class="teleBtn" data-idx="1">FULL</button>
-        <button class="teleBtn" data-idx="2" data-short="STD">STANDARD</button>
+        <button class="teleBtn" data-idx="2">STANDARD</button>
         <button class="teleBtn" data-idx="3">HALF</button>
         <button class="teleBtn" data-idx="4">SLOW</button>
-        <button class="teleBtn" data-idx="5" data-short="STOP">ALL STOP</button>
-        <button class="teleBtn astern" data-idx="6" data-short="H-AST">HALF ASTERN</button>
-        <button class="teleBtn astern" data-idx="7" data-short="F-AST">FULL ASTERN</button>
-      </div>
-      <div class="teleStep">
-        <button id="teleDn">−</button>
-        <button id="teleUp">+</button>
+        <button class="teleBtn" data-idx="5">ALL STOP</button>
+        <button class="teleBtn astern" data-idx="6">HALF ASTERN</button>
+        <button class="teleBtn astern" data-idx="7">FULL ASTERN</button>
       </div>
     </div>
   </div>
-  <div id="rudderReadout">↔ 0°</div>
-  <div id="pitchReadout">▲ +0°</div>
-  <div id="thrReadout">69%</div>
-  <div id="thrTrack">
-    <span class="thrTick" style="top:25%"></span><span class="thrTick" style="top:50%"></span><span class="thrTick" style="top:75%"></span>
-    <div id="thrHoverTick" title="Hover throttle for this ship"></div>
-    <span class="thrLab" style="top:4px">MAX</span><span class="thrLab" style="bottom:4px">IDLE</span>
-    <div id="thrKnob"></div>
-  </div>
-  <div id="pitchTrack">
-    <span class="pitchTick" style="top:25%"></span><span class="pitchTick" style="top:50%"></span><span class="pitchTick" style="top:75%"></span>
-    <span class="pitchLab" style="top:4px">UP</span><span class="pitchLab" style="bottom:4px">DN</span>
-    <div id="pitchKnob"></div>
-  </div>
-  <div id="joy">
-    <span class="joyTick" style="left:25%"></span><span class="joyTick" style="left:50%"></span><span class="joyTick" style="left:75%"></span>
-    <span class="joyLab" style="left:10px">PORT</span><span class="joyLab" style="right:10px">STBD</span>
-    <div id="joyKnob"></div>
-  </div>
-  <div id="hint">Drag orbit · wheel/pinch zoom · Shift+drag pan · <kbd>Tab</kbd> switch ship · <kbd>1–8</kbd> telegraph · <kbd>W/S</kbd> telegraph · <kbd>Shift+W/S</kbd> or <kbd>+</kbd>/<kbd>−</kbd> throttle · <kbd>←/→</kbd> rudder trim · <kbd>↑/↓</kbd> pitch trim · <kbd>A/D</kbd> roll trim · <kbd>Q/E</kbd> altitude · <kbd>R</kbd> reset camera · <kbd>P</kbd>/<kbd>Esc</kbd> pause · click a carrier to follow it · click a falling carrier to watch her go down</div>
 </div>
-<div id="joyZone"></div>
 <div id="waterTint"></div>
 
 <div id="pauseOverlay"><div id="pauseCard" class="panel"><h2>⏸ PAUSED</h2><p id="pauseText">The fleet holds position. The sea keeps moving.</p><button id="btnResume" class="go">▶ Resume</button><button id="btnRestart">↻ Restart round</button><button id="btnMenu">☰ Back to menu</button></div></div>
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.8 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.9 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
@@ -562,9 +268,7 @@
     <button data-v="C" class="on">Cruising (wedge)</button><button data-v="A">Attack (line)</button></div></div>
   <div class="pick"><label>Cruise altitude</label><select id="selAlt"><option value="350">350 m</option><option value="550" selected>550 m</option><option value="750">750 m</option><option value="1000">1000 m</option><option value="1250">1250 m</option><option value="1500">1500 m</option><option value="1750">1750 m</option><option value="2000">2000 m</option></select></div>
   <div class="pick"><label>Enemy attacks</label><select id="selEnemyAI"><option value="auto" selected>Automatic (enemy launches on its own)</option><option value="passive">Passive (enemy never launches — target practice)</option></select></div>
-  <div class="pick"><label>Rudder stick</label><div class="seg" id="segJoyMode">
-    <button data-v="float">Floating</button><button data-v="fixed">Fixed</button></div></div>
-  <p class="hint">Floating (default on touch screens): touch down anywhere bottom-left and drag to set rudder trim — the stick appears under your thumb and the rudder holds where you leave it. Fixed: the classic track. Sound off also silences vibration.</p>
+  <p class="hint">Helm is trim-only: roll, pitch, rudder, altitude and throttle are set-and-hold trims in the right-hand panel. Hands off the vertical controls, throttle auto-compensation holds altitude as pods degrade. Sound off also silences vibration.</p>
   <button id="startBtn" class="go">▶ &nbsp;LAUNCH THE FLEET</button>
   <p class="hint" style="margin-top:12px;">Scale: 1 unit = 1 m. Helicarrier 333 m, F-18 18.79 m. Sea: JONSWAP/Gerstner lifted from Hurricane Fleet. Damage is per-zone — pods, reactor, magazine, bridge, deck, engines. Lose all four lift pods and a carrier falls out of the sky under gravity. HELIBATTLESHIPs (first slot by default) carry 12 railguns in 4 triple turrets (40 damage per slug, 75 s reload per turret, 3-barrel salvos) and a 4-rocket VLS volley — heavier (136,000 t) with uprated rotors so she hovers at the same 0.69 throttle, but slower to respond, wider in the turn, and longer to stop; her turrets are damage zones of their own. In Hurricane weather, freak waves roll in — a 25 m wall of water you cannot sail around: turn into it bow-on or be rolled.</p>
 </div></div>
@@ -591,12 +295,12 @@
      only: a prefix mapping cannot carry the query. -->
 <script type="importmap">
 {"imports":{
-  "three":"./js/vendor/three.module.js?v=198",
-  "three/addons/loaders/GLTFLoader.js":"./js/vendor/addons/loaders/GLTFLoader.js?v=198",
-  "three/addons/libs/meshopt_decoder.module.js":"./js/vendor/addons/libs/meshopt_decoder.module.js?v=198"
+  "three":"./js/vendor/three.module.js?v=199",
+  "three/addons/loaders/GLTFLoader.js":"./js/vendor/addons/loaders/GLTFLoader.js?v=199",
+  "three/addons/libs/meshopt_decoder.module.js":"./js/vendor/addons/libs/meshopt_decoder.module.js?v=199"
 }}
 </script>
-<script type="module" src="./js/game.js?v=198"></script>
+<script type="module" src="./js/game.js?v=199"></script>
 <script>
   // Boot watchdog: if the module failed to evaluate (bad import, CDN down),
   // say so instead of sitting on the menu forever.

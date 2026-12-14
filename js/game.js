@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=198';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=198';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=198';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=198';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=198';
-import { GameAudio } from './audio.js?v=198';
-import { AirDefenseSystem } from './airdefense.js?v=198';
-import { RailgunSystem } from './railgun.js?v=198'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=198';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=199';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=199';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=199';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=199';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=199';
+import { GameAudio } from './audio.js?v=199';
+import { AirDefenseSystem } from './airdefense.js?v=199';
+import { RailgunSystem } from './railgun.js?v=199'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=199';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -109,12 +109,6 @@ const G = {
   // waterline. _underwater still tracks whether the lens is submerged
   // (fog / background / tint switch).
   _underwater: false,
-  // v1.4.0 (item 7, touch spec §2/§8): rudder stick mode — 'float'
-  // (default on coarse pointers) or 'fixed' (menu opt-out, persisted
-  // as localStorage 'helicarriers_joy_mode'); joyGhost = rest
-  // position of the floating ghost ring (last used centre, or the old
-  // fixed track centre on first run).
-  joyMode: 'fixed', joyGhost: null,
   // v1.4.0 (item 7, touch spec §5) haptics state: _hapticLast = real
   // time of the last pattern (500 ms global floor); _hapticBuzzed =
   // carrier ids already buzzed once (H1/H2 fire once per carrier);
@@ -128,19 +122,15 @@ const G = {
   // the helm stay with the selected live carrier — spectate never locks
   // them. Null = follow the selected carrier as usual.
   camSpectate: null,
-  // v1.9.8 pitch: normalised mirror of the selected ship's held
-  // pitch trim, -1..1 (+ = nose up); see syncTrimUI.
-  pitchTrack: 0,
   // v1.4.0 throttle: collective-style rotor strength, 0..1. 0.69 hovers
   // (1/1.45); above it the excess lift climbs, below it the ship sinks.
   // Set on the selected carrier each frame (updateSteering), like pitch.
   throttle: PHYSICS.THROTTLE_HOVER,
   // v1.9.8 selected-ship throttle auto-compensation (Nicholas,
   // 2026-12-13: "Auto compensation if I'm not flying that ship").
-  // "Actively flying" here means VERTICAL input only: throttle track
-  // held, throttle keys (Shift+W/S, =/-), Q/E altitude keys, or a
-  // non-zero pitch trim (pitch track drag / ArrowUp/ArrowDown steps;
-  // v1.9.8 trim controls — compensation resumes when pitch trim is
+  // "Actively flying" here means VERTICAL input only: throttle trim
+  // steps/buttons or keys (Shift+W/S, =/-), Q/E altitude trim, or a
+  // non-zero pitch trim (compensation resumes when pitch trim is
   // centred). Rudder/roll trims, telegraph, camera, waypoint and
   // ship-switching do NOT suspend compensation.
   // _autoHoldAlt is kept separately from carrier.targetAlt because
@@ -148,15 +138,14 @@ const G = {
   // pitch/throttle climb and gravity descent; reapplying the held
   // altitude each frame is what lets the shared AI hover/boost rule
   // climb back to it without erasing the player's chosen altitude.
-  _verticalPointer: { throttle: false, pitch: false },
   _verticalManualKind: null, // 'throttle' | 'pitch' | 'altitude'
-  _verticalManualUntil: 0, // brief latch for discrete throttle-key steps
+  _verticalManualUntil: 0, // brief latch for discrete throttle-trim steps
   _verticalWasManual: false,
   _verticalManualActive: false,
   _autoTrimActive: false,
   _autoTrimShip: null,
   _autoHoldAlt: null,
-  rudderInput: 0, keys: {},
+  keys: {},
   enemyTimers: new Map(), enemyLoadout: new Map(), playerLoadout: new Map(),
   // v1.4.0 (item 3) enemy AI director state. focus = the fleet-wide
   // focus-fire target; assignments = per-carrier launch target
@@ -447,15 +436,17 @@ function setTelegraph(i) {
   if (G.selected && G.selected.alive) G.selected.telegraphIdx = G.telegraphIdx;
   updateTeleBox();
 }
-// v1.9.8 trim controls (Nicholas: "trim style for ALL controls"):
-// roll/pitch/rudder are set-and-hold trims stored per ship. Caps:
-// roll ±15° (1° steps), pitch ±12° (the existing pitch limit, 1°
-// steps), rudder ±35° (5° button/key steps, continuous by stick).
-// Positive roll trim banks to port (A / P), negative to starboard
-// (D / S), matching carrier roll sign. Altitude target and the
-// telegraph notch already hold; the trim panel footer reads them
-// back alongside the three trims so every control shows its set
-// value in one place.
+// Trim-only helm (v1.9.8 trims; v1.9.9 old duplicated controls
+// removed): roll/pitch/rudder are set-and-hold trims stored per
+// ship. Caps: roll ±15° (1° steps), pitch ±12° (the existing pitch
+// limit, 1° steps), rudder ±35° (5° steps). Positive roll trim
+// banks to port (A / P), negative to starboard (D / S), matching
+// carrier roll sign. Altitude trim steps the held target ±25 m
+// (centre button resets to cruise altitude); throttle trim steps
+// actual throttle ±5% (centre button sets this ship's hover
+// throttle). Hands-off, throttle auto-compensation still adjusts
+// actual throttle to hold altitude (Nicholas's v1.9.9 ruling), and
+// the throttle readout shows that actual value moving.
 const TRIM_CAPS = { roll: 15, pitch: 12, rudder: 35 };
 function trimField(kind) { return kind + 'TrimDeg'; }
 function fmtSideTrim(v) {
@@ -471,35 +462,24 @@ function fmtRudderTrim(v) {
 function syncTrimUI() {
   const s = G.selected;
   if (!s) return;
-  // HUD mirrors of the selected ship's stored trims. G.rudderInput /
-  // G.pitchTrack are kept as normalised mirrors: pitchTrack non-zero
-  // is what tells throttle auto-compensation that a pitch trim is
-  // actively flying her vertically (manual until centred).
-  G.rudderInput = clamp((s.rudderTrimDeg || 0) / 35, -1, 1);
-  G.pitchTrack = clamp((s.pitchTrimDeg || 0) / 12, -1, 1);
-  const joy = $('joy'), knob = $('joyKnob');
-  if (joy && knob) {
-    const travel = G.joyMode === 'float' ? 38 : Math.max(0, joy.clientWidth / 2 - 28);
-    knob.style.transform = `translateX(${G.rudderInput * travel}px)`;
-  }
-  const pt = $('pitchTrack'), pk = $('pitchKnob');
-  if (pt && pk) pk.style.transform = `translateY(${-G.pitchTrack * Math.max(0, pt.clientHeight / 2 - 26)}px)`;
   if ($('trimRollVal')) $('trimRollVal').textContent = fmtSideTrim(s.rollTrimDeg || 0);
   if ($('trimPitchVal')) {
     const p = Math.round(s.pitchTrimDeg || 0);
     $('trimPitchVal').textContent = (p > 0 ? '+' : '') + p + '°';
   }
   if ($('trimRudderVal')) $('trimRudderVal').textContent = fmtRudderTrim(s.rudderTrimDeg || 0);
-  if ($('trimAltTele')) {
+  if ($('trimAltVal')) {
     // Show the altitude actually being held: carrier physics rewrites
     // targetAlt to current altitude during a climb, while throttle
     // auto-compensation keeps the chosen hold in G._autoHoldAlt.
     const manualVertical = G._verticalManualActive && G._verticalManualKind !== 'altitude';
     const displayAlt = (!manualVertical && G._autoTrimShip === s && Number.isFinite(G._autoHoldAlt))
       ? G._autoHoldAlt : s.targetAlt;
-    $('trimAltTele').textContent = `ALT →${Math.round(displayAlt)}m · TELE ${TELEGRAPH[G.telegraphIdx].name}`;
+    $('trimAltVal').textContent = `→${Math.round(displayAlt)}m`;
   }
-  $('rudderReadout').textContent = '↔ ' + Math.round(s.rudderTrimDeg || 0) + '°';
+  if ($('trimAltReset')) $('trimAltReset').title =
+    `Reset altitude trim to cruise altitude (${Math.round(G.baseAlt)} m)`;
+  syncThrottleUI();
 }
 function setTrim(kind, value) {
   const s = G.selected;
@@ -853,14 +833,14 @@ function altitudeHoldThrottle(c, desiredAlt) {
 // Returns the input kind, or null hands-off. Priority only decides
 // what altitude is held on release when inputs overlap: a physical
 // throttle/pitch input wins over a Q/E target tap made during it.
-// Discrete throttle-key steps latch for 0.35 game-seconds so a tap
+// Discrete throttle-trim steps latch for 0.35 game-seconds so a tap
 // released between simulation frames still registers as manual
 // before compensation resumes.
 function verticalManualKind() {
   const k = G.keys;
-  if (G._verticalPointer.throttle || k['='] || k['+'] || k['-'] || k['_'] ||
+  if (k['='] || k['+'] || k['-'] || k['_'] ||
       ((k['Shift']) && (k['w'] || k['W'] || k['s'] || k['S']))) return 'throttle';
-  if (G._verticalPointer.pitch || Math.abs(G.pitchTrack) > 0.02 ||
+  if ((G.selected && Math.abs(G.selected.pitchTrimDeg || 0) > 0.25) ||
       k['ArrowUp'] || k['ArrowDown']) return 'pitch';
   if (k['q'] || k['Q'] || k['e'] || k['E']) return 'altitude';
   if (G.time < G._verticalManualUntil) return G._verticalManualKind || 'throttle';
@@ -1502,21 +1482,13 @@ function updateTeleBox() {
   const s = G.selected;
   // v1.4.1: icon readouts — speed ➤, rudder ⎋, mode as icon + code.
   $('teleSub').textContent = (s ? `➤ ${Math.abs(s.forwardSpeed).toFixed(0)} · ⎋ ${Math.round(s.rudderDeg)}°` : '—');
-  // v1.9.8: bottom readout is the commanded rudder TRIM (holds);
-  // the telegraph head above keeps showing the actual rudder angle
-  // as it slews to the trim.
-  $('rudderReadout').textContent = '↔ ' + (s ? Math.round(s.rudderTrimDeg || 0) + '°' : '0°');
+  document.querySelectorAll('#teleDots i').forEach((d, i) => d.classList.toggle('on', i === G.telegraphIdx));
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b => b.classList.toggle('on', +b.dataset.idx === G.telegraphIdx));
 }
 function updateStatus() {
   const s = G.selected;
   if (!s) return;
-  // Pitch readout follows the selected carrier's real pitch angle;
-  // the commanded pitch trim itself reads in the trim panel.
-  // v1.4.1: icon arrow + number, no word.
-  const pd = Math.round(s.pitch * 57.2958);
-  $('pitchReadout').textContent = (pd >= 0 ? '▲ +' : '▼ ') + pd + '°';
-  syncTrimUI(); // keep trim panel + alt/tele footer on live state
+  syncTrimUI(); // keep every trim readout on live state
   // v1.1.0: the wide centred status strip is gone — its facts live in the
   // Hurricane-style top pill bar (ship / nav / air) and the minimap stats.
   // v1.4.1: icons/bars/dots/numbers — ship icon + code + lift mini-bar
@@ -1534,21 +1506,6 @@ function updateStatus() {
     `💣 ${G.bombStats.drops}/${G.bombStats.hits} · 🌊 ${STAGES[G.stage].name} ${G.sea.HS.toFixed(1)}`;
   $('miniStats').innerHTML =
     `<span class="dot you"></span> ${G.playerFleet.filter(c => c.alive).length}/${G.playerFleet.length} · <span class="dot foe"></span> ${G.enemyFleet.filter(c => c.alive).length}/${G.enemyFleet.length}`;
-  // v1.7.0 graded lift: hover tick on the throttle track — the
-  // effective hover mark for the selected ship, moving as pods
-  // degrade. Same knob geometry as syncThrottleUI (centre travel =
-  // track height minus knob height). Hidden when the ship is not
-  // alive or cannot hover at any throttle.
-  const tick = $('thrHoverTick'), track = $('thrTrack'), knob = $('thrKnob');
-  if (tick && track && knob) {
-    const ht = s.hoverThrottle;
-    if (!s.alive || ht > 1) tick.style.display = 'none';
-    else {
-      const travel = Math.max(1, track.getBoundingClientRect().height - knob.getBoundingClientRect().height);
-      tick.style.display = 'block';
-      tick.style.top = `calc(50% + ${((0.5 - ht) * travel).toFixed(1)}px)`;
-    }
-  }
   // v1.9.1: the Railgun/Rocket status readout is gone with the Air
   // Ops panel (Nicholas: drop the panel's non-air controls with it).
   // The guns stay automatic; the player loses the only reload-timer
@@ -2421,14 +2378,9 @@ function bindInput() {
   // v1.4.0 (item 7, touch spec §7): ONE pointer registry for the
   // whole HUD. Roles are exclusive: a pointerId belongs to exactly
   // one role until pointerup / pointercancel / lostpointercapture.
-  // Live roles: rudder + pitch + throttle + orbit + pinch-partner
-  // (spec §7.3 counts 4 — v1.3 had no throttle track; the throttle
-  // is the fifth role, same pattern). A second pointerdown on a
-  // control whose role is already taken is IGNORED — this fixes the
-  // joyId/ptId single-var hole (spec §7.1 defect 2), where a second
-  // touch overwrote the owner id and orphaned the first thumb.
-  // Buttons stay click-only with no capture, so a button tap during
-  // a rudder hold never disturbs the held stick.
+  // Live roles are now only orbit + pinch-partner: the helm is
+  // trim buttons (click-only, no capture), so a button tap never
+  // disturbs a camera drag.
   const pointers = new Map(); // pointerId -> role
   const pointerPos = new Map(); // pointerId -> {x, y} latest client coords
   const rolePointer = role => { for (const [id, r] of pointers) if (r === role) return id; return null; };
@@ -2544,173 +2496,6 @@ function bindInput() {
   }, { passive: false });
   cv.addEventListener('contextmenu', e => e.preventDefault());
 
-  // --- Floating rudder (touch spec §2) ---
-  // touch-down = centre, max radius mm(16) ≈ 60 CSS px with
-  // centre-follow, dead zone mm(3) ≈ 11 px radial, horizontal-only
-  // (Hurricane v11.0). Pitch stays a FIXED track in v1.4 (two
-  // floating origins in one thumb zone would fight); the floating
-  // code is generic enough for pitch to reuse later. Fixed mode is
-  // kept as a persisted menu opt-out (helicarriers_joy_mode).
-  const joy = $('joy'), knob = $('joyKnob'), joyZone = $('joyZone');
-  const JOY_R_MAX = mm(16), JOY_DEAD = mm(3);
-  let joyCentre = null; // {x, y} live centre in client coords
-  let joyGhostT = null;
-  let joyTrimBase = 0; // v1.9.8: rudder trim at touch-down (drag adjusts from it)
-  const joyPlace = (cx, cy) => {
-    joy.style.left = (cx - 60) + 'px'; joy.style.top = (cy - 60) + 'px'; joy.style.bottom = 'auto';
-  };
-  const joyMoveFloat = e => {
-    if (!joyCentre) return;
-    const dx = e.clientX - joyCentre.x, dy = e.clientY - joyCentre.y;
-    const r = Math.hypot(dx, dy);
-    let input = 0;
-    if (r >= JOY_DEAD) {
-      // Follow, don't just clamp (spec §2.3): past R_MAX the centre
-      // is dragged along so r stays == R_MAX and input stays 1.0.
-      if (r > JOY_R_MAX) {
-        const k = (r - JOY_R_MAX) / r;
-        joyCentre = { x: joyCentre.x + dx * k, y: joyCentre.y + dy * k };
-        joyPlace(joyCentre.x, joyCentre.y);
-      }
-      const rr = Math.min(r, JOY_R_MAX);
-      const mag = (rr - JOY_DEAD) / (JOY_R_MAX - JOY_DEAD);
-      // Horizontal component only; vertical displacement still counts
-      // toward r for the dead-zone / follow maths, so a diagonal drag
-      // does not feel sticky. r >= JOY_DEAD here, so dx/r is safe.
-      input = clamp(mag * (dx / r), -1, 1);
-    }
-    // v1.9.8 rudder trim: the drag adjusts the held trim from its
-    // touch-down value (first sample is zero displacement, so the
-    // trim does not jump), and release leaves the trim where it is.
-    setTrim('rudder', joyTrimBase + input * 35);
-  };
-  const joyResetFloat = () => {
-    const last = joyCentre;
-    joyCentre = null;
-    syncTrimUI(); // knob rests at the held trim offset in the ghost ring
-    if (last) G.joyGhost = last; // ghost ring rests at the last centre
-    if (joyGhostT) clearTimeout(joyGhostT);
-    joyGhostT = setTimeout(() => {
-      if (G.joyMode === 'float' && !joyCentre && G.joyGhost) {
-        joy.classList.add('ghost');
-        joyPlace(G.joyGhost.x, G.joyGhost.y);
-      }
-    }, 600);
-  };
-  // The zone (left 45% x bottom 40% of the viewport, minus the fleet
-  // panel — see #joyZone in index.html, z-index 4, below #hud's
-  // stacking context so the pitch/throttle tracks still get their
-  // touches) owns the events in floating mode; #joy is
-  // pointer-events:none there and is only the rendered base,
-  // repositioned on touch-down. In fixed mode the zone is inert
-  // (pointer-events:none via .fixed) and the old track below runs.
-  joyZone.addEventListener('pointerdown', e => {
-    if (G.joyMode !== 'float') return;
-    if (!claim(e, 'rudder')) return;
-    joyTrimBase = G.selected ? (G.selected.rudderTrimDeg || 0) : 0;
-    joyCentre = { x: e.clientX, y: e.clientY };
-    G.joyGhost = { ...joyCentre };
-    joy.classList.remove('ghost');
-    if (joyGhostT) { clearTimeout(joyGhostT); joyGhostT = null; }
-    joyPlace(joyCentre.x, joyCentre.y);
-    try { joyZone.setPointerCapture(e.pointerId); } catch (_) {}
-    joyMoveFloat(e); // first sample always reads zero — no lurch
-  });
-  joyZone.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'rudder') joyMoveFloat(e); });
-  const joyZoneEnd = e => { if (releasePointer(e) !== 'rudder') return; joyResetFloat(); };
-  joyZone.addEventListener('pointerup', joyZoneEnd);
-  joyZone.addEventListener('pointercancel', joyZoneEnd);
-  joyZone.addEventListener('lostpointercapture', joyZoneEnd);
-
-  // Fixed rudder track (v1.3.0 behaviour, kept verbatim for the
-  // opt-out): the knob swings left/right around the fixed track
-  // centre. Runs only when joyMode is 'fixed' — in floating mode
-  // #joy has pointer-events:none so these handlers never fire.
-  const joyMoveFixed = e => {
-    const r = joy.getBoundingClientRect();
-    let dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
-    dx = clamp(dx, -1, 1);
-    setTrim('rudder', dx * 35); // v1.9.8: drag sets the trim, release holds it
-  };
-  joy.addEventListener('pointerdown', e => {
-    if (G.joyMode === 'float') return;
-    if (!claim(e, 'rudder')) return;
-    try { joy.setPointerCapture(e.pointerId); } catch (_) {}
-    joyMoveFixed(e);
-  });
-  joy.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'rudder' && G.joyMode !== 'float') joyMoveFixed(e); });
-  const joyFixedEnd = e => {
-    if (releasePointer(e) !== 'rudder') return;
-    syncTrimUI(); // knob stays at the held trim
-  };
-  joy.addEventListener('pointerup', joyFixedEnd);
-  joy.addEventListener('pointercancel', joyFixedEnd);
-  joy.addEventListener('lostpointercapture', joyFixedEnd);
-
-  // v1.2.0 pitch track — vertical drag beside the rudder; v1.9.8
-  // it sets the pitch trim and holds on release (no spring return).
-  // v1.4.0: adds the missing dead zone mm(3) ≈ 11 px
-  // (spec §3) — a resting thumb used to pitch the ship — and moves
-  // onto the shared pointer Map (own 'pitch' role, lostpointercapture
-  // handled). Max travel stays the track half-height. Hit area: the
-  // track is already 48-56 px wide, so no ::before padding is added
-  // — 23 px of padding on either side would swallow the rudder zone
-  // on the left and the throttle track on the right (spec §4.2 note).
-  const pt = $('pitchTrack'), pk = $('pitchKnob');
-  const PITCH_DEAD = mm(3);
-  const ptMove = e => {
-    const r = pt.getBoundingClientRect();
-    const offPx = (r.top + r.height / 2) - e.clientY;
-    const half = r.height / 2;
-    let dy = 0;
-    if (Math.abs(offPx) >= PITCH_DEAD)
-      dy = clamp(Math.sign(offPx) * (Math.abs(offPx) - PITCH_DEAD) / (half - PITCH_DEAD), -1, 1);
-    setTrim('pitch', dy * 12); // drag sets the trim; knob/readouts sync from it
-    $('pitchReadout').textContent = (dy >= 0 ? '▲ +' : '▼ ') + Math.round(dy * 12) + '°';
-  };
-  pt.addEventListener('pointerdown', e => { if (!claim(e, 'pitch')) return; G._verticalPointer.pitch = true; G._verticalManualKind = 'pitch'; try { pt.setPointerCapture(e.pointerId); } catch (_) {} ptMove(e); });
-  pt.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'pitch') ptMove(e); });
-  const ptEnd = e => {
-    if (releasePointer(e) !== 'pitch') return;
-    // Release holds the pitch trim. A non-zero trim keeps flying her
-    // vertically (G.pitchTrack mirror), so throttle auto-compensation
-    // stays suspended until the trim is centred; centring hands
-    // vertical control back to compensation at the current altitude.
-    G._verticalPointer.pitch = false;
-    syncTrimUI();
-  };
-  pt.addEventListener('pointerup', ptEnd);
-  pt.addEventListener('pointercancel', ptEnd);
-  pt.addEventListener('lostpointercapture', ptEnd);
-
-  // v1.4.0 throttle track — vertical collective-style drag beside the
-  // pitch track: drag up = more rotor strength, drag down = less.
-  // NOT spring-return: it stays where it is left. v1.4.0 (item 7):
-  // moved onto the shared pointer Map (own 'throttle' role,
-  // lostpointercapture handled) like rudder/pitch — the old single
-  // thId var had the same overwrite hole.
-  // v1.4.2 linearity: the pointer maps over the KNOB-CENTRE travel
-  // (track height minus knob height), not the full track height — so
-  // the knob sits under the finger at every position (before, the
-  // pointer spanned 110 px while the knob travelled 29 px, so the
-  // knob barely moved and never matched the finger). syncThrottleUI
-  // below uses the same travel, so finger, knob and value agree.
-  const th = $('thrTrack'), tk = $('thrKnob');
-  const thMove = e => {
-    const r = th.getBoundingClientRect();
-    const travel = Math.max(1, r.height - tk.getBoundingClientRect().height);
-    let v = 0.5 + ((r.top + r.height / 2) - e.clientY) / (travel / 2) * 0.5;
-    G.throttle = clamp(v, 0, 1);
-    syncThrottleUI();
-  };
-  th.addEventListener('pointerdown', e => { if (!claim(e, 'throttle')) return; G._verticalPointer.throttle = true; G._verticalManualKind = 'throttle'; try { th.setPointerCapture(e.pointerId); } catch (_) {} thMove(e); });
-  th.addEventListener('pointermove', e => { if (pointers.get(e.pointerId) === 'throttle') thMove(e); });
-  const thEnd = e => { if (releasePointer(e) === 'throttle') G._verticalPointer.throttle = false; }; // v1.9.8: release resumes auto-compensation at current altitude
-  th.addEventListener('pointerup', thEnd);
-  th.addEventListener('pointercancel', thEnd);
-  th.addEventListener('lostpointercapture', thEnd);
-  syncThrottleUI();
-
   // Minimap click — Hurricane v11.25: tap an enemy contact to designate it
   // as the air wing's target; open ocean sets a waypoint.
   $('minimap').addEventListener('click', e => {
@@ -2748,7 +2533,11 @@ function bindInput() {
   // non-air controls were dropped with it (00:18 decision) — see the
   // note at the bindings below.
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b =>
-    b.addEventListener('click', () => { setTelegraph(+b.dataset.idx); updateTeleBox(); }));
+    b.addEventListener('click', () => {
+      setTelegraph(+b.dataset.idx); updateTeleBox();
+      $('telePanel').classList.remove('expanded');
+    }));
+  $('teleToggle').addEventListener('click', () => $('telePanel').classList.toggle('expanded'));
 
   addEventListener('keydown', e => {
     if (!G.started) return;
@@ -2796,11 +2585,17 @@ function bindInput() {
   // action with no remaining control is laying smoke by hand.
   $('teleUp').addEventListener('click', () => setTelegraph(G.telegraphIdx - 1));
   $('teleDn').addEventListener('click', () => setTelegraph(G.telegraphIdx + 1));
-  // v1.9.8 trim panel buttons: step / centre, set-and-hold.
+  // Trim rail buttons: step / centre / reset, set-and-hold.
   document.querySelectorAll('[data-trim]').forEach(b =>
     b.addEventListener('click', () => adjustTrim(b.dataset.trim, +b.dataset.delta)));
   document.querySelectorAll('[data-trim-centre]').forEach(b =>
     b.addEventListener('click', () => centreTrim(b.dataset.trimCentre)));
+  document.querySelectorAll('[data-alt-delta]').forEach(b =>
+    b.addEventListener('click', () => adjustAlt(+b.dataset.altDelta)));
+  $('trimAltReset').addEventListener('click', resetAltTrim);
+  document.querySelectorAll('[data-throttle-delta]').forEach(b =>
+    b.addEventListener('click', () => adjustThrottle(+b.dataset.throttleDelta)));
+  $('trimThrottleHover').addEventListener('click', hoverThrottleTrim);
   $('btnAgain').addEventListener('click', () => location.reload());
   // v1.6.2: the round ends only when Nicholas ends it — 🏁 End round
   // in the top bar shows the end card (the decided outcome, or the
@@ -2859,79 +2654,42 @@ function adjustAlt(d) {
   G._verticalManualKind = 'altitude';
   G._autoTrimShip = G.selected;
   G._autoHoldAlt = G.selected.targetAlt;
+  syncTrimUI();
   msg(`${G.selected.name} target altitude ${Math.round(G.selected.targetAlt)} m`);
 }
-// v1.4.0 throttle: collective-style rotor strength, 0..1 (69% hovers).
-// Updates the track knob + readout to match. v1.9.8: a throttle-key
-// step is manual vertical input; it latches briefly (see
-// verticalManualKind) and on release auto-compensation resumes
-// holding the then-current altitude, so a stepped-down throttle no
-// longer stays stepped down hands-off — hold the track/keys, pitch
-// down, or Q/E a lower target to descend.
+function resetAltTrim() {
+  if (!G.selected) return;
+  adjustAlt(G.baseAlt - G.selected.targetAlt);
+}
+// Throttle trim: collective-style rotor strength, 0..1 (69% hovers
+// undamaged). A step/button press is manual vertical input and
+// latches briefly (see verticalManualKind); hands-off afterwards,
+// auto-compensation resumes holding the then-current altitude and
+// adjusts actual throttle as pods degrade, so a stepped-down
+// throttle does not stay stepped down hands-off — keep stepping /
+// hold the keys, pitch down, or trim altitude lower to descend.
 function adjustThrottle(d) {
   G.throttle = clamp(G.throttle + d, 0, 1);
   G._verticalManualKind = 'throttle';
   G._verticalManualUntil = G.time + 0.35;
   syncThrottleUI();
 }
+function hoverThrottleTrim() {
+  if (!G.selected) return;
+  G.throttle = clamp(G.selected.hoverThrottle, 0, 1);
+  G._verticalManualKind = 'throttle';
+  G._verticalManualUntil = G.time + 0.35;
+  syncThrottleUI();
+}
 function syncThrottleUI() {
-  const el = $('thrReadout');
-  if (el) el.textContent = Math.round(G.throttle * 100) + '%'; // v1.4.1: number only, the bar sits beside it
-  const knob = $('thrKnob'), track = $('thrTrack');
-  if (knob && track) {
-    const r = track.getBoundingClientRect();
-    // v1.4.2: the knob centre travels the full knob-centre range
-    // (track height minus knob height). The old formula used
-    // (r.height/2 - 26) as the half-travel, giving 29 px of travel in
-    // a 110 px track — the knob sat near the centre at every setting.
-    const travel = Math.max(1, r.height - knob.getBoundingClientRect().height);
-    knob.style.transform = `translateY(${((0.5 - G.throttle) * travel).toFixed(1)}px)`;
-  }
+  const el = $('trimThrottleVal');
+  if (el) el.textContent = Math.round(G.throttle * 100) + '%';
 }
 function resetCamera() {
   G.camYaw = 0.6; G.camPitch = 0.32; G.camDist = 1100;
   G.camPan = { x: 0, y: 0 }; G.camTac = null; G.camTacIdx = 0; G.camFollow = G.selected;
   G.tacMode = null; G.tacKind = null; G.tacTarget = null; G.tacHoldPos = null; G.tacJetsIdx = -1; G.tacOrdIdx = -1;
   G.camSpectate = null; // v1.2.0: R also ends a spectate follow (Hurricane v11.15)
-}
-// v1.4.0 (item 7, touch spec §2/§8): apply the rudder stick mode.
-// 'float' shows the ghost ring at G.joyGhost (last used centre, or
-// the old fixed track centre on first run) and makes #joyZone own
-// the touches; 'fixed' restores the v1.3.0 track exactly. Called from
-// startGame, from the menu seg, and on load (initJoyMode). The rest
-// position is captured BEFORE the class change, so the ghost starts
-// where the fixed track was.
-function applyJoyMode(mode) {
-  G.joyMode = mode;
-  try { localStorage.setItem('helicarriers_joy_mode', mode); } catch (_) {}
-  const joy = $('joy'), zone = $('joyZone');
-  if (!joy || !zone) return;
-  // Rest position for the ghost ring. Prefer the live rect centre
-  // when the track is still fixed (its centre is the first-run ghost
-  // position). Do NOT trust a zero rect: #joy lives inside #hud,
-  // which is display:none before the round starts, so
-  // getBoundingClientRect() is 0,0,0,0 there — the first version of
-  // this function stored {0,0} as the ghost and the ring rested
-  // off-screen. Fallback is the fixed track's centre by viewport
-  // (mobile ≤820 px: left 12 + 180/2, bottom 12 + 56/2).
-  let cx, cy;
-  const r = joy.getBoundingClientRect();
-  const mobile = innerWidth <= 820;
-  if (r.width > 0 && !joy.classList.contains('float')) { cx = r.left + r.width / 2; cy = r.top + r.height / 2; }
-  else if (G.joyGhost && (G.joyGhost.x || G.joyGhost.y)) { cx = G.joyGhost.x; cy = G.joyGhost.y; }
-  else if (r.width > 0) { cx = r.left + r.width / 2; cy = r.top + r.height / 2; }
-  else { cx = mobile ? 102 : 122; cy = innerHeight - (mobile ? 40 : 45); }
-  const isFloat = mode === 'float';
-  joy.classList.toggle('float', isFloat);
-  joy.classList.toggle('ghost', isFloat);
-  zone.classList.toggle('fixed', !isFloat);
-  if (isFloat) {
-    G.joyGhost = { x: cx, y: cy };
-    joy.style.left = (cx - 60) + 'px'; joy.style.top = (cy - 60) + 'px'; joy.style.bottom = 'auto';
-  } else {
-    joy.style.left = ''; joy.style.top = ''; joy.style.bottom = '';
-  }
-  syncTrimUI(); // v1.9.8: knob rests at the held rudder trim in either mode
 }
 function clickPick(cx, cy) {
   // Click a carrier to follow it (raycast against carrier groups).
@@ -3090,10 +2848,6 @@ function readMenu() {
   G.baseAlt = +$('selAlt').value;
   G.enemyAI = $('selEnemyAI').value;
   G.weatherProg = $('selWeatherProg') ? $('selWeatherProg').value : 'fixed';
-  // v1.4.0 (item 7, touch spec §8): rudder stick mode from the menu
-  // seg (set by initJoyMode on load); falls back to the stored
-  // preference, then to floating on coarse pointers.
-  G.joyMode = seg('segJoyMode') || G.joyMode || 'fixed';
 }
 async function startGame() {
   readMenu();
@@ -3180,10 +2934,6 @@ async function startGame() {
   for (const c of G.playerFleet) c.telegraphIdx = 1;
   bindInput();
   bindDebug();
-  applyJoyMode(G.joyMode);
-  // v1.4.2: the old first-run floating-rudder toast is gone with the
-  // toast system; the menu text already explains the floating stick
-  // ("touch down anywhere bottom-left to steer").
   renderFleetPanels();
   updateTeleBox();
   syncTrimUI();
@@ -3509,25 +3259,9 @@ document.querySelectorAll('.seg').forEach(seg => {
 });
 $('startBtn').addEventListener('click', () => { startGame().catch(err => console.error(err)); });
 
-// v1.4.0 (item 7, touch spec §2.1/§8): rudder stick default —
-// floating on coarse pointers (touch), fixed on mouse/keyboard —
-// overridden by the stored preference. Sets the menu seg to match
-// and applies the mode (ghost ring position) before the first round.
-function initJoyMode() {
-  let stored = null;
-  try { stored = localStorage.getItem('helicarriers_joy_mode'); } catch (_) {}
-  const def = stored === 'float' || stored === 'fixed' ? stored
-    : (typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches ? 'float' : 'fixed');
-  document.querySelectorAll('#segJoyMode button').forEach(b => b.classList.toggle('on', b.dataset.v === def));
-  G.joyMode = def;
-  applyJoyMode(def);
-}
-document.querySelectorAll('#segJoyMode button').forEach(b => b.addEventListener('click', () => applyJoyMode(b.dataset.v)));
-
 // v1.3.0 (G): show the persisted best result on the menu, and run the
 // idle attract scene behind it. Autostart (?autostart=1) skips both.
 loadBest();
-initJoyMode();
 if (params.get('autostart') === '1') {
   startGame().catch(err => console.error(err));
 } else {
