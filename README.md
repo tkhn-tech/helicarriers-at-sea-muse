@@ -1,4 +1,4 @@
-# Helicarriers at Sea — v1.9.10
+# Helicarriers at Sea — v1.9.11
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
@@ -326,9 +326,14 @@ decodes them with `atob()` and feeds the bytes to `GLTFLoader.parseAsync`
   buttons show the current value and reset/centre it. There is no
   altitude control: altitude is an information readout (top-left)
   and the result of pitch/throttle manipulation. Pitch nose-up to
-  climb or nose-down to descend, centre to level off; hands off
-  the vertical controls, throttle auto-compensation holds that
-  altitude as lift pods degrade. The telegraph below the trims
+  climb or nose-down to descend, centre to level off. The ship you
+  control has NO throttle auto-compensation (v1.9.11): her throttle
+  holds exactly where you set it — set 100% and it stays, set hover
+  with degrading pods and she descends until you add throttle.
+  Auto-compensation/altitude hold applies only to ships you are not
+  controlling (AI-driven); it resumes for a ship when you switch
+  away from her, and switching to her mirrors the throttle the AI
+  left. The telegraph below the trims
   steps with −/+ (`W/S`, `1–8`); tapping the notch opens all 8
   notches directly.
   `Tab` switches command between your live carriers (then wrecks as

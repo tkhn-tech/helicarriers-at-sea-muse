@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1910';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1910';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1910';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1910';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1910';
-import { GameAudio } from './audio.js?v=1910';
-import { AirDefenseSystem } from './airdefense.js?v=1910';
-import { RailgunSystem } from './railgun.js?v=1910'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1910';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1911';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1911';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1911';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1911';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1911';
+import { GameAudio } from './audio.js?v=1911';
+import { AirDefenseSystem } from './airdefense.js?v=1911';
+import { RailgunSystem } from './railgun.js?v=1911'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1911';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -126,26 +126,13 @@ const G = {
   // (1/1.45); above it the excess lift climbs, below it the ship sinks.
   // Set on the selected carrier each frame (updateSteering), like pitch.
   throttle: PHYSICS.THROTTLE_HOVER,
-  // v1.9.8 selected-ship throttle auto-compensation (Nicholas,
-  // 2026-12-13: "Auto compensation if I'm not flying that ship").
-  // "Actively flying" here means VERTICAL input only: throttle trim
-  // steps/buttons or keys (Shift+W/S, =/-), or a non-zero pitch trim
-  // (compensation resumes when pitch trim is centred). Altitude has
+  // v1.9.11 throttle rule (Nicholas, 2026-12-15): auto-compensation
+  // only for ships he is NOT actively controlling. The selected
+  // ship's throttle is a pure set-and-hold trim — nothing moves it
+  // but his input (or handover mirroring the state AI left). AI
+  // ships keep altitude-hold compensation in aiDrive. Altitude has
   // no direct control (v1.9.10): it is a readout and the outcome of
-  // pitch/throttle manipulation. Rudder/roll trims, telegraph,
-  // camera, waypoint and ship-switching do NOT suspend compensation.
-  // _autoHoldAlt is kept separately from carrier.targetAlt because
-  // carrier physics rewrites targetAlt to current altitude during
-  // pitch/throttle climb and gravity descent; reapplying the held
-  // altitude each frame is what lets the shared AI hover/boost rule
-  // hold the altitude where the player levelled off.
-  _verticalManualKind: null, // 'throttle' | 'pitch'
-  _verticalManualUntil: 0, // brief latch for discrete throttle-trim steps
-  _verticalWasManual: false,
-  _verticalManualActive: false,
-  _autoTrimActive: false,
-  _autoTrimShip: null,
-  _autoHoldAlt: null,
+  // pitch/throttle manipulation.
   keys: {},
   enemyTimers: new Map(), enemyLoadout: new Map(), playerLoadout: new Map(),
   // v1.4.0 (item 3) enemy AI director state. focus = the fleet-wide
@@ -444,12 +431,12 @@ function setTelegraph(i) {
 // banks to port (A / P), negative to starboard (D / S), matching
 // carrier roll sign. There is deliberately no altitude trim or
 // altitude key (v1.9.10): altitude is information only, resulting
-// from pitch/throttle control and hands-off auto-compensation.
-// Throttle trim steps actual throttle ±5% (centre button sets this
-// ship's hover throttle). Hands-off, throttle auto-compensation
-// still adjusts actual throttle to hold altitude (Nicholas's
-// v1.9.9 ruling), and the throttle readout shows that actual value
-// moving.
+// from pitch/throttle control. Throttle trim steps throttle ±5%
+// (centre button sets this ship's hover throttle) and HOLDS exactly
+// where set: the selected ship has NO auto-compensation (v1.9.11
+// ruling — compensation is only for ships Nicholas is not actively
+// controlling, i.e. the AI-driven ones). Set 100% and she stays at
+// 100%; set hover with degrading pods and she descends.
 const TRIM_CAPS = { roll: 15, pitch: 12, rudder: 35 };
 function trimField(kind) { return kind + 'TrimDeg'; }
 function fmtSideTrim(v) {
@@ -477,7 +464,6 @@ function setTrim(kind, value) {
   const s = G.selected;
   if (!s || !s.alive || !(kind in TRIM_CAPS)) return;
   s[trimField(kind)] = clamp(value, -TRIM_CAPS[kind], TRIM_CAPS[kind]);
-  if (kind === 'pitch') G._verticalManualKind = 'pitch';
   syncTrimUI();
 }
 function adjustTrim(kind, delta) {
@@ -506,16 +492,10 @@ function switchShip(next) {
   // fleet's AI ships arrive at it.
   G.telegraphIdx = next.telegraphIdx;
   G.throttle = next.throttle;
-  // v1.9.8: auto-compensation identity/hold follow the ship just
-  // taken over. The hold starts at the altitude target the AI left
-  // her with; G.throttle above is her actual (possibly AI-trimmed)
-  // throttle, so the HUD shows it before compensation next acts.
-  G._autoTrimShip = next;
-  G._autoHoldAlt = next.targetAlt;
-  G._verticalWasManual = false;
-  G._verticalManualKind = null;
-  G._verticalManualUntil = 0;
-  G._autoTrimActive = false;
+  // v1.9.11: G.throttle above mirrors her actual (possibly
+  // AI-compensated) throttle; from takeover on, nothing moves it
+  // but Nicholas — compensation resumes only when she is handed
+  // back to AI by switching away.
   G.selected = next;
   G.camFollow = next;
   msg('Command: ' + next.name);
@@ -804,8 +784,8 @@ function aiTelegraphFor(c, desiredMs) {
   }
   return best;
 }
-// v1.9.8: the ONE altitude-hold throttle rule, shared by AI ships
-// and by the selected ship's hands-off auto-compensation. Hover at
+// v1.9.8: the ONE altitude-hold throttle rule for AI ships (the
+// selected ship has no auto-compensation since v1.9.11). Hover at
 // the station altitude; hover + 0.15 boost when more than 30 m
 // below it; full power when she cannot hover at any throttle
 // (physics stays honest — compensation never invents lift). The
@@ -820,20 +800,6 @@ function altitudeHoldThrottle(c, desiredAlt) {
   if (hov > 1) return 1;
   if (desiredAlt - c.y > 30) return Math.min(1, hov + 0.15);
   return Math.min(1, hov + 0.0001);
-}
-// v1.9.8: is Nicholas actively flying the selected ship VERTICALLY?
-// Returns the input kind, or null hands-off. Discrete throttle-trim
-// steps latch for 0.35 game-seconds so a tap released between
-// simulation frames still registers as manual before compensation
-// resumes. Q/E deliberately do nothing (v1.9.10).
-function verticalManualKind() {
-  const k = G.keys;
-  if (k['='] || k['+'] || k['-'] || k['_'] ||
-      ((k['Shift']) && (k['w'] || k['W'] || k['s'] || k['S']))) return 'throttle';
-  if ((G.selected && Math.abs(G.selected.pitchTrimDeg || 0) > 0.25) ||
-      k['ArrowUp'] || k['ArrowDown']) return 'pitch';
-  if (G.time < G._verticalManualUntil) return G._verticalManualKind || 'throttle';
-  return null;
 }
 function aiDrive(c, dt) {
   if (!c.alive) return;
@@ -953,7 +919,7 @@ function aiDrive(c, dt) {
   const desAlt = clamp(G.baseAlt + c.slot.dy + altOff, 200, 5000);
   c.targetAlt = desAlt;
   const dy = desAlt - c.y;
-  c.throttle = altitudeHoldThrottle(c, desAlt); // v1.9.8: shared with selected-ship auto-compensation
+  c.throttle = altitudeHoldThrottle(c, desAlt); // AI auto-compensation (never the selected ship, v1.9.11)
   c.pitchInput = clamp(dy * 0.005, -0.25, 0.25);
   // --- Drive through the shared helm interface ---
   const rudderDeg = clamp(aiAngleDiff(desHeading, c.heading) * 1.5, -1, 1) * 35;
@@ -963,8 +929,7 @@ function aiDrive(c, dt) {
 function updateSteering(dt) {
   // v1.9.3: FLEET/INDV/ANCHOR are gone — one state only. The selected
   // ship is player-driven (manual rudder + telegraph + throttle +
-  // pitch, and she IGNORES the waypoint entirely; v1.9.8 adds
-  // hands-off throttle auto-compensation, below); EVERY other live
+  // pitch, and she IGNORES the waypoint entirely); EVERY other live
   // carrier on BOTH sides is driven by aiDrive below, through the
   // same helm interface the player uses (telegraph notch, throttle,
   // targetAlt, rudder via driveCarrier). Handover is a pure display
@@ -978,72 +943,33 @@ function updateSteering(dt) {
   // no helm, but the fleet still fights).
   // v1.9.8: the trim layer acts only on the selected live ship;
   // every other ship's stored trims stay inactive under AI.
+  // v1.9.11 throttle rule (Nicholas, 2026-12-15): auto-compensation
+  // only for ships he is NOT actively controlling. The selected
+  // ship's throttle stands exactly where he set it (mirrored from
+  // the AI state at takeover) — no latch, no hands-off pull-back,
+  // so tapping + at human cadence accumulates to 100% and holds.
+  // The trade he accepted: set hover with degrading pods and she
+  // descends (the old S1 skim) until he adds throttle himself.
+  // AI ships keep altitude-hold compensation in aiDrive, and it
+  // resumes for a ship the moment he switches away from her.
   for (const c of G.allCarriers) c.playerTrimActive = (c === G.selected && c.alive);
   if (G.selected) {
     const selShip = G.selected;
-    // v1.9.8 auto-compensation identity: switchShip/startGame set
-    // this, but attract mode and any direct selection change land
-    // here too — initialise the hold from the ship's own target.
-    if (G._autoTrimShip !== selShip) {
-      G._autoTrimShip = selShip;
-      G._autoHoldAlt = selShip.targetAlt;
-      G._verticalWasManual = false;
-      G._verticalManualKind = null;
-      G._verticalManualUntil = 0;
-    }
     // v1.9.8 pitch trim: pitchInput mirrors the held trim (the
     // carrier servos attitude to it; the climb model reads the same
-    // signal a held pitch input used to give). ArrowUp/Down now STEP
+    // signal a held pitch input used to give). ArrowUp/Down STEP
     // the trim on keydown instead of adding a momentary input.
+    // Pitch no longer suspends anything — there is no selected-ship
+    // compensation to suspend (v1.9.11).
     selShip.pitchInput = clamp((selShip.pitchTrimDeg || 0) / 12, -1, 1);
-    const manualKind = verticalManualKind();
-    G._verticalManualActive = !!manualKind;
-    // Compensation only flies a ship that can still answer it:
-    // alive, falling (recovery spool-up) or sinking at the surface
-    // (S6 lift-out / hold at draft). Never during breakup, never
-    // crippled, never capsizing/gone/rested — those sequences own
-    // the throttle. Insufficient lift still gets full power and
-    // descends; altitudeHoldThrottle caps at 1, it invents nothing.
-    const autoEligible = (selShip.state === 'alive' || selShip.state === 'falling' ||
-      selShip.state === 'sinking') && selShip.breakState === 'none' && !selShip._crippled;
-    if (manualKind) {
-      // Manual vertical input overrides immediately and completely:
-      // the player's throttle stands exactly as given.
-      G._verticalManualKind = manualKind;
-      G._verticalWasManual = true;
-      G._autoTrimActive = false;
-      selShip.throttle = clamp(G.throttle, 0, 1);
-    } else if (autoEligible) {
-      if (G._verticalWasManual) {
-        // Release: hold the then-current altitude — pitch/throttle
-        // flew her to wherever she now is, and compensation keeps
-        // her there hands-off. There is no player-set target.
-        G._autoHoldAlt = selShip.y;
-        G._verticalWasManual = false;
-        G._verticalManualKind = null;
-      }
-      if (!Number.isFinite(G._autoHoldAlt)) G._autoHoldAlt = selShip.targetAlt;
-      G._autoHoldAlt = clamp(G._autoHoldAlt, -100, 5000);
-      selShip.targetAlt = G._autoHoldAlt;
-      const trim = altitudeHoldThrottle(selShip, G._autoHoldAlt);
-      if (Math.abs(trim - G.throttle) > 0.0005) { G.throttle = trim; syncThrottleUI(); }
-      else G.throttle = trim;
-      selShip.throttle = clamp(G.throttle, 0, 1);
-      G._autoTrimActive = true;
-    } else {
-      G._autoTrimActive = false;
-      selShip.throttle = clamp(G.throttle, 0, 1);
-    }
-  } else {
-    G._verticalManualActive = false;
-    G._autoTrimActive = false;
+    selShip.throttle = clamp(G.throttle, 0, 1);
   }
   // v1.7.0 graded lift: AI carriers hold at their EFFECTIVE hover — a
   // hurt AI ship at the old 0.69 default would slowly sink while its
-  // throttle said hover. (v1.9.8: the selected ship now compensates
-  // the same way hands-off, above; while Nicholas gives vertical
-  // input her throttle is entirely his.) Ships that cannot hover at
-  // any throttle (hover > 1) get no floor — they sink per gravity.
+  // throttle said hover. (v1.9.11: the selected ship is exempt by
+  // design — her throttle is entirely Nicholas's.) Ships that cannot
+  // hover at any throttle (hover > 1) get no floor — they sink per
+  // gravity.
   for (const c of G.allCarriers) {
     if (!c.alive || c === G.selected) continue;
     const hov = c.hoverThrottle;
@@ -1488,8 +1414,11 @@ function updateStatus() {
   const code = s.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
   const typeTag = s.shipType === 'helibattleship' ? 'BB' : 'CV'; // v1.9.0
   $('pillShip').innerHTML = `<b>🚢 ${code} · ${typeTag}</b> <span class="minibar"><i style="width:${liftPct}%"></i></span> ${liftPct}% · ${pods}`;
+  // Altitude is information only (v1.9.10) and the selected ship has
+  // no altitude hold to target (v1.9.11) — show actual altitude and
+  // speed, no stale →target implying a hold that does not exist.
   $('pillNav').textContent =
-    `⬍ ${Math.round(s.y)} (→${Math.round(s.targetAlt)}) · ➤ ${Math.abs(s.forwardSpeed).toFixed(0)}`;
+    `⬍ ${Math.round(s.y)} · ➤ ${Math.abs(s.forwardSpeed).toFixed(0)}`;
   $('pillAir').textContent =
     `✈ ${G.playerFleet.reduce((a, c) => a + (c.wing ? c.wing.remaining : 0), 0)} · ` +
     `💣 ${G.bombStats.drops}/${G.bombStats.hits} · 🌊 ${STAGES[G.stage].name} ${G.sea.HS.toFixed(1)}`;
@@ -2647,23 +2576,19 @@ function cycleShip() {
   }
 }
 // Throttle trim: collective-style rotor strength, 0..1 (69% hovers
-// undamaged). A step/button press is manual vertical input and
-// latches briefly (see verticalManualKind); hands-off afterwards,
-// auto-compensation resumes holding the then-current altitude and
-// adjusts actual throttle as pods degrade, so a stepped-down
-// throttle does not stay stepped down hands-off — keep stepping /
-// hold the keys or pitch down to descend.
+// undamaged). Pure set-and-hold on the selected ship (v1.9.11):
+// steps accumulate at any tap cadence and the value stands until
+// Nicholas changes it — no latch, no auto-compensation pull-back.
+// Centre sets this ship's current hover throttle, which then also
+// stands: if her pods degrade further she descends until he adds
+// throttle. Compensation exists only on AI-driven ships.
 function adjustThrottle(d) {
   G.throttle = clamp(G.throttle + d, 0, 1);
-  G._verticalManualKind = 'throttle';
-  G._verticalManualUntil = G.time + 0.35;
   syncThrottleUI();
 }
 function hoverThrottleTrim() {
   if (!G.selected) return;
   G.throttle = clamp(G.selected.hoverThrottle, 0, 1);
-  G._verticalManualKind = 'throttle';
-  G._verticalManualUntil = G.time + 0.35;
   syncThrottleUI();
 }
 function syncThrottleUI() {
@@ -2904,17 +2829,11 @@ async function startGame() {
   // the uprated rotors a battleship flagship at the 0.69 default sat
   // below her 0.737 hover and slowly sank from spawn while the player
   // had touched nothing; now both types hover at 0.69, but the
-  // assignment still reads the flagship so a damaged flagship holds
-  // at her own effective hover. The AI escorts already auto-hold at
-  // their own effective hover; v1.9.8 the selected ship does too,
-  // hands-off — see updateSteering.)
+  // assignment still reads the flagship so she starts at her own
+  // effective hover. From there her throttle is Nicholas's alone
+  // (v1.9.11: no selected-ship auto-compensation); the AI escorts
+  // auto-hold at their own effective hover in aiDrive.)
   G.throttle = G.selected.hoverThrottle;
-  G._autoTrimShip = G.selected;
-  G._autoHoldAlt = G.selected.targetAlt;
-  G._verticalWasManual = false;
-  G._verticalManualKind = null;
-  G._verticalManualUntil = 0;
-  G._autoTrimActive = false;
   G.telegraphIdx = 1; // FULL
   for (const c of G.playerFleet) c.telegraphIdx = 1;
   bindInput();
