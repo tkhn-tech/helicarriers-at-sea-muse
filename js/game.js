@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=199';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=199';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=199';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=199';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=199';
-import { GameAudio } from './audio.js?v=199';
-import { AirDefenseSystem } from './airdefense.js?v=199';
-import { RailgunSystem } from './railgun.js?v=199'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=199';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1910';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1910';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1910';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1910';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1910';
+import { GameAudio } from './audio.js?v=1910';
+import { AirDefenseSystem } from './airdefense.js?v=1910';
+import { RailgunSystem } from './railgun.js?v=1910'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1910';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -129,16 +129,17 @@ const G = {
   // v1.9.8 selected-ship throttle auto-compensation (Nicholas,
   // 2026-12-13: "Auto compensation if I'm not flying that ship").
   // "Actively flying" here means VERTICAL input only: throttle trim
-  // steps/buttons or keys (Shift+W/S, =/-), Q/E altitude trim, or a
-  // non-zero pitch trim (compensation resumes when pitch trim is
-  // centred). Rudder/roll trims, telegraph, camera, waypoint and
-  // ship-switching do NOT suspend compensation.
+  // steps/buttons or keys (Shift+W/S, =/-), or a non-zero pitch trim
+  // (compensation resumes when pitch trim is centred). Altitude has
+  // no direct control (v1.9.10): it is a readout and the outcome of
+  // pitch/throttle manipulation. Rudder/roll trims, telegraph,
+  // camera, waypoint and ship-switching do NOT suspend compensation.
   // _autoHoldAlt is kept separately from carrier.targetAlt because
   // carrier physics rewrites targetAlt to current altitude during
   // pitch/throttle climb and gravity descent; reapplying the held
   // altitude each frame is what lets the shared AI hover/boost rule
-  // climb back to it without erasing the player's chosen altitude.
-  _verticalManualKind: null, // 'throttle' | 'pitch' | 'altitude'
+  // hold the altitude where the player levelled off.
+  _verticalManualKind: null, // 'throttle' | 'pitch'
   _verticalManualUntil: 0, // brief latch for discrete throttle-trim steps
   _verticalWasManual: false,
   _verticalManualActive: false,
@@ -441,12 +442,14 @@ function setTelegraph(i) {
 // ship. Caps: roll ±15° (1° steps), pitch ±12° (the existing pitch
 // limit, 1° steps), rudder ±35° (5° steps). Positive roll trim
 // banks to port (A / P), negative to starboard (D / S), matching
-// carrier roll sign. Altitude trim steps the held target ±25 m
-// (centre button resets to cruise altitude); throttle trim steps
-// actual throttle ±5% (centre button sets this ship's hover
-// throttle). Hands-off, throttle auto-compensation still adjusts
-// actual throttle to hold altitude (Nicholas's v1.9.9 ruling), and
-// the throttle readout shows that actual value moving.
+// carrier roll sign. There is deliberately no altitude trim or
+// altitude key (v1.9.10): altitude is information only, resulting
+// from pitch/throttle control and hands-off auto-compensation.
+// Throttle trim steps actual throttle ±5% (centre button sets this
+// ship's hover throttle). Hands-off, throttle auto-compensation
+// still adjusts actual throttle to hold altitude (Nicholas's
+// v1.9.9 ruling), and the throttle readout shows that actual value
+// moving.
 const TRIM_CAPS = { roll: 15, pitch: 12, rudder: 35 };
 function trimField(kind) { return kind + 'TrimDeg'; }
 function fmtSideTrim(v) {
@@ -468,17 +471,6 @@ function syncTrimUI() {
     $('trimPitchVal').textContent = (p > 0 ? '+' : '') + p + '°';
   }
   if ($('trimRudderVal')) $('trimRudderVal').textContent = fmtRudderTrim(s.rudderTrimDeg || 0);
-  if ($('trimAltVal')) {
-    // Show the altitude actually being held: carrier physics rewrites
-    // targetAlt to current altitude during a climb, while throttle
-    // auto-compensation keeps the chosen hold in G._autoHoldAlt.
-    const manualVertical = G._verticalManualActive && G._verticalManualKind !== 'altitude';
-    const displayAlt = (!manualVertical && G._autoTrimShip === s && Number.isFinite(G._autoHoldAlt))
-      ? G._autoHoldAlt : s.targetAlt;
-    $('trimAltVal').textContent = `→${Math.round(displayAlt)}m`;
-  }
-  if ($('trimAltReset')) $('trimAltReset').title =
-    `Reset altitude trim to cruise altitude (${Math.round(G.baseAlt)} m)`;
   syncThrottleUI();
 }
 function setTrim(kind, value) {
@@ -820,9 +812,9 @@ function aiTelegraphFor(c, desiredMs) {
 // +0.0001 on hover is load-bearing: exact hover throttle can
 // produce lift thrust 0.9999999999999999 in floating point (S1
 // pods), which carrier physics reads as gravity descent and uses
-// to erase targetAlt — Q/E descent then does nothing. A ten-
-// thousandth of throttle keeps her in controlled flight where the
-// altitude hold (and Q/E) actually works; climb bias is nil.
+// to erase targetAlt. A ten-thousandth of throttle keeps her in
+// controlled flight where the altitude hold actually works; climb
+// bias is nil.
 function altitudeHoldThrottle(c, desiredAlt) {
   const hov = c.hoverThrottle;
   if (hov > 1) return 1;
@@ -830,19 +822,16 @@ function altitudeHoldThrottle(c, desiredAlt) {
   return Math.min(1, hov + 0.0001);
 }
 // v1.9.8: is Nicholas actively flying the selected ship VERTICALLY?
-// Returns the input kind, or null hands-off. Priority only decides
-// what altitude is held on release when inputs overlap: a physical
-// throttle/pitch input wins over a Q/E target tap made during it.
-// Discrete throttle-trim steps latch for 0.35 game-seconds so a tap
-// released between simulation frames still registers as manual
-// before compensation resumes.
+// Returns the input kind, or null hands-off. Discrete throttle-trim
+// steps latch for 0.35 game-seconds so a tap released between
+// simulation frames still registers as manual before compensation
+// resumes. Q/E deliberately do nothing (v1.9.10).
 function verticalManualKind() {
   const k = G.keys;
   if (k['='] || k['+'] || k['-'] || k['_'] ||
       ((k['Shift']) && (k['w'] || k['W'] || k['s'] || k['S']))) return 'throttle';
   if ((G.selected && Math.abs(G.selected.pitchTrimDeg || 0) > 0.25) ||
       k['ArrowUp'] || k['ArrowDown']) return 'pitch';
-  if (k['q'] || k['Q'] || k['e'] || k['E']) return 'altitude';
   if (G.time < G._verticalManualUntil) return G._verticalManualKind || 'throttle';
   return null;
 }
@@ -1026,10 +1015,10 @@ function updateSteering(dt) {
       selShip.throttle = clamp(G.throttle, 0, 1);
     } else if (autoEligible) {
       if (G._verticalWasManual) {
-        // Release: hold the then-current altitude. Q/E already chose
-        // a target, so hold that target; pitch/throttle flew her to
-        // wherever she now is, so hold her actual altitude.
-        G._autoHoldAlt = G._verticalManualKind === 'altitude' ? selShip.targetAlt : selShip.y;
+        // Release: hold the then-current altitude — pitch/throttle
+        // flew her to wherever she now is, and compensation keeps
+        // her there hands-off. There is no player-set target.
+        G._autoHoldAlt = selShip.y;
         G._verticalWasManual = false;
         G._verticalManualKind = null;
       }
@@ -2518,16 +2507,33 @@ function bindInput() {
     msg(`Waypoint set (${Math.round(wx)}, ${Math.round(wz)}) — fleet steering there`);
   });
 
-  // v1.1.0: collapsible panels (Hurricane Air Ops header toggle) + direct
-  // telegraph notch buttons (Hurricane 2-column teleBtn grid).
-  const bindToggle = (btnId, panelId) => {
-    $(btnId).addEventListener('click', () => {
-      const p = $(panelId);
-      p.classList.toggle('collapsed');
-      $(btnId).textContent = p.classList.contains('collapsed') ? '▸' : '▾';
-    });
+  // v1.9.10: the fleet sidebar has two independent states — compact
+  // chips vs expanded detail (the pre-existing `collapsed` class), and
+  // fully hidden vs shown (`barHidden`). Hiding never touches the
+  // detail state, so reopening restores the bar exactly as it was.
+  // The hidden/shown choice persists across rounds and page loads;
+  // the default remains shown.
+  const fleetPanel = $('fleetPanel'), fleetShow = $('fleetShow');
+  const setFleetBarHidden = (hidden, persist = true) => {
+    fleetPanel.classList.toggle('barHidden', hidden);
+    fleetShow.classList.toggle('on', hidden);
+    $('fleetHide').setAttribute('aria-expanded', String(!hidden));
+    fleetShow.setAttribute('aria-expanded', String(!hidden));
+    if (persist) {
+      try { localStorage.setItem('helicarriers_fleet_bar_hidden', hidden ? '1' : '0'); } catch (_) {}
+    }
   };
-  bindToggle('fleetToggle', 'fleetPanel');
+  let fleetBarHidden = false;
+  try { fleetBarHidden = localStorage.getItem('helicarriers_fleet_bar_hidden') === '1'; } catch (_) {}
+  setFleetBarHidden(fleetBarHidden, false);
+  $('fleetHide').addEventListener('click', () => setFleetBarHidden(true));
+  fleetShow.addEventListener('click', () => setFleetBarHidden(false));
+  $('fleetToggle').addEventListener('click', () => {
+    fleetPanel.classList.toggle('collapsed');
+    const detail = !fleetPanel.classList.contains('collapsed');
+    $('fleetToggle').textContent = detail ? '▾' : '▸';
+    $('fleetToggle').setAttribute('aria-expanded', String(detail));
+  });
   // v1.9.1 (automatic air ops): the Air Ops panel is gone — no
   // aoToggle binding, no collapsed-start logic for it. The panel's
   // non-air controls were dropped with it (00:18 decision) — see the
@@ -2553,8 +2559,6 @@ function bindInput() {
     else if (e.key === 's' || e.key === 'S') { if (e.shiftKey) adjustThrottle(-0.05); else setTelegraph(G.telegraphIdx + 1); }
     if (e.key === '=' || e.key === '+') adjustThrottle(0.05);
     if (e.key === '-' || e.key === '_') adjustThrottle(-0.05);
-    if (e.key === 'q' || e.key === 'Q') adjustAlt(25);
-    if (e.key === 'e' || e.key === 'E') adjustAlt(-25);
     // v1.9.8 trim keys (key repeat steps while held): ArrowUp/Down
     // step pitch trim ±1°, ArrowLeft/Right step rudder trim ∓/±5°
     // (port/starboard), A/D step roll trim to port/starboard ±1°.
@@ -2579,7 +2583,7 @@ function bindInput() {
   // player control — enemy ships still lay their own automatically),
   // Nearest/target-cycle (clicking a carrier or minimap triangle
   // still designates a target; the cycle button is gone), Fleet [C]
-  // (tactical camera is on the C key), altitude (Q/E keys),
+  // (tactical camera is on the C key),
   // Railgun/Rocket status (no remaining readout). The guard in the
   // brief is answered in the build report §11: the only player
   // action with no remaining control is laying smoke by hand.
@@ -2590,9 +2594,6 @@ function bindInput() {
     b.addEventListener('click', () => adjustTrim(b.dataset.trim, +b.dataset.delta)));
   document.querySelectorAll('[data-trim-centre]').forEach(b =>
     b.addEventListener('click', () => centreTrim(b.dataset.trimCentre)));
-  document.querySelectorAll('[data-alt-delta]').forEach(b =>
-    b.addEventListener('click', () => adjustAlt(+b.dataset.altDelta)));
-  $('trimAltReset').addEventListener('click', resetAltTrim);
   document.querySelectorAll('[data-throttle-delta]').forEach(b =>
     b.addEventListener('click', () => adjustThrottle(+b.dataset.throttleDelta)));
   $('trimThrottleHover').addEventListener('click', hoverThrottleTrim);
@@ -2645,29 +2646,13 @@ function cycleShip() {
     renderFleetPanels();
   }
 }
-function adjustAlt(d) {
-  if (!G.selected) return;
-  G.selected.targetAlt = clamp(G.selected.targetAlt + d, 200, 5000); // v1.6.7: was 600, then 2100 — ceiling is now 5000 m
-  // v1.9.8: Q/E is manual vertical input, and the adjusted target is
-  // the altitude auto-compensation holds once the key is released
-  // (recorded here so even a sub-frame tap keeps its target).
-  G._verticalManualKind = 'altitude';
-  G._autoTrimShip = G.selected;
-  G._autoHoldAlt = G.selected.targetAlt;
-  syncTrimUI();
-  msg(`${G.selected.name} target altitude ${Math.round(G.selected.targetAlt)} m`);
-}
-function resetAltTrim() {
-  if (!G.selected) return;
-  adjustAlt(G.baseAlt - G.selected.targetAlt);
-}
 // Throttle trim: collective-style rotor strength, 0..1 (69% hovers
 // undamaged). A step/button press is manual vertical input and
 // latches briefly (see verticalManualKind); hands-off afterwards,
 // auto-compensation resumes holding the then-current altitude and
 // adjusts actual throttle as pods degrade, so a stepped-down
 // throttle does not stay stepped down hands-off — keep stepping /
-// hold the keys, pitch down, or trim altitude lower to descend.
+// hold the keys or pitch down to descend.
 function adjustThrottle(d) {
   G.throttle = clamp(G.throttle + d, 0, 1);
   G._verticalManualKind = 'throttle';

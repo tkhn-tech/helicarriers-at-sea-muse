@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>Helicarriers at Sea — v1.9.9</title>
+<title>Helicarriers at Sea — v1.9.10</title>
 <style>
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b1c26;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#dfeef5;}
   #app{position:fixed;inset:0;}
@@ -52,12 +52,20 @@
     color:#e8f1f8;text-align:center;white-space:nowrap;text-shadow:0 1px 4px #000;pointer-events:none;}
   #miniStats b{color:#ffd166;}
 
-  /* Fleet: compact left-edge chips; detail expands on toggle. */
+  /* Fleet: compact left-edge chips; detail expands on toggle. The
+     whole bar can also be hidden, leaving only a reopen tab. */
   #fleetPanel{position:fixed;left:calc(8px + env(safe-area-inset-left));top:calc(104px + env(safe-area-inset-top));
     z-index:6;width:48px;pointer-events:auto;padding:2px;opacity:.9;transition:opacity .2s,width .18s;}
-  #fleetPanel .panelHead{display:flex;justify-content:center;align-items:center;margin:0;}
+  #fleetPanel.barHidden{display:none !important;}
+  #fleetPanel .panelHead{display:flex;flex-direction:column;justify-content:center;align-items:center;margin:0;}
   #fleetPanel .panelHead span{display:none;}
-  #fleetToggle{width:44px;height:44px;min-width:44px;padding:0;background:none;border:none;color:#9db8cc;font-size:14px;}
+  #fleetHide,#fleetToggle{width:44px;height:44px;min-width:44px;min-height:44px;padding:0;background:none;border:none;color:#9db8cc;font-size:16px;}
+  #fleetShow{position:fixed;left:calc(8px + env(safe-area-inset-left));top:calc(104px + env(safe-area-inset-top));
+    z-index:6;width:44px;height:44px;min-width:44px;min-height:44px;padding:0;display:none;align-items:center;justify-content:center;
+    background:rgba(6,18,30,.5);border:1px solid rgba(140,190,230,.22);border-radius:999px;color:#cfe2ef;
+    font-size:18px;opacity:.82;backdrop-filter:blur(5px);transition:opacity .2s;}
+  #fleetShow.on{display:flex;}
+  #fleetShow:active{background:#ffd166;color:#1a2a33;}
   .carrierRow{border:1px solid rgba(140,200,230,.18);border-radius:9px;padding:3px;margin:2px 0;cursor:pointer;
     background:rgba(255,255,255,.04);min-height:44px;display:flex;flex-direction:column;justify-content:center;}
   .carrierRow.sel{border-color:#ffd166;background:rgba(255,209,102,.14);}
@@ -71,7 +79,7 @@
   .carrierRow .fbar i{display:block;height:100%;background:#7ed491;border-radius:3px;}
   .carrierRow .fbar i.mid{background:#ffd166;} .carrierRow .fbar i.low{background:#ff5a5a;}
   #fleetPanel:not(.collapsed){width:190px;max-height:calc(100dvh - 124px);overflow:auto;padding:6px;}
-  #fleetPanel:not(.collapsed) .panelHead{justify-content:space-between;font-size:10px;letter-spacing:.12em;
+  #fleetPanel:not(.collapsed) .panelHead{flex-direction:row;justify-content:space-between;font-size:10px;letter-spacing:.12em;
     text-transform:uppercase;color:#9db8cc;font-weight:800;margin-bottom:4px;}
   #fleetPanel:not(.collapsed) .panelHead span{display:inline;}
   #fleetPanel:not(.collapsed) .carrierRow{display:block;padding:6px 8px;}
@@ -87,7 +95,7 @@
   .zones b{color:#fff;} .fire{color:#ff9a3c;font-weight:700;}
   .smk{color:#9db8cc;} .risk{color:#ffd166;font-weight:700;} .sink{color:#ff9a3c;font-weight:700;}
 
-  /* Helm rail: five trim rows + telegraph stepper. Centre button is
+  /* Helm rail: four trim rows + telegraph stepper. Centre button is
      icon+value and resets/centres; side buttons step. */
   #helmRail{position:fixed;right:calc(8px + env(safe-area-inset-right));bottom:calc(8px + env(safe-area-inset-bottom));
     z-index:7;width:156px;display:flex;flex-direction:column;gap:3px;opacity:.96;transition:opacity .2s;}
@@ -113,8 +121,8 @@
     background:rgba(255,255,255,.06);border:1px solid rgba(140,190,230,.25);color:#cfe2ef;border-radius:9px;}
   .teleBtn.astern{color:#9db8cc;}
   .teleBtn.on{background:#ffd166;color:#1a2a1a;border-color:#ffd166;}
-  #statusRail:hover,#fleetPanel:hover,#miniWrap:hover,#helmRail:hover,
-  #statusRail:focus-within,#fleetPanel:focus-within,#helmRail:focus-within{opacity:1;}
+  #statusRail:hover,#fleetPanel:hover,#fleetShow:hover,#miniWrap:hover,#helmRail:hover,
+  #statusRail:focus-within,#fleetPanel:focus-within,#fleetShow:focus,#helmRail:focus-within{opacity:1;}
 
   #waterTint{position:fixed;inset:0;z-index:8;pointer-events:none;opacity:0;transition:opacity .4s;
     background:radial-gradient(ellipse at 50% 40%, rgba(10,60,70,.28), rgba(4,25,35,.62));}
@@ -150,6 +158,7 @@
     #miniWrap{right:12px;top:112px;width:96px;height:96px;}
     #minimap{width:96px;height:96px;}
     #fleetPanel{left:12px;top:112px;}
+    #fleetShow{left:12px;top:112px;}
     #helmRail{right:12px;bottom:12px;width:156px;}
     .trimRow,.teleRow{grid-template-columns:44px 1fr 44px;}
     #teleBtns{right:164px;}
@@ -162,6 +171,7 @@
   }
   @media (max-height:500px){
     #fleetPanel{top:calc(96px + env(safe-area-inset-top));max-height:calc(100dvh - 108px);overflow:auto;}
+    #fleetShow{top:calc(96px + env(safe-area-inset-top));}
     #miniWrap{top:calc(100px + env(safe-area-inset-top));width:68px;height:68px;}
     #minimap{width:68px;height:68px;}
   }
@@ -185,9 +195,10 @@
     <div id="segTimeScale" title="Game speed — 1× is real time"><button data-ts="1" class="on">1×</button><button data-ts="2">2×</button><button data-ts="4">4×</button><button data-ts="8">8×</button></div>
   </div>
   <div id="fleetPanel" class="panel collapsed" aria-label="Your fleet">
-    <div class="panelHead"><span>Your fleet</span><button id="fleetToggle" title="Expand or collapse fleet detail" aria-label="Expand or collapse fleet detail">▸</button></div>
+    <div class="panelHead"><span>Your fleet</span><button id="fleetHide" title="Hide fleet sidebar" aria-label="Hide fleet sidebar" aria-expanded="true">‹</button><button id="fleetToggle" title="Expand or collapse fleet detail" aria-label="Expand or collapse fleet detail" aria-expanded="false">▸</button></div>
     <div id="fleetRows"></div>
   </div>
+  <button id="fleetShow" title="Show fleet sidebar" aria-label="Show fleet sidebar" aria-expanded="false">›</button>
   <div id="miniWrap">
     <canvas id="minimap" width="380" height="380"></canvas>
     <div id="miniStats"><span class="dot you"></span> 4/4 · <span class="dot foe"></span> 4/4</div>
@@ -208,11 +219,6 @@
         <button class="trimBtn" data-trim="rudder" data-delta="-5" title="Rudder trim to port (ArrowLeft)" aria-label="Rudder trim to port">P</button>
         <button class="trimBtn trimCentre" data-trim-centre="rudder" title="Centre rudder trim" aria-label="Centre rudder trim"><span class="trimIcon">↔</span><span class="trimVal" id="trimRudderVal">0°</span></button>
         <button class="trimBtn" data-trim="rudder" data-delta="5" title="Rudder trim to starboard (ArrowRight)" aria-label="Rudder trim to starboard">S</button>
-      </div>
-      <div class="trimRow">
-        <button class="trimBtn" data-alt-delta="-25" title="Altitude trim down 25 m (E)" aria-label="Altitude trim down">−</button>
-        <button class="trimBtn trimCentre" id="trimAltReset" title="Reset altitude trim to cruise altitude" aria-label="Reset altitude trim to cruise altitude"><span class="trimIcon">⬍</span><span class="trimVal" id="trimAltVal">→550m</span></button>
-        <button class="trimBtn" data-alt-delta="25" title="Altitude trim up 25 m (Q)" aria-label="Altitude trim up">+</button>
       </div>
       <div class="trimRow">
         <button class="trimBtn" data-throttle-delta="-0.05" title="Throttle trim down 5% (Shift+S or −)" aria-label="Throttle trim down">−</button>
@@ -249,7 +255,7 @@
 
 <div id="menu"><div id="menuCard" class="panel">
   <h1>HELICARRIERS <span>AT SEA</span></h1>
-  <p class="sub">v1.9.9 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
+  <p class="sub">v1.9.10 — command a fleet of flying SHIELD helicarriers and HELIBATTLESHIPs. Strike first, keep your lift pods alive, and bring your jets home.</p>
   <p class="hint" id="bestLine">No rounds played yet — your best result will be remembered here.</p>
   <div class="pick"><label>Fleet size (you)</label><div class="seg" id="segPlayerFleet">
     <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button><button data-v="5">5</button><button data-v="6">6</button><button data-v="7">7</button><button data-v="8">8</button></div></div>
@@ -268,7 +274,7 @@
     <button data-v="C" class="on">Cruising (wedge)</button><button data-v="A">Attack (line)</button></div></div>
   <div class="pick"><label>Cruise altitude</label><select id="selAlt"><option value="350">350 m</option><option value="550" selected>550 m</option><option value="750">750 m</option><option value="1000">1000 m</option><option value="1250">1250 m</option><option value="1500">1500 m</option><option value="1750">1750 m</option><option value="2000">2000 m</option></select></div>
   <div class="pick"><label>Enemy attacks</label><select id="selEnemyAI"><option value="auto" selected>Automatic (enemy launches on its own)</option><option value="passive">Passive (enemy never launches — target practice)</option></select></div>
-  <p class="hint">Helm is trim-only: roll, pitch, rudder, altitude and throttle are set-and-hold trims in the right-hand panel. Hands off the vertical controls, throttle auto-compensation holds altitude as pods degrade. Sound off also silences vibration.</p>
+  <p class="hint">Helm is trim-only: roll, pitch, rudder and throttle are set-and-hold trims in the right-hand panel. Altitude is a readout and the result of pitch/throttle control; hands off the vertical controls, throttle auto-compensation holds the altitude where you level off as pods degrade. Sound off also silences vibration.</p>
   <button id="startBtn" class="go">▶ &nbsp;LAUNCH THE FLEET</button>
   <p class="hint" style="margin-top:12px;">Scale: 1 unit = 1 m. Helicarrier 333 m, F-18 18.79 m. Sea: JONSWAP/Gerstner lifted from Hurricane Fleet. Damage is per-zone — pods, reactor, magazine, bridge, deck, engines. Lose all four lift pods and a carrier falls out of the sky under gravity. HELIBATTLESHIPs (first slot by default) carry 12 railguns in 4 triple turrets (40 damage per slug, 75 s reload per turret, 3-barrel salvos) and a 4-rocket VLS volley — heavier (136,000 t) with uprated rotors so she hovers at the same 0.69 throttle, but slower to respond, wider in the turn, and longer to stop; her turrets are damage zones of their own. In Hurricane weather, freak waves roll in — a 25 m wall of water you cannot sail around: turn into it bow-on or be rolled.</p>
 </div></div>
@@ -295,12 +301,12 @@
      only: a prefix mapping cannot carry the query. -->
 <script type="importmap">
 {"imports":{
-  "three":"./js/vendor/three.module.js?v=199",
-  "three/addons/loaders/GLTFLoader.js":"./js/vendor/addons/loaders/GLTFLoader.js?v=199",
-  "three/addons/libs/meshopt_decoder.module.js":"./js/vendor/addons/libs/meshopt_decoder.module.js?v=199"
+  "three":"./js/vendor/three.module.js?v=1910",
+  "three/addons/loaders/GLTFLoader.js":"./js/vendor/addons/loaders/GLTFLoader.js?v=1910",
+  "three/addons/libs/meshopt_decoder.module.js":"./js/vendor/addons/libs/meshopt_decoder.module.js?v=1910"
 }}
 </script>
-<script type="module" src="./js/game.js?v=199"></script>
+<script type="module" src="./js/game.js?v=1910"></script>
 <script>
   // Boot watchdog: if the module failed to evaluate (bad import, CDN down),
   // say so instead of sitting on the menu forever.

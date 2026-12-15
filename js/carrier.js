@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=199'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=199';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=199';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=199';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=199'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=1910'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1910';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1910';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=1910';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1910'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve

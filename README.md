@@ -1,4 +1,4 @@
-# Helicarriers at Sea — v1.9.9
+# Helicarriers at Sea — v1.9.10
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
@@ -319,21 +319,25 @@ decodes them with `atob()` and feeds the bytes to `GLTFLoader.parseAsync`
   (Calm/Rough/Storm/Hurricane) and progression, formation (Cruising
   wedge / Attack line), cruise altitude, enemy attacks
   (automatic/passive). Start button launches the round.
-- **Helm (trim-only, v1.9.9):** the right-hand rail is the only helm.
+- **Helm (trim-only):** the right-hand rail is the only helm.
   Roll (P/S, `A/D`, ±15°), pitch (−/+, ↑/↓, ±12°), rudder (P/S, ←/→,
-  ±35°), altitude (−/+, `Q/E`, ±25 m steps, centre resets to cruise
-  altitude) and throttle (−/+, `Shift+W/S` or `+`/`−`, ±5% steps,
+  ±35°) and throttle (−/+, `Shift+W/S` or `+`/`−`, ±5% steps,
   centre sets hover throttle) are all set-and-hold trims; centre
-  buttons show the current value and reset/centre it. Hands off the
-  vertical controls, throttle auto-compensation holds altitude as
-  lift pods degrade. The telegraph below the trims steps with −/+
-  (`W/S`, `1–8`); tapping the notch opens all 8 notches directly.
+  buttons show the current value and reset/centre it. There is no
+  altitude control: altitude is an information readout (top-left)
+  and the result of pitch/throttle manipulation. Pitch nose-up to
+  climb or nose-down to descend, centre to level off; hands off
+  the vertical controls, throttle auto-compensation holds that
+  altitude as lift pods degrade. The telegraph below the trims
+  steps with −/+ (`W/S`, `1–8`); tapping the notch opens all 8
+  notches directly.
   `Tab` switches command between your live carriers (then wrecks as
   camera targets); every other ship is AI-driven, and stored trims
   mirror back on handover.
 - **HUD:** minimal edge rails — selected-ship status chips top-left,
   pause/mute/End-round and timescale top-right, circular minimap,
-  compact fleet chips on the left edge (tap the toggle for detail).
+  compact fleet chips on the left edge (tap ▸ for detail, ‹ to hide
+  the whole sidebar; the › tab brings it back as it was).
 - **Waypoint:** click open ocean on the minimap — AI-driven ships
   steer there as a loose fleet; the ship you control stays manual.
   Click an enemy contact to designate it.
