@@ -46,10 +46,48 @@ self-contained binary glTF (no external `.bin` or texture files).
 > (was 3,517,935 B). Same module format and loader; no node-name
 > changes.
 
+> Update 2026-12-16 (v1.9.13 Workstream A): the HELIBATTLESHIP model
+> gained railgun-turret + VLS-pod detail (Nicholas: "further visual
+> enhancement through details and quality for the railgun, railgun
+> projectiles, missile pods and missiles... let's work on the
+> helibattleship"). Source `~/workspace/helibattleship/helibattleship.glb`
+> 6,584,348 B uncompressed — 174 meshes, 79,913 tris (v4: 158 / 48,177;
+> turret numbers removed at Nicholas's direction 16 Dec 2026, warning
+> stripes + pod numbers kept),
+> bounds unchanged (X +-94.285, Y -33.925..23.584, Z +-166.5). Detail is
+> merged into the existing turret/pod meshes by
+> `~/workspace/helibattleship/work/build5-v1913.py` (surgical GLB edit;
+> v4 preserved at `work/helibattleship-v4.glb`): coil rings + insulator
+> breaks + mantlets in `barrel_N`, side rail strips + segmented glow
+> blocks in `rail_N` (same HB_RailGlow emissive material the charge-up
+> drives), muzzle brake rings in `muzzle_N` (tip plane unchanged),
+> cheek armour/bustle/hatches/conduit in `housing`, glacis ribs, roof
+> lip/hatches/vents, rangefinder/periscope/sensor detail in `detail`,
+> ring gear + collar in `barbette`, bolt circle in `plinth`; VLS pods
+> gained corner posts/panels/louvres/conduit (body), coaming rim (cap)
+> and rebuilt cell lids with rim/rib/hinges (cells, top plane still
+> exactly +7.80 local = launch point). 16 new marking meshes
+> (`turret_mainN_warning_housing` children of the
+> turret groups so the rig trains them, `pod_msl_N_marking` children of
+> the pod groups) + 1 new material `HB_Warning`; they are deliberately
+> NOT children of the housing/body mesh nodes — gltf-transform meshopt
+> quantize splits a mesh node that has children into an unnamed child
+> mesh, which would strip the housing/body names the enemy tint, husk
+> and turret-fragment assembly key on. All 181 original node
+> names/matrices/parents and mesh materials preserved (84 checks,
+> `work/verify5-v1913.py`); turret detail inside HB_TURRET_SOLID,
+> muzzle origins and mslPods launch points identical. Meshopt-compressed
+> with `gltf-transform` 4.5.1 `meshopt` ONLY (never `optimize`): GLB
+> 3,534,500 B (SHA-256 `f0b2a72d209363ba...`),
+> `helibattleship.b64.js` 4,712,706 B (was 4,042,182). No game-code
+> change needed for the model; script-version query bump is the
+> integrator's (carrier.js imports `helibattleship.b64.js?v=...`).
+
 ## Files
 
 | File | Size | SHA-256 (first 16 hex) | GLB version |
 | --- | --- | --- | --- |
+| `helibattleship.glb` (v1.9.13) | 3,534,500 B | `f0b2a72d209363ba…` | 2.0 |
 | `helicarrier.glb` (v1.9.7) | 2,649,364 B | `186097f98c688de8…` | 2.0 |
 | `helicarrier.glb` (v1.9.2) | 2,638,036 B | `8acc19bde1cd479f…` | 2.0 |
 | `helicarrier.glb` (v1.4.0) | 267,644 B | `3b112d5288fbad7d…` | 2.0 |
@@ -57,6 +95,7 @@ self-contained binary glTF (no external `.bin` or texture files).
 | `fa18.glb` | 234,512 B | `cf7b1f0cb8b1d08b…` | 2.0 |
 
 Full SHA-256:
+- helibattleship (v1.9.13): `f0b2a72d209363bad6fa6e6c0acfbe20de746582db100aa554058558d237e521`
 - helicarrier (v1.9.7): `186097f98c688de8b7d409d4232517bc80fb276d13d89472ce4154e100bebb50`
 - helicarrier (v1.9.2): `8acc19bde1cd479f98ecbb31d3ea21e1348947efb46748f8f3c359901c0338f9`
 - helicarrier (v1.4.0): `3b112d5288fbad7d8b330fe34c56d97a2e943962b80cbacf66117e1c2b4d1913`

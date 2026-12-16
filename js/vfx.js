@@ -158,6 +158,117 @@ function makeSmokeTexture() {
   return new THREE.CanvasTexture(c);
 }
 
+
+// v1.9.13 (Workstream B): CONTINUOUS TRAIL RIBBON — the missile smoke
+// trail. Standing rule (v1.9.12 orbs): no dotted billboard-sprite
+// trails, nothing parented to a ship group. This is a camera-facing
+// triangle-strip ribbon in WORLD space, anchored to the missile's
+// actual flown path: history points are dropped every few metres,
+// each vertex pair is offset perpendicular to (path dir x view dir),
+// width grows and alpha fades with point age, so the trail reads as
+// one continuous physical smoke column that widens and dissipates
+// behind the missile — never a row of dots. Zero pool particles:
+// one small dynamic geometry per live missile (<= 90 history points),
+// disposed when the trail finishes fading after the missile dies.
+const TRAIL_MAX_PTS = 90;
+export class TrailRibbon {
+  constructor(scene, { color = 0xd8dde2, width = 2.2, life = 4.5, opacity = 0.5 } = {}) {
+    this.scene = scene;
+    this.width = width; this.life = life; this.opacity = opacity;
+    this.pts = []; // {x,y,z,t} oldest first
+    this.t = 0; this.finished = false; this.dead = false;
+    const geo = new THREE.BufferGeometry();
+    this._pos = new Float32Array(TRAIL_MAX_PTS * 2 * 3);
+    this._alpha = new Float32Array(TRAIL_MAX_PTS * 2);
+    const idx = [];
+    for (let i = 0; i < TRAIL_MAX_PTS - 1; i++) {
+      const a = i * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    geo.setIndex(idx);
+    geo.setAttribute('position', new THREE.BufferAttribute(this._pos, 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('aAlpha', new THREE.BufferAttribute(this._alpha, 1).setUsage(THREE.DynamicDrawUsage));
+    geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uColor: { value: new THREE.Color(color) } },
+      vertexShader: `
+        attribute float aAlpha; varying float vA;
+        void main(){ vA = aAlpha; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `
+        uniform vec3 uColor; varying float vA;
+        void main(){ gl_FragColor = vec4(uColor, vA);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 3;
+    scene.add(this.mesh);
+    this._last = null;
+  }
+  // Drop a history point at the missile's tail (called per frame;
+  // internally spaced so the strip stays smooth at any speed).
+  push(x, y, z) {
+    if (this.finished) return;
+    const l = this._last;
+    if (l) {
+      const dx = x - l.x, dy = y - l.y, dz = z - l.z;
+      if (dx * dx + dy * dy + dz * dz < 36) return; // < 6 m since last point
+    }
+    const pt = { x, y, z, t: this.t };
+    this.pts.push(pt);
+    this._last = pt;
+    if (this.pts.length > TRAIL_MAX_PTS) this.pts.shift();
+  }
+  finish() { this.finished = true; }
+  update(dt, camera) {
+    this.t += dt;
+    while (this.pts.length && this.t - this.pts[0].t > this.life) this.pts.shift();
+    const n = this.pts.length;
+    if (n < 2) {
+      this.mesh.geometry.setDrawRange(0, 0);
+      if (this.finished) this._dispose();
+      return;
+    }
+    const cam = camera ? camera.position : { x: 0, y: 0, z: 0 };
+    for (let i = 0; i < n; i++) {
+      const p = this.pts[i];
+      const q = this.pts[Math.min(n - 1, i + 1)];
+      const r = this.pts[Math.max(0, i - 1)];
+      // Path direction at this point, view direction to the camera;
+      // ribbon offset is perpendicular to both (camera-facing strip).
+      let dx = q.x - r.x, dy = q.y - r.y, dz = q.z - r.z;
+      const dl = Math.hypot(dx, dy, dz) || 1; dx /= dl; dy /= dl; dz /= dl;
+      let vx = cam.x - p.x, vy = cam.y - p.y, vz = cam.z - p.z;
+      const vl = Math.hypot(vx, vy, vz) || 1; vx /= vl; vy /= vl; vz /= vl;
+      let ox = dy * vz - dz * vy, oy = dz * vx - dx * vz, oz = dx * vy - dy * vx;
+      const ol = Math.hypot(ox, oy, oz) || 1; ox /= ol; oy /= ol; oz /= ol;
+      const ageF = Math.min(1, (this.t - p.t) / this.life);
+      // Young smoke is a tight bright core at the nozzle; old smoke
+      // has expanded and thinned. Width and alpha are pure functions
+      // of age, so the column is continuous at every point.
+      const w = this.width * (0.35 + ageF * 1.9);
+      const a = this.opacity * Math.pow(1 - ageF, 1.4);
+      const j = i * 6;
+      this._pos[j] = p.x - ox * w; this._pos[j + 1] = p.y - oy * w; this._pos[j + 2] = p.z - oz * w;
+      this._pos[j + 3] = p.x + ox * w; this._pos[j + 4] = p.y + oy * w; this._pos[j + 5] = p.z + oz * w;
+      this._alpha[i * 2] = a; this._alpha[i * 2 + 1] = a;
+    }
+    this.mesh.geometry.setDrawRange(0, (n - 1) * 6);
+    this.mesh.geometry.attributes.position.needsUpdate = true;
+    this.mesh.geometry.attributes.aAlpha.needsUpdate = true;
+  }
+  _dispose() {
+    if (this.dead) return;
+    this.dead = true;
+    this.scene.remove(this.mesh);
+    this.mesh.geometry.dispose();
+    this.mesh.material.dispose();
+  }
+}
+
 export class VFX {
   constructor(scene) {
     this.scene = scene;
@@ -272,6 +383,16 @@ export class VFX {
     this.boomLight = new THREE.PointLight(0xff8c2e, 0, 900);
     scene.add(this.boomLight);
     this.shake = 0;
+    this.trails = []; // v1.9.13: live TrailRibbons (missile smoke), updated in update()
+  }
+  // v1.9.13: create a continuous smoke-trail ribbon (see TrailRibbon).
+  // The caller pushes tail points while its missile flies and calls
+  // finish() when the missile dies; the ribbon then fades on its own
+  // clock inside VFX.update and disposes itself. No pool cost.
+  makeTrail(opts) {
+    const tr = new TrailRibbon(this.scene, opts);
+    this.trails.push(tr);
+    return tr;
   }
   // v1.9.1: one batched-sprite material. `map` is the atlas texture
   // for the batch (fire / smoke / soft), `blending` the composite
@@ -287,7 +408,8 @@ export class VFX {
     // the game shows the "Failed to start" overlay mid-round when
     // the scene fog flips linear -> FogExp2 (three.module.js:27531).
     // The value is overwritten from the scene fog on every program
-    // switch; 0.0025 matches the underwater murk density (v1.8.0).
+    // switch; 0.0012 matches the underwater murk density (v1.9.13,
+    // sea.js MURK_DENSITY) so particles fog like hulls.
     const uniforms = {
       map: { value: map },
       uScale: { value: 1 },
@@ -295,7 +417,7 @@ export class VFX {
     if (fog) {
       uniforms.fogColor = { value: new THREE.Color(0x9fc3d8) };
       uniforms.fogNear = { value: 800 }; uniforms.fogFar = { value: 6000 };
-      uniforms.fogDensity = { value: 0.0025 };
+      uniforms.fogDensity = { value: 0.0012 };
     }
     return new THREE.ShaderMaterial({
       uniforms,
@@ -450,6 +572,14 @@ export class VFX {
       s.sp.scale.x *= k; s.sp.scale.y *= k;
     }
     this._writeSpriteBatch();
+    // v1.9.13: trail ribbons age/fade on the VFX clock so a dead
+    // missile's smoke column dissipates physically instead of
+    // vanishing with the missile object.
+    for (let i = this.trails.length - 1; i >= 0; i--) {
+      const tr = this.trails[i];
+      tr.update(dt, this._camera);
+      if (tr.dead) this.trails.splice(i, 1);
+    }
     this.boomLight.intensity = Math.max(0, this.boomLight.intensity - dt * 18);
     this.shake *= Math.pow(0.02, dt);
   }
@@ -583,7 +713,7 @@ export class VFX {
   // v1.7.7: hit flashes are priority — a hit the player watches must
   // always render, even under pool pressure (the reserve exists for
   // combat feedback, and a hit is the smallest unit of it).
-  hitFX(x, y, z, dmg, szF, magHit) {
+  hitFX(x, y, z, dmg, szF, magHit, vel) { // v1.9.13 E: vel = struck ship velocity
     const fbSize = Math.max((6 + dmg * 0.35) * szF, magHit ? 10 * szF : 0);
     // v1.9.1: hit flashes are 'fire' (additive fireTex) and their
     // growth is capped — the old grow 3/6 ballooned a 158 m flash
@@ -600,7 +730,8 @@ export class VFX {
     // it grows 79 -> ~115 m: a real puff, not a ball. Pre-existing
     // defect, not a v1.7.5 regression — the v1.7.5 smoke state is what
     // exposed it, by making the honest number visible in the roster.
-    this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 0.15, 0x141414, 0.55, false, 'smoke');
+    const _hsm = this.spawnSprite(x, y, z, 2.5, 10 * szF, 10 * szF, 0.15, 0x141414, 0.55, false, 'smoke');
+    if (vel) { _hsm.vx = vel.x * 0.8; _hsm.vy = 1.5 + vel.y * 0.5; _hsm.vz = vel.z * 0.8; } // v1.9.13 E: puff rides the struck ship, trails gently (was world-fixed)
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 6 + Math.min(8, dmg * 0.4);
     // v1.6.0 mass discipline (27 Nov): a bomb hit on a 120,000 t ship
@@ -645,6 +776,38 @@ export class VFX {
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 7;
     this.shake = Math.min(18, this.shake + 4);
+  }
+  // v1.9.13 (Workstream B): VLS launch plume at a battleship missile
+  // pod — venting gas + flame + a rising smoke column, anchored at
+  // the cell the missile actually leaves. A real VLS launch is mostly
+  // WHITE/GREY vented gas billowing sideways out of the cell and
+  // rolling across the deck, with a brief orange flame core as the
+  // motor clears the tube — not a fireball. Pool-guarded like the
+  // other v1.5+ emitters; ~8 sprites + 18 particles per launch,
+  // 4 launches per 90 s volley, so the busy-round pool cost is noise.
+  launchPlume(x, y, z) {
+    if (this.liveParticles() >= 1200 || this.liveSprites() >= 300) return;
+    // Flame core in the cell mouth as the motor lights.
+    this.spawnSprite(x, y + 2, z, 0.45, 13, 16, 1.2, 0xffa040, 0.95, false, 'fire');
+    this.spawnSprite(x, y + 3, z, 0.3, 7, 9, 1.0, 0xfff2c0, 1, false, 'fire');
+    // Vented gas: billows sideways and rolls outward across the deck.
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + Math.random() * 0.6;
+      const s = this.spawnSprite(x + Math.cos(a) * 3, y + 1.5, z + Math.sin(a) * 3,
+        2.6 + Math.random(), 11, 8, 0.55, 0xcfd6da, 0.5, false, 'smoke');
+      s.vx = Math.cos(a) * (7 + Math.random() * 5);
+      s.vz = Math.sin(a) * (7 + Math.random() * 5);
+      s.vy = 2.5 + Math.random() * 2;
+    }
+    // Rising column the missile climbs out of, lingering after it goes.
+    const col = this.spawnSprite(x, y + 6, z, 3.4, 12, 18, 0.4, 0xb9c0c6, 0.45, false, 'smoke');
+    col.vy = 7;
+    const col2 = this.spawnSprite(x, y + 12, z, 2.8, 9, 14, 0.45, 0xd8dde2, 0.4, false, 'smoke');
+    col2.vy = 9;
+    // Hot debris/sparks kicked out of the cell.
+    this.burst(x, y + 2, z, 18, [1, 0.75, 0.4], 9, 10);
+    this.boomLight.position.set(x, y + 4, z);
+    this.boomLight.intensity = Math.max(this.boomLight.intensity, 5);
   }
   splash(x, y, z, speed) {
     // Velocity-scaled impact splash: plume height and count grow with |vy|.

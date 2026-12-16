@@ -79,7 +79,7 @@
 // cluster), so the pass re-tests every candidate pair from its pushed
 // positions until a full pass finds zero overlaps (cap 6).
 import * as THREE from 'three';
-import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1912';
+import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1913';
 
 export const CARRIER_BEAM = 70;   // hull beam, m (matches the sea-wake beam in game.js)
 export const CARRIER_MASS = PHYSICS.MASS; // v1.4.0 mass (audit F16):
@@ -94,7 +94,7 @@ const IMPACT_COOLDOWN = 1.5;      // s per pair between impact hits (Hurricane)
 const GRIND_INTERVAL = 1.0;       // s per pair between grind ticks
 const GENTLE_CLOSING = 1.5;       // m/s — below this, contact is a nudge: separate, no damage (Hurricane v10.3)
 const GRAZE_DEPTH = 0.5;          // m — shallower overlap is a brush-past: no damage (Hurricane v10.5)
-const CATASTROPHIC_CLOSING = 26;  // m/s — at/above this, a hit breaks the carrier up (v1.9.12: 20 -> 26, Nicholas's reduce-fragmentation direction; impact damage at 26 m/s is already ~409, a third of the hull — below that she is wrecked and falls/sinks whole, above it the structure fails outright)
+const CATASTROPHIC_CLOSING = 29;  // m/s — at/above this, a hit breaks the carrier up (v1.9.12: 20 -> 26, Nicholas's reduce-fragmentation direction; v1.9.13: 26 -> 29 with the stronger girder — impact damage at 29 m/s is ~508, over a third of the hull; below that she is wrecked and falls/sinks whole, above it — head-on class, measured closing ~31.8 — the structure fails outright)
 const AVOID_WINDOW = 30;      // s of game time a carrier steers clear after a collision (NEW-1 fix)
 const PIECE_HALF_BEAM = 42;   // bare-hull half-beam (STL stations peak
   // at 42 m mid-body) — the FALLBACK for pieces without segment bounds,
@@ -190,6 +190,7 @@ function carrierBody(c) {
     // shove the wreck through the seabed. Live/sinking/falling carriers
     // keep the real inverse mass.
     vel: effVel(c), invMass: c.state === 'rested' ? 0 : 1 / CARRIER_MASS, alive: c.alive, state: c.state,
+    mass: CARRIER_MASS, // real mass, for rested-rested separation weights
     circles: hullCircles(c),
   };
 }
@@ -920,10 +921,26 @@ function carrierImpactResponse(c, o, closing, depth) {
 // is never capped. The allowance is per checkCarrierCollisions call
 // (one substep); a fresh call gets a fresh allowance.
 const PUSH_CAP_PIECE = 3; // metres per body per substep call
-function cappedPush(allow, body, want) {
+// v1.9.13 solidity follow-up: rested wrecks still move kinematically
+// (down-slope rest slide <= 5 m/s, settle-attitude rotation, heading
+// steer — carrier.js _settleRestAttitude), but a rested-rested pair had
+// invSum = 0 and took NO positional correction, so a sliding/settling
+// wreck crept into its neighbour and the interpenetration froze at
+// rest (mesh-level probe v1913-solidity-mesh: thousands of intersecting
+// triangles between rested pieces, growing between snapshots). Rested
+// is immovable against IMPACTS (a sinking ship takes the whole push);
+// it is not a licence to interpenetrate. A rested-rested overlap now
+// separates horizontally, split by real inverse mass, capped per
+// substep call so the correction is a creep (0.35 m/call at dt<=0.05
+// is up to 7 m/s — faster than the 5 m/s rest slide that feeds it, so
+// overlap cannot grow; a pre-existing deep overlap clears over
+// seconds, never a teleport). Stacks are exempt (see pair detection).
+const PUSH_CAP_RESTED = 0.35; // metres per body per substep call, rested-rested (shallow)
+const PUSH_CAP_RESTED_DEEP = 1.5; // deep rested overlap clears faster (depth-scaled, below)
+function cappedPush(allow, body, want, cap = PUSH_CAP_PIECE) {
   if (!allow) return want;
   const used = allow.get(body.ref) || 0;
-  const room = Math.max(0, PUSH_CAP_PIECE - used);
+  const room = Math.max(0, cap - used);
   const d = Math.min(Math.abs(want), room) * Math.sign(want);
   if (d !== 0) allow.set(body.ref, used + Math.abs(d));
   return d;
@@ -961,10 +978,16 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
   const isNewborn = (b) => b.kind === 'piece' && b.ref && typeof b.ref.bornT === 'number' && (G.time - b.ref.bornT) <= 0.5;
   const bornA = isNewborn(A), bornB = isNewborn(B);
   const soloA = bornA && !bornB, soloB = bornB && !bornA;
+  const bothRested = A.state === 'rested' && B.state === 'rested';
   // Per-body cap allowance: a newborn's own push is uncapped (its first
   // rendered frame is the corrected position); the other body keeps the cap.
-  const allowA = bornA ? null : allow;
-  const allowB = bornB ? null : allow;
+  // Rested-rested pairs always take the capped creep (allowance map is
+  // shared across relaxation iterations, so the cap is per substep call).
+  const allowA = bornA ? null : (bothRested ? pushAllow : allow);
+  const allowB = bornB ? null : (bothRested ? pushAllow : allow);
+  const pushCap = bothRested
+    ? Math.max(PUSH_CAP_RESTED, Math.min(PUSH_CAP_RESTED_DEEP, hit.depth * 0.1))
+    : PUSH_CAP_PIECE;
   // Share override: exactly one newborn takes the whole correction, so the
   // older body does not move at all; otherwise the usual inverse-mass split.
   // v1.7.2 (render-crash fix, 1 Dec): a rested wreck is IMMOVABLE
@@ -978,8 +1001,15 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
   // two immovable bodies take no correction — neither can move, and a
   // rested wreck must never be shoved through the seabed. The newborn
   // override above is untouched (a newborn is never rested).
-  const wA = soloA ? 1 : soloB ? 0 : (invSum > 0 ? A.invMass / invSum : 0);
-  const wB = soloB ? 1 : soloA ? 0 : (invSum > 0 ? B.invMass / invSum : 0);
+  // Rested-rested (invSum = 0): split by REAL inverse mass instead of
+  // zero — see PUSH_CAP_RESTED. The NaN guard stays: weights are finite
+  // by construction (mass > 0 on every body).
+  const restInvA = bothRested ? 1 / (A.mass || CARRIER_MASS) : 0;
+  const restInvB = bothRested ? 1 / (B.mass || CARRIER_MASS) : 0;
+  const wA = soloA ? 1 : soloB ? 0 : (invSum > 0 ? A.invMass / invSum
+    : (bothRested ? restInvA / (restInvA + restInvB) : 0));
+  const wB = soloB ? 1 : soloA ? 0 : (invSum > 0 ? B.invMass / invSum
+    : (bothRested ? restInvB / (restInvA + restInvB) : 0));
 
   // --- positional separation, always applied, even for a gentle nudge,
   // so bodies never stay interpenetrated. Split by inverse mass; a body
@@ -1009,19 +1039,19 @@ function resolvePiecePair(G, ctx, A, B, hit, closing, dt = 0.05, pushAllow = nul
       // v1.6.7: shares use wA/wB (newborn takes the whole correction).
       const shareA = aCan ? (bCan ? wA : 1) : 0;
       const shareB = bCan ? (aCan ? wB : 1) : 0;
-      if (shareA) pushBodyY(A, cappedPush(allowA, A, -dir * hit.depth * shareA));
-      if (shareB) pushBodyY(B, cappedPush(allowB, B, dir * hit.depth * shareB));
+      if (shareA) pushBodyY(A, cappedPush(allowA, A, -dir * hit.depth * shareA, pushCap));
+      if (shareB) pushBodyY(B, cappedPush(allowB, B, dir * hit.depth * shareB, pushCap));
     } else {
       // Neither can move vertically (sinking pieces, carriers): fall
       // back to a horizontal shove along the line of centres.
       const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
-      pushBodyXZ(A, -nx, -nz, cappedPush(allowA, A, hit.depth * wA));
-      pushBodyXZ(B, nx, nz, cappedPush(allowB, B, hit.depth * wB));
+      pushBodyXZ(A, -nx, -nz, cappedPush(allowA, A, hit.depth * wA, pushCap));
+      pushBodyXZ(B, nx, nz, cappedPush(allowB, B, hit.depth * wB, pushCap));
     }
   } else {
-    pushBodyXZ(A, -hit.nx, -hit.nz, cappedPush(allowA, A, hit.depth * wA));
-    pushBodyXZ(B, hit.nx, hit.nz, cappedPush(allowB, B, hit.depth * wB));
+    pushBodyXZ(A, -hit.nx, -hit.nz, cappedPush(allowA, A, hit.depth * wA, pushCap));
+    pushBodyXZ(B, hit.nx, hit.nz, cappedPush(allowB, B, hit.depth * wB, pushCap));
   }
 
   // --- velocity deflection, only for an approaching pair (a separating
@@ -1263,8 +1293,16 @@ export function checkCarrierCollisions(G, ctx, dt) {
       // wreck is never shoved through the seabed. Two live carriers
       // have equal invMass, so the split is exactly 50/50 as before.
       const invSumAB = bodyA.invMass + bodyB.invMass;
-      const pushA = invSumAB > 0 ? hit.depth * (bodyA.invMass / invSumAB) : 0;
-      const pushB = invSumAB > 0 ? hit.depth * (bodyB.invMass / invSumAB) : 0;
+      // v1.9.13 solidity follow-up: two rested whole wrecks (invSumAB
+      // = 0) separate by real inverse mass, capped creep per substep
+      // (PUSH_CAP_RESTED) — rest slide/settle must not creep one wreck
+      // into another and freeze there. The stack gate above already
+      // exempted a genuine stack; this is real interpenetration only.
+      const restSplit = invSumAB === 0;
+      const wgtA = restSplit ? (1 / bodyA.mass) / (1 / bodyA.mass + 1 / bodyB.mass) : 0;
+      const sepDepth = restSplit ? Math.min(hit.depth, Math.max(PUSH_CAP_RESTED, Math.min(PUSH_CAP_RESTED_DEEP, hit.depth * 0.1))) : hit.depth;
+      const pushA = invSumAB > 0 ? hit.depth * (bodyA.invMass / invSumAB) : sepDepth * wgtA;
+      const pushB = invSumAB > 0 ? hit.depth * (bodyB.invMass / invSumAB) : sepDepth * (1 - wgtA);
       a.x -= hit.nx * pushA; a.z -= hit.nz * pushA;
       b.x += hit.nx * pushB; b.z += hit.nz * pushB;
       a.group.position.x = a.x; a.group.position.z = a.z;
@@ -1484,7 +1522,20 @@ export function checkCarrierCollisions(G, ctx, dt) {
           if (g < visGap) { visGap = g; visTop = top; }
         }
         let hit;
-        if (bPts.length === 0) {
+        if ((A.state === 'rested' || A.state === 'floating') && (B.state === 'rested' || B.state === 'floating')) {
+          // v1.9.13 solidity follow-up: two rested/floating wrecks are
+          // not landing on each other — the visGap>1 skip below (written
+          // for a body falling/sinking above another) must not bypass
+          // a side interpenetration between rested neighbours on a
+          // slope, and the resolver now separates rested-rested pairs
+          // (PUSH_CAP_RESTED). A genuine stack is exempt: one body
+          // supported by the other, or visually resting on it
+          // (gap >= -0.5 m with the upper origin above the top), is a
+          // rest, not a collision — never shove it sideways off.
+          if (A.ref._supportRef === B.ref || B.ref._supportRef === A.ref) continue;
+          if (visTop !== null && visGap >= -0.5 && hi.y > visTop) continue;
+          hit = { nx: sat.nx, nz: sat.nz, depth: sat.depth };
+        } else if (bPts.length === 0) {
           // No visual bottom available for this body: fall back to
           // the pre-1.8.2 box decision (the old behaviour) rather
           // than skipping a contact we cannot measure.

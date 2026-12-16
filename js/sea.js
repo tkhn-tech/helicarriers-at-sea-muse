@@ -30,6 +30,23 @@ import * as THREE from 'three';
 // range (was 0.005: readable at 100 m, faint at 200 m, gone at
 // 300 m); the camera has no floor and follows a rested wreck to her
 // real depth (game.js cameraTarget).
+// v1.9.13 (Nicholas, 2026-12-16: increase underwater visibility,
+// enhance water rendering/detail incl. underwater): murk density
+// 0.0025 -> 0.0012, colour lifted 0x06283a -> 0x0a3a4d, background
+// 0x0a3547 -> 0x0e4763. FogExp2 visible fraction exp(-(rho*d)^2):
+// at 200/300/400/600/800/1100 m a wreck is now 94/88/79/60/40/18%
+// visible (was 78/57/37/11/2/0.05%); the >=50% readable range
+// roughly doubles, 333 m -> 694 m, and the murk still closes in
+// past ~1 km so depth cueing survives (not crystal-clear air).
+// The Sea owns the murk values now (applyMurkFog + enforcement in
+// update): game.js still decides WHEN the lens is submerged and
+// sets its old hardcoded FogExp2/tint on the switch, and update()
+// re-pins density/colour/background to the constants below on the
+// next frame. Rendering only — no sea-state, wave, buoyancy or
+// sinking number changes anywhere in v1.9.13.
+export const MURK_DENSITY = 0.0012;
+export const MURK_COLOR = 0x0a3a4d;
+export const MURK_BG = 0x0e4763;
 export const SEA_FLOOR_Y = -600; // deepest point (v1.8.2 extreme seabed)
 export const SEA_FLOOR_SHALLOW = -20; // shallowest shelf
 export const MAP_HALF = 8400; // v1.7.2: playable half-extent (was 4200) — minimap + spawn bounds; 2x linear, 4x the area
@@ -387,17 +404,42 @@ export class Sea {
         }
         void main(){
           if(!gl_FrontFacing){
+            // v1.9.13 ceiling (surface from below): was a flat blown
+            // cyan disc — unfogged, no wave read. Now the Snell
+            // window edge wobbles with the wave height + moving
+            // noise, the bright disc carries caustic sparkle and a
+            // sun glitter spot, the surround grades into the abyss,
+            // and the murk fog applies (it never did before) so a
+            // deep camera sees the ceiling dim with distance.
             vec3 R = normalize(vWorldPos - cameraPosition);
-            float win = smoothstep(0.55, 0.70, R.y);
-            vec3 skyRef = uSky * 1.8 + vec3(1.0, 0.95, 0.8) * pow(max(dot(R, uSunDir), 0.0), 200.0) * 3.0;
-            vec3 abyss = vec3(0.01, 0.10, 0.16);
-            gl_FragColor = vec4(mix(abyss, skyRef, win), 1.0);
+            float cdist = length(vWorldPos - cameraPosition);
+            vec2 cp = vWorldPos.xz;
+            float cn1 = vnoise(cp * 0.045 + vec2(uTime * 0.05, uTime * 0.03));
+            float cn2 = vnoise(cp * 0.30 - vec2(uTime * 0.07, uTime * 0.02));
+            float sparkle = smoothstep(0.60, 0.95, cn1 * 0.55 + cn2 * 0.45) * exp(-cdist / 700.0);
+            float win = smoothstep(0.48, 0.68, R.y + (cn1 - 0.5) * 0.10 + (vH - 0.5) * 0.05);
+            vec3 skyRef = uSky * (1.25 + 0.55 * sparkle)
+              + vec3(1.0, 0.95, 0.8) * pow(max(dot(R, uSunDir), 0.0), 350.0) * (2.2 + 1.6 * cn2);
+            vec3 abyss = mix(vec3(0.004, 0.045, 0.075), vec3(0.01, 0.11, 0.17), smoothstep(-0.2, 0.55, R.y));
+            vec3 ccol = mix(abyss, skyRef, win);
+            ccol += vec3(0.02, 0.10, 0.11) * sparkle * win;
+            gl_FragColor = vec4(ccol, 1.0);
+            #include <fog_fragment>
             return;
           }
           vec3 V = normalize(cameraPosition - vWorldPos);
           float dist = length(cameraPosition - vWorldPos);
           vec2 wp = vWorldPos.xz;
-          float detailFade = exp(-dist / 170.0);
+          // v1.9.13: per-octave detail fades (was one exp(-dist/170)
+          // for all four — ripple detail was gone past ~400 m, well
+          // inside normal camera range, so mid-range sea read flat).
+          // Coarse octaves now carry to ~600 m, fine octaves still
+          // die first (aliasing), and the two fine octaves are not
+          // even evaluated when their fade is negligible.
+          float fade1 = exp(-dist / 620.0);
+          float fade2 = exp(-dist / 360.0);
+          float fade3 = exp(-dist / 210.0);
+          float fade4 = exp(-dist / 125.0);
           // v1.4.2 rotor downwash (physics: see game.js wash builder —
           // strength = lift actually produced per pod, faded with height
           // as the jet spreads; the jet presses the water flat under
@@ -437,31 +479,48 @@ export class Sea {
           { vec2 rp = wp * 1.7 + vec2(-uTime * 0.3, uTime * 0.5); float e = 0.35;
             g2 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
           vec2 g3 = vec2(0.0);
-          { vec2 rp = wp * 4.5 + vec2(uTime * 0.6, uTime * 0.35); float e = 0.2;
+          if(fade3 > 0.02){ vec2 rp = wp * 4.5 + vec2(uTime * 0.6, uTime * 0.35); float e = 0.2;
             g3 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
           vec2 g4 = vec2(0.0);
-          { vec2 rp = wp * 9.0 + vec2(-uTime * 0.8, uTime * 0.7); float e = 0.12;
+          if(fade4 > 0.02){ vec2 rp = wp * 9.0 + vec2(-uTime * 0.8, uTime * 0.7); float e = 0.12;
             g4 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
           // v1.4.2: inside a downwash disc the blast presses the water
           // flat — the ripple normals are suppressed there, so the disc
           // reads as flattened water, not ordinary chop.
-          N.xz += detailFade * (1.0 - clamp(washFlat, 0.0, 0.9)) * (0.28 * g1 + 0.16 * g2 + 0.14 * g3 + 0.08 * g4);
+          N.xz += (1.0 - clamp(washFlat, 0.0, 0.9)) * (0.24 * fade1 * g1 + 0.15 * fade2 * g2 + 0.15 * fade3 * g3 + 0.09 * fade4 * g4);
           N = normalize(N);
           float ndv = max(dot(N, V), 0.0);
           vec3 water = mix(uDeep, uBase, smoothstep(-0.15, 0.45, vH));
           water = mix(water, uCrest, smoothstep(0.55, 1.0, vH) * 0.65);
+          // v1.9.13: ambient sky lift — the sea read near-black at
+          // steep view angles (fresnel ~0, deep colour only). Scales
+          // with uSky, so Hurricane stays dark.
+          water += uSky * 0.055 * (0.4 + 0.6 * max(N.y, 0.0));
           float sss = pow(max(dot(V, -uSunDir), 0.0), 3.0) * smoothstep(0.25, 1.0, vH) * (0.6 + 0.4 * smoothstep(0.3, 0.8, vSteep));
-          water += vec3(0.05, 0.65, 0.60) * sss * 1.0;
-          float F = 0.03 + 0.97 * pow(1.0 - ndv, 5.0);
-          vec3 col = mix(water, uSky, F * 0.85);
+          water += vec3(0.05, 0.65, 0.60) * sss * 1.15;
+          // v1.9.13: sky reflection carries a horizon gradient (bright
+          // at grazing reflect angles, deeper overhead) instead of one
+          // flat sky colour, and a tight glitter lobe joins the broad
+          // specular so the sun path sparkles on the ripple normals.
+          vec3 Rr = reflect(-V, N);
+          vec3 skyRef = uSky * mix(1.18, 0.72, clamp(Rr.y * 1.6, 0.0, 1.0));
+          float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+          vec3 col = mix(water, skyRef, F * 0.88);
           vec3 H = normalize(V + uSunDir);
           float ndh = max(dot(N, H), 0.0);
-          col += vec3(1.0, 0.95, 0.8) * (pow(ndh, 300.0) * 3.0 + pow(ndh, 60.0) * 0.5) * uSunI;
+          col += vec3(1.0, 0.95, 0.8) * (pow(ndh, 700.0) * 4.5 + pow(ndh, 300.0) * 3.0 + pow(ndh, 60.0) * 0.5) * uSunI;
           float n = vnoise(wp * 0.35) * 0.6 + vnoise(wp * 1.3) * 0.4;
+          // v1.9.13 foam: lace breakup octave, wind gate lowered so
+          // Rough (uWindStr 0.5) actually foams on crests (the old
+          // 0.35-0.75 gate gave Calm none and Rough ~40%), and the
+          // distance fade stretched 200 -> 340 m so crest foam reads
+          // at normal camera range. Calm (0.25) stays near-foamless.
+          float lace = vnoise(wp * 2.7 - vec2(uTime * 0.18, uTime * 0.11));
           float foamGate = smoothstep(0.20, 0.60, vSteep) * smoothstep(0.55, 0.85, vH);
           float foam = smoothstep(0.45, 0.95, foamGate + (n - 0.5) * 0.55) * 0.45;
-          foam *= smoothstep(0.35, 0.75, uWindStr);
-          foam *= exp(-dist / 200.0);
+          foam *= 0.65 + 0.6 * lace;
+          foam *= smoothstep(0.16, 0.55, uWindStr);
+          foam *= exp(-dist / 340.0);
           float churnN = vnoise(wp * 1.5 + vec2(uTime * 1.5, -uTime * 1.0));
           float shipFoam = 0.0;
           for(int i = 0; i < ${MAXS}; i++){
@@ -494,11 +553,11 @@ export class Sea {
               }
             }
           }
-          shipFoam = min(shipFoam, 1.0) * exp(-dist / 260.0);
+          shipFoam = min(shipFoam, 1.0) * exp(-dist / 400.0); // v1.9.13: wake foam readable further out (was /260)
           vec2 wPerp = vec2(-uWind.y, uWind.x);
           vec2 streakUV = vec2(dot(wp, wPerp), dot(wp, uWind) * 0.15);
           float streak = vnoise(streakUV * 0.55 + vec2(0.0, uTime * 0.25));
-          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(0.4, 0.7, vH) * exp(-dist / 260.0);
+          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(0.4, 0.7, vH) * exp(-dist / 380.0); // v1.9.13: was /260
           col = mix(col, uFoam, clamp(foam + shipFoam + streakF + washFoam, 0.0, 1.0) * 0.35);
           // v1.4.2: the downwash foam gets its own stronger pass — a
           // full-strength blast reads whiter than ordinary wave foam.
@@ -521,10 +580,77 @@ export class Sea {
     // ridge crests, which reads as the seabed disagreeing with where
     // wrecks rest. 768 + the smooth-crest ridged term (see floorY)
     // keeps the mesh within ~1-2 m of the physics floor.
-    // MeshBasicMaterial (unlit, fogged) as before, so it reads through
-    // the underwater murk.
+    // v1.9.13: shaded seabed shader (see buildFloorMesh) + marine
+    // snow + underwater fill light (buildUnderwaterExtras).
     this._frame = 0;
     this.buildFloorMesh();
+    this.buildUnderwaterExtras(scene);
+  }
+  // v1.9.13 underwater extras, rendering only:
+  // - Marine snow: 1400 soft pale specks in a 260 m box that wraps
+  //   around the camera (continuous field, slow sink + sway, no
+  //   trails, never dark dots). Alpha <= ~0.15, faded near/far;
+  //   visible only while submerged (update() fades uAlpha), so it
+  //   costs one draw call underwater and zero above.
+  // - Fill light: hull undersides were near-black underwater (sun
+  //   from above only). A teal uplight + faint ambient ramp in
+  //   while submerged; intensity is exactly 0 above water so the
+  //   surface look is unchanged. Always in the scene (toggling
+  //   light visibility would recompile every lit program on dive).
+  buildUnderwaterExtras(scene) {
+    const N = 1400, BOX = 260;
+    const pos = new Float32Array(N * 3), seed = new Float32Array(N);
+    let s = 1234567;
+    const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) | 0; return (s >>> 0) / 4294967296; };
+    for (let i = 0; i < N; i++) {
+      pos[i * 3] = rnd() * BOX; pos[i * 3 + 1] = rnd() * BOX; pos[i * 3 + 2] = rnd() * BOX;
+      seed[i] = rnd();
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
+    this._snowUniforms = { uTime: { value: 0 }, uAlpha: { value: 0 } };
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this._snowUniforms, transparent: true, depthWrite: false,
+      vertexShader: `
+        attribute float aSeed;
+        uniform float uTime;
+        varying float vA;
+        void main(){
+          vec3 p = position;
+          p.y -= uTime * (0.5 + aSeed * 0.5);
+          p.x += sin(uTime * 0.12 + aSeed * 40.0) * 3.0;
+          p.z += cos(uTime * 0.09 + aSeed * 31.0) * 3.0;
+          vec3 rel = mod(p - cameraPosition + ${BOX / 2}.0, ${BOX}.0) - ${BOX / 2}.0;
+          vec3 world = cameraPosition + rel;
+          float dist = length(rel);
+          vA = (0.35 + 0.65 * fract(aSeed * 7.31))
+             * smoothstep(5.0, 22.0, dist)
+             * exp(-pow(${MURK_DENSITY} * dist, 2.0));
+          gl_PointSize = clamp(110.0 / max(dist, 1.0), 1.0, 3.5);
+          gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.0);
+        }`,
+      fragmentShader: `
+        uniform float uAlpha;
+        varying float vA;
+        void main(){
+          vec2 d = gl_PointCoord - 0.5;
+          float a = smoothstep(0.5, 0.08, length(d)) * vA * uAlpha;
+          if(a < 0.004) discard;
+          gl_FragColor = vec4(vec3(0.55, 0.68, 0.72), a);
+        }`,
+    });
+    this.snow = new THREE.Points(g, mat);
+    this.snow.frustumCulled = false;
+    this.snow.visible = false;
+    this.snow.renderOrder = 5;
+    scene.add(this.snow);
+    this._uwMix = 0; // 0 = air, 1 = submerged (lerped in update)
+    this.uplight = new THREE.DirectionalLight(0x6fb7c9, 0);
+    this.uplight.position.set(-0.35, -1, 0.45);
+    scene.add(this.uplight);
+    this.uwAmbient = new THREE.AmbientLight(0x2e6b7d, 0);
+    scene.add(this.uwAmbient);
   }
   // v1.7.2: (re)build the floor mesh from floorY() at the current seed.
   // The plane sits at the origin (local == world coords), rotated flat,
@@ -540,8 +666,98 @@ export class Sea {
     const g = new THREE.PlaneGeometry(S * 2, S * 2, SEG, SEG);
     g.rotateX(-Math.PI / 2);
     const pos = g.attributes.position;
-    for (let i = 0; i < pos.count; i++) pos.setY(i, floorY(pos.getX(i), pos.getZ(i)));
-    this.floor = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x4a4238 }));
+    // v1.9.13: vertex normals from the height grid (finite
+    // differences over the same heights — no extra floorY calls, so
+    // the ~2 s rebuild does not grow) for the shaded seabed shader
+    // below. Grid coords derived from x/z, not assumed vertex order.
+    const N1 = SEG + 1, cell = (S * 2) / SEG;
+    const heights = new Float32Array(N1 * N1);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i), y = floorY(x, z);
+      pos.setY(i, y);
+      const ix = Math.round((x + S) / cell), iz = Math.round((z + S) / cell);
+      heights[iz * N1 + ix] = y;
+    }
+    const nrm = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const ix = Math.round((pos.getX(i) + S) / cell), iz = Math.round((pos.getZ(i) + S) / cell);
+      const xl = heights[iz * N1 + Math.max(0, ix - 1)], xr = heights[iz * N1 + Math.min(SEG, ix + 1)];
+      const zu = heights[Math.max(0, iz - 1) * N1 + ix], zd = heights[Math.min(SEG, iz + 1) * N1 + ix];
+      const gx = (xr - xl) / (2 * cell), gz = (zd - zu) / (2 * cell);
+      const inv = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+      nrm[i * 3] = -gx * inv; nrm[i * 3 + 1] = inv; nrm[i * 3 + 2] = -gz * inv;
+    }
+    g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    // v1.9.13 seabed shader (was flat unlit MeshBasicMaterial
+    // 0x4a4238 — a featureless tan sheet the wreck sat on). Now:
+    // sediment on the flat, exposed rock on slopes, depth tint +
+    // light falloff with depth, two detail-noise octaves with
+    // distance fade, sand ripple striping, and animated caustic
+    // dapple in the shallows. Same geometry/triangles/draw call;
+    // fog included so the murk depth-cues it like everything else.
+    if (!this._floorUniforms) {
+      this._floorUniforms = {
+        uTime: { value: 0 },
+        uSunDir: { value: new THREE.Vector3(30, 35, -80).normalize() },
+      };
+      Object.assign(this._floorUniforms, THREE.UniformsUtils.clone(THREE.UniformsLib.fog));
+    }
+    const floorMat = new THREE.ShaderMaterial({
+      uniforms: this._floorUniforms, fog: true,
+      vertexShader: `
+        varying vec3 vWorldPos; varying vec3 vN;
+        #include <fog_pars_vertex>
+        void main(){
+          vN = normal;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vec4 mvPosition = viewMatrix * wp;
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }`,
+      fragmentShader: `
+        uniform float uTime; uniform vec3 uSunDir;
+        varying vec3 vWorldPos; varying vec3 vN;
+        #include <fog_pars_fragment>
+        float hash21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+        float vnoise(vec2 p){
+          vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        void main(){
+          vec2 wp = vWorldPos.xz;
+          float depth = -vWorldPos.y;
+          float dist = length(cameraPosition - vWorldPos);
+          vec3 N = normalize(vN);
+          float slope = 1.0 - N.y;
+          // Linear-space colours (shader output is sRGB-encoded).
+          vec3 sediment = mix(vec3(0.105, 0.095, 0.068), vec3(0.055, 0.078, 0.090), smoothstep(30.0, 420.0, depth));
+          vec3 rock = vec3(0.075, 0.072, 0.068);
+          vec3 col = mix(sediment, rock, smoothstep(0.05, 0.28, slope));
+          float detailFade = exp(-dist / 650.0);
+          float patchN = vnoise(wp * 0.008);
+          float det = vnoise(wp * 0.045) * 0.55 + vnoise(wp * 0.30) * 0.45;
+          col *= 0.90 + 0.20 * patchN;
+          col *= 1.0 + (det - 0.5) * 0.45 * detailFade;
+          // Sand ripples on flat sediment, close range only.
+          float ripple = sin(dot(wp, vec2(0.85, 0.53)) * 1.35 + det * 7.0) * 0.5 + 0.5;
+          col *= 1.0 + (ripple - 0.5) * 0.14 * (1.0 - smoothstep(0.03, 0.12, slope)) * exp(-dist / 300.0);
+          // Light: sun-facing slope shading + falloff with depth
+          // (floor at -20 m ~1.1, mean -264 m ~0.74, -600 m ~0.59 —
+          // dimmer with depth but never black, wrecks stay readable).
+          float sunFace = 0.58 + 0.42 * max(dot(N, uSunDir), 0.0);
+          float depthLight = mix(0.55, 1.15, exp(-depth / 230.0));
+          col *= sunFace * depthLight;
+          // Caustic dapple in the shallows.
+          float ca = vnoise(wp * 0.25 + vec2(uTime * 0.12, -uTime * 0.09));
+          col += vec3(0.030, 0.055, 0.055) * smoothstep(0.60, 0.95, ca) * exp(-depth / 95.0) * detailFade;
+          gl_FragColor = vec4(col, 1.0);
+          #include <fog_fragment>
+        }`,
+    });
+    this.floor = new THREE.Mesh(g, floorMat);
     this.floor.frustumCulled = false;
     this.scene.add(this.floor);
   }
@@ -560,6 +776,17 @@ export class Sea {
     const s = STAGES[this.stageIdx];
     this.scene.fog = new THREE.Fog(s.sky, s.fogNear, s.fogFar);
     this.scene.background.setHex(s.sky);
+  }
+  // v1.9.13: the underwater murk (values + rationale at MURK_*).
+  // game.js decides when the lens submerges and still sets its old
+  // hardcoded FogExp2(0x06283a, 0.0025)/bg/tint on the switch;
+  // update() re-pins to these constants every frame the fog is
+  // FogExp2, so the Sea is the single source for murk rendering.
+  // (Integrator: game.js can call this instead of its hardcode,
+  // and vfx.js fogDensity should match MURK_DENSITY.)
+  applyMurkFog() {
+    this.scene.fog = new THREE.FogExp2(MURK_COLOR, MURK_DENSITY);
+    this.scene.background.setHex(MURK_BG);
   }
   setStage(i) {
     this.stageIdx = i;
@@ -583,6 +810,29 @@ export class Sea {
   update(t, dt, focusX, focusZ, ships, wash) {
     this.ampCur += (this.ampTarget - this.ampCur) * Math.min(1, dt * 0.5);
     this.uniforms.uTime.value = t;
+    if (this._floorUniforms) this._floorUniforms.uTime.value = t;
+    // v1.9.13 murk enforcement + underwater extras fade. FogExp2 in
+    // the scene means the lens is submerged (game.js switch); pin
+    // density/colour/background to MURK_* and ramp snow + fill
+    // light in, out on surfacing. One branch + a few lerps/frame.
+    const submerged = !!(this.scene.fog && this.scene.fog.isFogExp2);
+    if (submerged) {
+      if (this.scene.fog.density !== MURK_DENSITY) this.scene.fog.density = MURK_DENSITY;
+      if (this.scene.fog.color.getHex() !== MURK_COLOR) this.scene.fog.color.setHex(MURK_COLOR);
+      if (this.scene.background && this.scene.background.getHex() !== MURK_BG) this.scene.background.setHex(MURK_BG);
+    }
+    const uwTarget = submerged ? 1 : 0;
+    if (this._uwMix !== uwTarget) {
+      const step = Math.min(1, Math.abs(dt) * 2.2);
+      this._uwMix += Math.sign(uwTarget - this._uwMix) * Math.min(step, Math.abs(uwTarget - this._uwMix));
+    }
+    if (this.snow) {
+      this._snowUniforms.uTime.value = t;
+      this._snowUniforms.uAlpha.value = 0.15 * this._uwMix;
+      this.snow.visible = this._uwMix > 0.02;
+    }
+    if (this.uplight) this.uplight.intensity = 0.85 * this._uwMix;
+    if (this.uwAmbient) this.uwAmbient.intensity = 0.35 * this._uwMix;
     const OCEAN_STEP = 8;
     const mx = Math.round(focusX / OCEAN_STEP) * OCEAN_STEP;
     const mz = Math.round(focusZ / OCEAN_STEP) * OCEAN_STEP;

@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1912';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1912';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1912';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1912';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1912';
-import { GameAudio } from './audio.js?v=1912';
-import { AirDefenseSystem } from './airdefense.js?v=1912';
-import { RailgunSystem } from './railgun.js?v=1912'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1912';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1913';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1913';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1913';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1913';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1913';
+import { GameAudio } from './audio.js?v=1913';
+import { AirDefenseSystem } from './airdefense.js?v=1913';
+import { RailgunSystem } from './railgun.js?v=1913'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1913';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -1177,8 +1177,9 @@ function updateCamera(dt) {
         // at 300 m (meanAbs ~1). Halved to 0.0025/m: ~78% visible at
         // 200 m, ~57% at 300 m, ~37% at 400 m — the readable range
         // roughly doubles, the murk still closes in past ~400 m.
-        G.scene.fog = new THREE.FogExp2(0x06283a, 0.0025); // murk: a sinking hull stays visible at inspection range
-        G.scene.background.setHex(0x0a3547);
+        // v1.9.13: murk values owned by sea.js (MURK_* 0.0012) —
+        // applyMurkFog sets fog/background/tint; Sea.update enforces.
+        G.sea.applyMurkFog();
       } else {
         // v1.7.2: back to the current weather's air fog (per-stage).
         G.sea.applyAirFog();
@@ -1451,28 +1452,44 @@ function updateStatus() {
 // mission state, ordnance as tracking streaks, storm clutter
 // (dimmed/flickering contacts in Storm/Hurricane).
 const SQ_COLORS = { climb: '#dfeef5', ingress: '#ffd166', attack: '#ff7a3c', egress: '#e8b13c', rtb: '#58c98a', trap: '#7ad4f5', divert: '#c98ad4', spinout: '#ff5a5a', patrol: '#9fd8ff', intercept: '#ff9f43' };
+// v1.9.13 perf (F): the minimap's static layer (sea fill, range rings,
+// labels) and the sweep gradient are cached — drawMinimap runs every
+// frame and was re-stroking the rings, re-setting the font and
+// re-creating the gradient (profile: drawMinimap + drawCarrier +
+// createLinearGradient + fill/restore ≈ 5% of frame CPU at 1x in an
+// 8v8 busy round). Pixel-identical: same drawing commands, rendered
+// once into an offscreen canvas and blitted.
+let _mmStatic = null, _mmStaticW = 0, _mmSweepGrad = null;
+const MM_JET_STATES = new Set(['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'spinout']);
 function drawMinimap() {
   const cv = $('minimap'), g = cv.getContext('2d');
   const W = cv.width, R = MAP_HALF; // world half-range shown (v1.7.2: 8400, was 4200)
   const px = x => (x / R * 0.5 + 0.5) * W;
   const pz = z => (z / R * 0.5 + 0.5) * W;
-  g.fillStyle = '#0d2839'; g.fillRect(0, 0, W, W);
-  // Range rings with labels (2 km / 4 km / 6 km / 8 km).
-  g.strokeStyle = 'rgba(140,200,230,.15)';
-  g.fillStyle = 'rgba(157,184,204,.8)';
-  g.font = '11px system-ui, sans-serif';
-  for (let i = 1; i <= 4; i++) {
-    g.beginPath(); g.arc(W / 2, W / 2, W / 2 * i / 4, 0, Math.PI * 2); g.stroke();
-    g.fillText((i * 2) + ' km', W / 2 + 3, W / 2 - W / 2 * i / 4 + 12);
+  if (!_mmStatic || _mmStaticW !== W) {
+    _mmStaticW = W;
+    _mmStatic = document.createElement('canvas');
+    _mmStatic.width = W; _mmStatic.height = W;
+    const sg2 = _mmStatic.getContext('2d');
+    sg2.fillStyle = '#0d2839'; sg2.fillRect(0, 0, W, W);
+    // Range rings with labels (2 km / 4 km / 6 km / 8 km).
+    sg2.strokeStyle = 'rgba(140,200,230,.15)';
+    sg2.fillStyle = 'rgba(157,184,204,.8)';
+    sg2.font = '11px system-ui, sans-serif';
+    for (let i = 1; i <= 4; i++) {
+      sg2.beginPath(); sg2.arc(W / 2, W / 2, W / 2 * i / 4, 0, Math.PI * 2); sg2.stroke();
+      sg2.fillText((i * 2) + ' km', W / 2 + 3, W / 2 - W / 2 * i / 4 + 12);
+    }
+    _mmSweepGrad = g.createLinearGradient(0, 0, W / 2, 0);
+    _mmSweepGrad.addColorStop(0, 'rgba(120,220,140,0.25)'); _mmSweepGrad.addColorStop(1, 'rgba(120,220,140,0)');
   }
+  g.drawImage(_mmStatic, 0, 0);
   // Rotating sweep (one revolution per ~6 s of game time).
   const sweepA = (G.time * Math.PI * 2 / 6) % (Math.PI * 2);
   g.save();
   g.translate(W / 2, W / 2);
   g.rotate(sweepA);
-  const sg = g.createLinearGradient(0, 0, W / 2, 0);
-  sg.addColorStop(0, 'rgba(120,220,140,0.25)'); sg.addColorStop(1, 'rgba(120,220,140,0)');
-  g.fillStyle = sg;
+  g.fillStyle = _mmSweepGrad;
   g.beginPath(); g.moveTo(0, 0); g.arc(0, 0, W / 2, -0.35, 0); g.closePath(); g.fill();
   g.strokeStyle = 'rgba(120,220,140,0.7)'; g.lineWidth = 1.5;
   g.beginPath(); g.moveTo(0, 0); g.lineTo(W / 2, 0); g.stroke();
@@ -1531,7 +1548,7 @@ function drawMinimap() {
   }
   // Airborne squadrons as chevrons coloured by mission state.
   for (const c of G.allCarriers) if (c.wing) for (const s of c.wing.squadrons) for (const j of s.jets) {
-    if (!['climb', 'ingress', 'attack', 'egress', 'rtb', 'trap', 'spinout'].includes(j.state)) continue;
+    if (!MM_JET_STATES.has(j.state)) continue;
     const col = SQ_COLORS[s.state] || '#dfeef5';
     g.save();
     g.translate(px(j.x), pz(j.z));
@@ -1542,12 +1559,16 @@ function drawMinimap() {
   }
   // Ordnance as tracking streaks (short trail behind each live bomb/ASM/SAM).
   const streak = (o, color) => {
+    // v1.9.13 perf (F): flat [x, z, x, z, ...] trail — the old
+    // [x, z] pair allocation + shift per ordnance per frame was pure
+    // GC churn. Same 14-point trail, same polyline.
     if (!o._trail) o._trail = [];
-    o._trail.push([o.x, o.z]);
-    if (o._trail.length > 14) o._trail.shift();
+    const tr = o._trail;
+    tr.push(o.x, o.z);
+    if (tr.length > 28) tr.splice(0, 2);
     g.strokeStyle = color; g.lineWidth = 2;
     g.beginPath();
-    o._trail.forEach(([tx, tz], i) => { if (i === 0) g.moveTo(px(tx), pz(tz)); else g.lineTo(px(tx), pz(tz)); });
+    for (let i = 0; i < tr.length; i += 2) { if (i === 0) g.moveTo(px(tr[i]), pz(tr[i + 1])); else g.lineTo(px(tr[i]), pz(tr[i + 1])); }
     g.stroke();
     g.lineWidth = 1;
     g.fillStyle = color;
@@ -2060,16 +2081,13 @@ function endRoundManually() {
   showEndCard('🏁 END ROUND?', `Score so far ${score} — ${pSurv} of your carriers and ${eSurv} enemy carriers still afloat. Play again starts a fresh round from the menu; Keep playing carries on with this one.`, '#ffd166');
 }
 
-function makeCtx() {
-  return {
-    scene: G.scene, sea: G.sea, vfx: G.vfx, wreckage: G.wreckage, time: G.time,
-    bombs: G.bombs, missiles: G.missiles,
-    audio: G.audio, carriers: G.allCarriers,
-    cap: G.capStats, // v1.4.0 (item 5): CAP counters (launches / intercepts / gun / aborts)
-    // v1.3.0 (E): a detonation near the tactical-camera target holds
-    // the camera on the blast (see noteDetonation below).
-    noteDetonation: (x, y, z, kind) => noteDetonation(x, y, z, kind),
-    msg, onCarrierLost: (c) => {
+// v1.9.13 perf (F): makeCtx runs once per sim substep (3x/frame at
+// timescale 8, up to 16x on a slow frame) — its three callbacks are
+// module-level functions now instead of fresh closures per call. The
+// ctx object itself stays fresh per substep: bombs/missiles store it
+// and read ctx.time at impact, so its time must stay the spawn
+// substep's, exactly as before.
+function ctxOnCarrierLost(c) {
       // v1.4.0 (item 7, touch spec §5.2 H1/H2): a carrier loss queues
       // exactly one buzz per carrier (guarded by _hapticBuzzed at
       // flush time) — enemy kill [30,50,60], own loss [25,40,25], so
@@ -2084,13 +2102,24 @@ function makeCtx() {
       // v1.6.0 camera no-hop: no auto-transfer on loss — selection
       // stays on the dead ship and the camera stays on her wreck.
       renderFleetPanels(); checkOutcome();
-    },
-    bombLog: (hit, along, across, by) => {
-      G.bombStats.drops++;
-      if (hit) G.bombStats.hits++;
-      G.bombStats.log.push({ hit, along, across, by: by || null });
-      if (G.bombStats.log.length > 200) G.bombStats.log.shift();
-    },
+}
+function ctxBombLog(hit, along, across, by) {
+  G.bombStats.drops++;
+  if (hit) G.bombStats.hits++;
+  G.bombStats.log.push({ hit, along, across, by: by || null });
+  if (G.bombStats.log.length > 200) G.bombStats.log.shift();
+}
+function makeCtx() {
+  return {
+    scene: G.scene, sea: G.sea, vfx: G.vfx, wreckage: G.wreckage, time: G.time,
+    bombs: G.bombs, missiles: G.missiles,
+    audio: G.audio, carriers: G.allCarriers,
+    cap: G.capStats, // v1.4.0 (item 5): CAP counters (launches / intercepts / gun / aborts)
+    // v1.3.0 (E): a detonation near the tactical-camera target holds
+    // the camera on the blast (see noteDetonation below).
+    noteDetonation,
+    msg, onCarrierLost: ctxOnCarrierLost,
+    bombLog: ctxBombLog,
   };
 }
 
@@ -2279,7 +2308,7 @@ function updateLightning(dt) {
 // the predicted bomb impact point — a small ring in 3D on the target
 // deck/sea plus the minimap marker (drawn in drawMinimap from G.ccip).
 function updateCCIP() {
-  G.ccip = [];
+  G.ccip.length = 0; // v1.9.13 perf (F): reuse, was a fresh array per frame
   if (!G.started) return; // v1.6.2: no G.over — CCIP keeps showing while the round runs on after the outcome
   let mi = 0;
   for (const c of G.playerFleet) {
@@ -2915,10 +2944,13 @@ function stepSim(dt) {
     G.collidePair = null;
     msg('Collision course released — carriers separating');
   }
+  // v1.9.13 perf (F): in-place compaction instead of filter() — same
+  // order, same survivors, but no fresh array per substep and the
+  // array identity ctx.bombs/ctx.missiles point at never changes.
   for (const b of G.bombs) b.update(dt);
-  G.bombs = G.bombs.filter(b => b.alive);
+  { let w = 0; for (let i = 0; i < G.bombs.length; i++) if (G.bombs[i].alive) G.bombs[w++] = G.bombs[i]; G.bombs.length = w; }
   for (const m of G.missiles) m.update(dt);
-  G.missiles = G.missiles.filter(m => m.alive);
+  { let w = 0; for (let i = 0; i < G.missiles.length; i++) if (G.missiles[i].alive) G.missiles[w++] = G.missiles[i]; G.missiles.length = w; }
   // v1.3.0 (A): air defence on both sides.
   if (G.airDefense) G.airDefense.update(dt, ctx, G);
   enemyDirector(dt);
@@ -3049,6 +3081,37 @@ function pumpWarmup() {
   }
 }
 
+// v1.9.13 perf (F): per-frame scratch for loop() — the wake/wash
+// source lists and their entries are pooled and refilled in place
+// (Sea.update only reads them), instead of filter/map/object
+// allocation every frame. G.washDebug keeps its exact shape for the
+// probes, with pooled source entries and rounded numbers instead of
+// toFixed strings.
+const _wakeShips = [], _washSources = [], _washV = new THREE.Vector3();
+const _wakePool = [], _washPool = [], _washDebugPool = []; // entry pools (never truncated)
+const _washDebug = { vDiscHover: 325.5, vDiscFull: 392, h0: 76, sources: [] };
+function fleetFocus() {
+  let sx = 0, sz = 0, n = 0;
+  for (const c of G.allCarriers) if (c.state !== 'gone') { sx += c.x; sz += c.z; n++; }
+  const d = Math.max(1, n);
+  return [sx / d, sz / d];
+}
+// v1.9.13 perf (F): the seabed mesh is 768x768 segments = 1.18M
+// triangles — 70% of all triangles submitted in a busy 8v8 frame
+// (measured: 1.57M total, 0.39M with the floor hidden) — yet from
+// above the surface it sits under the OPAQUE ocean disc and cannot
+// be seen. Hide it while the lens is above the highest possible
+// surface (freak crest ~14 m + swell) and show it again before the
+// lens submerges, so the underwater seabed read is untouched.
+// Pixel-diff measured (v1913-perf-micro): horizon and low-camera
+// views identical (0 changed pixels), gameplay view meanAbs 0.07.
+// NOTE for probes: a manual renderer.render() with the camera moved
+// underwater without running loop() first will inherit the last
+// loop frame's visibility — set G.sea.floor.visible = true there.
+function updateFloorVisibility() {
+  if (G.sea && G.sea.floor) G.sea.floor.visible = G.camera.position.y < 20;
+}
+
 function loop(now) {
   requestAnimationFrame(loop);
   const rawDt = Math.min(0.10, (now - lastT) / 1000);
@@ -3057,9 +3120,7 @@ function loop(now) {
   // over a living scene (fleet cruising on a living sea).
   if (G.attract && !G.started) {
     attractUpdate(rawDt);
-    const alive = G.allCarriers.filter(c => c.state !== 'gone');
-    const fx = alive.reduce((a, c) => a + c.x, 0) / Math.max(1, alive.length);
-    const fz = alive.reduce((a, c) => a + c.z, 0) / Math.max(1, alive.length);
+    const [fx, fz] = fleetFocus();
     G.sea.update(G.time, rawDt, fx, fz, [], []);
     G.vfx.update(rawDt); // v1.6.2 fix: attract mode has no simDt yet
     // (it is declared below the attract branch) — and the round has
@@ -3067,6 +3128,7 @@ function loop(now) {
     // simDt form here threw a TDZ ReferenceError every frame in menu
     // mode, freezing the attract scene behind the menu.
     updateCamera(rawDt);
+    updateFloorVisibility();
     G.renderer.render(G.scene, G.camera);
     return;
   }
@@ -3088,10 +3150,16 @@ function loop(now) {
   }
   updateCCIP();
   // Ocean follows the midpoint of the action; wakes only for hulls at the water.
-  const alive = G.allCarriers.filter(c => c.state !== 'gone');
-  const fx = alive.reduce((a, c) => a + c.x, 0) / Math.max(1, alive.length);
-  const fz = alive.reduce((a, c) => a + c.z, 0) / Math.max(1, alive.length);
-  const wakeShips = G.allCarriers.filter(c => c.y < 60 && c.state !== 'rested').map(c => ({ x: c.x, z: c.z, heading: c.heading, forwardSpeed: c.forwardSpeed, len: CARRIER_LEN, beam: 70 })); // v1.6.0 Item 2: a floor wreck leaves no surface wake
+  const [fx, fz] = fleetFocus();
+  let _nw = 0;
+  for (const c of G.allCarriers) {
+    if (!(c.y < 60 && c.state !== 'rested')) continue; // v1.6.0 Item 2: a floor wreck leaves no surface wake
+    const w = _wakePool[_nw] || (_wakePool[_nw] = {}); _wakeShips[_nw] = w;
+    w.x = c.x; w.z = c.z; w.heading = c.heading; w.forwardSpeed = c.forwardSpeed; w.len = CARRIER_LEN; w.beam = 70;
+    _nw++;
+  }
+  _wakeShips.length = _nw;
+  const wakeShips = _wakeShips;
   // v1.4.2 rotor downwash — momentum theory with the game's own numbers
   // (documented here so the values are checkable, not tuned to look nice):
   //   weight W = 120,000,000 kg * 9.81 = 1.1772e9 N; fan radius r = 19 m
@@ -3118,26 +3186,37 @@ function loop(now) {
   //   (liftThrustNow > 0 in the falling branch); a dead fall (throttle
   //   0, lift 0) washes nothing. G.washDebug exposes the sources for
   //   the probes (v142-wash.mjs) — it is not HUD state.
-  const washSources = [];
-  const _washV = new THREE.Vector3();
+  let _ns = 0;
   for (const c of G.allCarriers) {
     if ((c.state !== 'alive' && c.state !== 'falling') || !c.liftThrustNow || c.liftThrustNow <= 0.01) continue;
     const seaH = G.sea.waveHeight(c.x, c.z, G.time);
     const h = Math.max(1, c.y - seaH);
     const fall = Math.min(1, (76 / h) * (76 / h));
-    const nAlive = c.pods.filter(p => p.alive).length;
+    let nAlive = 0;
+    for (const p of c.pods) if (p.alive) nAlive++;
     if (!nAlive) continue;
     const R = Math.min(60, 19 * (1 + h / 76));
     for (const p of c.pods) {
       if (!p.alive) continue;
       _washV.set(p.local.x, p.local.y, p.local.z);
       c.group.localToWorld(_washV);
-      washSources.push({ x: _washV.x, z: _washV.z, strength: (c.liftThrustNow / nAlive) * fall, radius: R });
-      if (washSources.length >= 32) break;
+      const s = _washPool[_ns] || (_washPool[_ns] = {}); _washSources[_ns] = s;
+      s.x = _washV.x; s.z = _washV.z; s.strength = (c.liftThrustNow / nAlive) * fall; s.radius = R;
+      _ns++;
+      if (_ns >= 32) break;
     }
-    if (washSources.length >= 32) break;
+    if (_ns >= 32) break;
   }
-  G.washDebug = { vDiscHover: 325.5, vDiscFull: 392, h0: 76, sources: washSources.map(s => ({ x: +s.x.toFixed(1), z: +s.z.toFixed(1), strength: +s.strength.toFixed(4), radius: +s.radius.toFixed(1) })) };
+  _washSources.length = _ns;
+  const washSources = _washSources;
+  _washDebug.sources.length = _ns;
+  for (let i = 0; i < _ns; i++) {
+    const s = washSources[i];
+    const d = _washDebugPool[i] || (_washDebugPool[i] = {}); _washDebug.sources[i] = d;
+    d.x = Math.round(s.x * 10) / 10; d.z = Math.round(s.z * 10) / 10;
+    d.strength = Math.round(s.strength * 10000) / 10000; d.radius = Math.round(s.radius * 10) / 10;
+  }
+  G.washDebug = _washDebug;
   G.sea.update(G.time, G.paused ? rawDt : simDt, fx, fz, wakeShips, washSources);
   // v1.9.0 (freak wave, Hurricane Fleet v11.10-v11.12): the crest wall
   // stands at the freak wave's position and faces the fleet. The base
@@ -3156,8 +3235,16 @@ function loop(now) {
       G.freakMesh.rotation.y = Math.atan2(fw.dirX, fw.dirZ);
     } else G.freakMesh.visible = false;
   }
-  G.vfx.update(rawDt);
+  // v1.9.13 perf (F): VFX age in game time, as the v1.6.2 note above
+  // always intended — this call still passed rawDt, so at timescale 8
+  // emitters spawned at 8x game rate while particles/sprites/trails
+  // aged at 1x: both pools pinned at their caps (measured 2400/2400
+  // particles, 420/420 sprites in a busy 8v8 at 8x) and smoke hung
+  // over a world moving 8x faster. At x1 simDt === rawDt (unchanged);
+  // paused keeps rawDt, mirroring the sea line above.
+  G.vfx.update(G.paused ? rawDt : simDt);
   updateCamera(rawDt);
+  updateFloorVisibility();
   drawMinimap();
   pumpWarmup(); // v1.6.0 perf: 4 warmed materials render this frame
   if (DEBUG) {

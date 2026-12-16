@@ -1,10 +1,19 @@
-# Helicarriers at Sea — v1.9.11
+# Helicarriers at Sea — v1.9.13
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.13: HELIBATTLESHIP weapons detail — turret/VLS-pod model detail,
+turret inertia/recoil/charge/muzzle, slug wake/impact, VLS venting/plume
+and missile body/plume/trail; fragmentation capped at 3 big pieces with
+reduced rates; clearer underwater murk (readable range roughly doubled)
+with surface/underwater detail, marine snow and seabed shader; damage
+fires/scorch/smoke anchored to solid hull (no floating effects);
+performance (seabed not submitted above the surface, VFX aged in game
+time). Controls unchanged (trim-only helm, altitude readout only).
 
 v1.6.4: the dotted black orb lines are really gone — the v1.6.3 smoke gate (state==='alive') still let a burning ship vent dark smoke while descending alive (low throttle, or 2 pods dead) and while breaking up in the air, so the sprites hung as dotted lines through the whole sky (reproduced: 27–29 dark sprites steady for a 16 s descent, y-range 13–369 m; 42 during a fire breakup). Fire and hurt smoke now only emit in controlled level flight (alive, not breaking up, lift at/above hover); a level-flying burning ship still smokes. No damage-balance changes.
 v1.6.3: black-orb line gone for the whole destroyed stage (fires no longer vent black smoke from a falling/sinking ship, falling smoke vent removed); pulverised sections break into recognisable carrier parts — full-beam deck segments with runway markings, real rotor pods and island — each with its own mass/buoyancy/water behaviour; every piece now PLUNGES on water entry (keeps impact speed, decelerates per its own drag and buoyancy, then sinks or floats); wreckage debris is torn plating, no tetrahedra anywhere.

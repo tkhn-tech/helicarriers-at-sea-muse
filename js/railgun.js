@@ -78,6 +78,22 @@ export const FC_TICK = 0.5;             // s between fire-control re-evals
 export const TURRET_SLEW_YAW = 1.5;     // rad/s
 export const TURRET_SLEW_ELEV = 1.0;    // rad/s
 export const TURRET_AIM_TOL = 0.05;     // rad — turret must be on target to fire
+// v1.9.13 (Workstream B, Nicholas 2026-12-16: helibattleship weapons
+// visual enhancement; helicarrier ventral gun + F-18s are FUTURE work
+// and keep their exact v1.9.12 visuals). VISUAL constants only —
+// damage, reload, range, muzzle velocity, rocket speed/blast and all
+// fire-control numbers above are untouched. A battleship turret is a
+// ~1,700 t armoured mount: it must MOVE like one. Traverse/elevation
+// get inertia (acceleration-limited slew with a braking curve, so it
+// spools up, runs at the same max rate as before, and settles damped
+// onto the aim point instead of snapping at constant rate and
+// stopping dead). The pose clamp (_clampElevToClear) still runs on
+// the stepped value every frame, exactly as v1.9.6 — inertia changes
+// HOW the turret arrives, never WHERE it may point (gun rule).
+export const HB_SLEW_YAW_ACCEL = 0.55;  // rad/s^2 traverse spool-up (max rate still TURRET_SLEW_YAW)
+export const HB_SLEW_ELEV_ACCEL = 0.45; // rad/s^2 elevation spool-up (max rate still TURRET_SLEW_ELEV)
+export const HB_CHARGE_T = 3.5;         // s of charge-up glow before a salvo (ventral keeps 2 s)
+export const HB_RECOIL_SLIDE = 2.4;     // m of barrel slide at full recoil (ventral keeps 1.2)
 
 // Zone anchors (local deck coords) for the rocket blast falloff — the same
 // footprint zoneAt() resolves hits to (carrier.js): magazine bow,
@@ -113,6 +129,17 @@ let _beamGeo = null;
 function beamGeometry() {
   if (!_beamGeo) _beamGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
   return _beamGeo;
+}
+// v1.9.13: battleship slug trail geometry — TAPERED (wide at the slug,
+// narrow at the muzzle) so the beam reads as a hypersonic slug's
+// ionised wake dissipating behind it, not a uniform laser rod. The
+// cylinder's +y (top, r=1) is oriented toward the slug in
+// _updateBeams; the muzzle end is r=0.32. Ventral beams keep the
+// uniform geometry above, unchanged.
+let _beamGeoTaper = null;
+function beamGeometryTaper() {
+  if (!_beamGeoTaper) _beamGeoTaper = new THREE.CylinderGeometry(1, 0.32, 1, 8, 1, true);
+  return _beamGeoTaper;
 }
 
 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
@@ -230,17 +257,131 @@ export class RailgunSlug {
       // struck, so the beam (which freezes at hitPoint) ends there too.
       if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200 && this.ctx.vfx.liveSprites() < 300) {
         const vfx = this.ctx.vfx;
-        vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
-        vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
-        vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
-        vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
-        vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
+        if (this.hb) {
+          // v1.9.13: battleship slug impact — a hypersonic hull strike
+          // reads at play distance: white-hot flash core, orange
+          // fireball, a fast spark/debris cone, a shock ring racing
+          // off the hull, and a dark smoke puff that lingers on the
+          // wound. 'fire' sprites glow (additive fireTex) instead of
+          // tinting. +~20 particles vs the ventral burst, pool-guarded
+          // by the same check; a 3-slug salvo stays noise vs P_MAX.
+          vfx.spawnSprite(hx, hy, hz, 0.4, 20, 20, 1.0, 0xffffff, 1, false, 'fire');
+          vfx.spawnSprite(hx, hy, hz, 0.8, 30, 30, 0.9, 0xff8c2e, 0.95, false, 'fire');
+          vfx.burst(hx, hy, hz, 34, [1, 0.65, 0.25], 15, 8);
+          vfx.burst(hx, hy, hz, 14, [0.25, 0.25, 0.28], 8, 5);
+          if (vfx.shockRing) vfx.shockRing(hx, hy, hz, 24);
+          const sm = vfx.spawnSprite(hx, hy + 3, hz, 2.6, 14, 14, 0.35, 0x1a1a1a, 0.5, false, 'smoke');
+          sm.vy = 3;
+        } else {
+          vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
+          vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
+          vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
+          vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
+          vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
+        }
       }
       this.alive = false;
       return;
     }
     if (this.t > RAILGUN_RANGE / RAILGUN_MUZZLE_V + 0.5) this.alive = false;
   }
+}
+
+// v1.9.13 (Workstream B): the battleship's VLS missile gets a real
+// code-built body. Until now HeavyRocket had NO mesh at all — a
+// dotted particle trail was the whole missile (inventory, 16 Dec
+// 2026). The model is a heavy ship-killer: ~9 m body, ogive nose,
+// mid-body strakes, 4 tail fins, flared nozzle, side-colour band +
+// dark warhead section so it reads as ordnance, not a tube. The
+// plume is a physical rocket exhaust: a bright core cone inside a
+// translucent orange cone, flickering, anchored at the nozzle —
+// rocket motor styling, NOT jet afterburner (jets are future work).
+// The smoke trail is vfx.js's continuous TrailRibbon (no dotted
+// sprites, no pool particles). SHARED-CODE NOTE: HeavyRocket also
+// serves the helicarrier's single stern rocket; the new body/plume/
+// ribbon are gated to battleship-launched rockets (this.hb) so the
+// helicarrier's rocket keeps its exact v1.9.12 read until its turn.
+let _rocketAssets = null;
+function rocketAssets() {
+  if (_rocketAssets) return _rocketAssets;
+  const body = new THREE.CylinderGeometry(0.85, 0.85, 6.4, 14);
+  const nose = new THREE.ConeGeometry(0.85, 2.6, 14);
+  const nozzle = new THREE.CylinderGeometry(0.55, 1.0, 1.1, 12, 1, true);
+  const fin = new THREE.BoxGeometry(0.12, 1.9, 2.0);
+  const strake = new THREE.BoxGeometry(0.1, 1.1, 3.2);
+  const band = new THREE.CylinderGeometry(0.88, 0.88, 0.9, 14);
+  const plumeOuter = new THREE.ConeGeometry(1.9, 12, 12, 1, true);
+  const plumeInner = new THREE.ConeGeometry(1.05, 7, 10, 1, true);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xe2e6ea, metalness: 0.45, roughness: 0.38, emissive: 0x1c2024, emissiveIntensity: 0.7 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x2c3138, metalness: 0.6, roughness: 0.5 });
+  const finMat = new THREE.MeshStandardMaterial({ color: 0x4a5158, metalness: 0.6, roughness: 0.45 });
+  _rocketAssets = { body, nose, nozzle, fin, strake, band, plumeOuter, plumeInner, hullMat, darkMat, finMat };
+  return _rocketAssets;
+}
+function buildRocketVisual(side) {
+  const A = rocketAssets();
+  const g = new THREE.Group();
+  g.name = 'hbMissile';
+  // Body along +z (nose +z; group lookAt(velocity) points +z along flight).
+  const body = new THREE.Mesh(A.body, A.hullMat);
+  body.rotation.x = Math.PI / 2; body.name = 'hbMissileBody';
+  g.add(body);
+  const nose = new THREE.Mesh(A.nose, A.darkMat);
+  nose.rotation.x = Math.PI / 2; nose.position.z = 3.2 + 1.3; nose.name = 'hbMissileNose';
+  g.add(nose);
+  // Side-colour band (player green / enemy red, the railgun language).
+  const bandMat = new THREE.MeshStandardMaterial({
+    color: side === 'enemy' ? 0xc22418 : 0x1d7a3a, metalness: 0.4, roughness: 0.5,
+    emissive: side === 'enemy' ? 0x550f08 : 0x0a3818, emissiveIntensity: 0.6,
+  });
+  const band = new THREE.Mesh(A.band, bandMat);
+  band.rotation.x = Math.PI / 2; band.position.z = 2.2; band.name = 'hbMissileBand';
+  g.add(band);
+  const band2 = new THREE.Mesh(A.band, A.darkMat);
+  band2.rotation.x = Math.PI / 2; band2.position.z = -2.4; band2.scale.set(1, 0.55, 1);
+  g.add(band2);
+  const nozzle = new THREE.Mesh(A.nozzle, A.darkMat);
+  nozzle.rotation.x = Math.PI / 2; nozzle.position.z = -3.2 - 0.5; nozzle.name = 'hbMissileNozzle';
+  g.add(nozzle);
+  // 4 tail fins + 4 mid strakes, cruciform.
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + Math.PI / 4;
+    const fin = new THREE.Mesh(A.fin, A.finMat);
+    fin.position.set(Math.cos(a) * 1.35, Math.sin(a) * 1.35, -2.6);
+    fin.rotation.z = a - Math.PI / 2;
+    fin.name = 'hbMissileFin';
+    g.add(fin);
+    const st = new THREE.Mesh(A.strake, A.finMat);
+    st.position.set(Math.cos(a) * 1.05, Math.sin(a) * 1.05, 0.4);
+    st.rotation.z = a - Math.PI / 2;
+    g.add(st);
+  }
+  // Exhaust plume: outer translucent cone + bright core, apex at the
+  // nozzle mouth (z ~ -4.2), widening astern. Additive so it glows
+  // against sky and sea; depthWrite off so it never occludes the body.
+  const plumeMat = new THREE.MeshBasicMaterial({
+    color: 0xff7a26, transparent: true, opacity: 0.42,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: true,
+  });
+  const plume = new THREE.Mesh(A.plumeOuter, plumeMat);
+  plume.rotation.x = Math.PI / 2; plume.position.z = -4.2 - 6; plume.name = 'hbMissilePlume';
+  g.add(plume);
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xffe9b0, transparent: true, opacity: 0.75,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: true,
+  });
+  const core = new THREE.Mesh(A.plumeInner, coreMat);
+  core.rotation.x = Math.PI / 2; core.position.z = -4.2 - 3.5; core.name = 'hbMissilePlumeCore';
+  g.add(core);
+  // Nozzle glow point — the motor mouth itself, white-hot.
+  const glowMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff, transparent: true, opacity: 0.9,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: true,
+  });
+  const glow = new THREE.Mesh(new THREE.SphereGeometry(0.8, 10, 8), glowMat);
+  glow.position.z = -4.3;
+  g.add(glow);
+  return { group: g, plume, core, glow, mats: [bandMat, plumeMat, coreMat, glowMat] };
 }
 
 // ---- HeavyRocket: lofted area-effect strike, modelled on AntiShipMissile
@@ -264,15 +405,39 @@ export class HeavyRocket {
     this.alive = true;
     this.t = 0; this.trailT = 0;
     this.id = HeavyRocket._seq = (HeavyRocket._seq || 0) + 1;
+    // v1.9.13: battleship-launched rockets get the body/plume/ribbon
+    // visual; the helicarrier's rocket is untouched (see above).
+    this.hb = !!(sys && sys.carrier && sys.carrier.shipType === 'helibattleship');
+    this.group = null; this._vis = null; this.trail = null;
+    if (this.hb && ctx && ctx.scene) {
+      this._vis = buildRocketVisual(this.side);
+      this.group = this._vis.group;
+      this.group.position.set(this.x, this.y, this.z);
+      ctx.scene.add(this.group);
+      if (ctx.vfx && ctx.vfx.makeTrail) {
+        this.trail = ctx.vfx.makeTrail({ color: 0xd8dde2, width: 3.0, life: 4.5, opacity: 0.44 });
+      }
+    }
     // Fixed ±40 m aim error at launch (area weapon, doesn't need precision).
     this.aimErrX = (Math.random() - 0.5) * 80;
     this.aimErrZ = (Math.random() - 0.5) * 80;
   }
   // Intercepted by CIWS/SAM — air burst, no deck damage (AntiShipMissile
   // splash() is a sea geyser; a rocket dies in the air, so burst instead).
+  // v1.9.13: tear down the visual exactly once, whichever death path
+  // the rocket takes (intercept, detonation, fizzle, target gone).
+  // The trail ribbon is finished, not removed: its smoke column
+  // dissipates on the VFX clock where the missile actually flew.
+  _removeVisual() {
+    if (this.group && this.ctx && this.ctx.scene) this.ctx.scene.remove(this.group);
+    if (this._vis) for (const m of this._vis.mats) m.dispose();
+    this.group = null; this._vis = null;
+    if (this.trail) { this.trail.finish(); this.trail = null; }
+  }
   splash() {
     if (!this.alive) return;
     this.alive = false;
+    this._removeVisual();
     if (this.sys) this.sys.intercepted = (this.sys.intercepted || 0) + 1;
     if (this.ctx.vfx) {
       this.ctx.vfx.burst(this.x, this.y, this.z, 20, [1, 0.85, 0.6], 7, 4);
@@ -291,7 +456,15 @@ export class HeavyRocket {
     // (heavyBlast — bigger than a railgun slug's tier-1 hit, smaller
     // than a magazine detonation), not the old burst + sprite.
     // szF 3 puts the fireball at ~40 m across the 70 m blast.
+    this._removeVisual(); // v1.9.13: body/plume die with the missile; trail smoke lingers
     if (ctx.vfx) ctx.vfx.heavyBlast(this.x, this.y, this.z, 3);
+    if (this.hb && ctx.vfx) {
+      // v1.9.13: terminal-dive impact dressing on top of the tier-2
+      // blast — a wider deck shock ring and a debris cone, so the
+      // 4-rocket volley's arrivals read as separate heavy strikes.
+      if (ctx.vfx.shockRing) ctx.vfx.shockRing(this.x, this.y + 2, this.z, 55);
+      ctx.vfx.burst(this.x, this.y + 2, this.z, 26, [1, 0.7, 0.35], 16, 14);
+    }
     if (ctx.audio) ctx.audio.boom(true);
     if (ctx.noteDetonation) ctx.noteDetonation(this.x, this.y, this.z, 'rocket');
     if (!tgt || !tgt.alive) { this.alive = false; return; }
@@ -349,7 +522,7 @@ export class HeavyRocket {
     if (!this.alive) return;
     this.t += dt;
     const tgt = this.target;
-    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.alive = false; return; }
+    if (!tgt || tgt.state === 'gone' || tgt.state === 'rested') { this.alive = false; this._removeVisual(); return; }
     // Aim: loft +500 m while far out, then the deck for a terminal dive.
     // Recomputed every frame on the target's CURRENT position (ASM pattern).
     const dx0 = tgt.x - this.x, dz0 = tgt.z - this.z;
@@ -370,11 +543,35 @@ export class HeavyRocket {
     const nl = Math.hypot(nx, ny, nz) || 1;
     this.vx = nx / nl * sp; this.vy = ny / nl * sp; this.vz = nz / nl * sp;
     this.x += this.vx * dt; this.y += this.vy * dt; this.z += this.vz * dt;
-    this.trailT -= dt;
-    if (this.trailT <= 0) {
-      this.trailT = 0.15; // ~10 live trail particles (1.5 s life)
-      if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200) {
-        this.ctx.vfx.spawnParticle(this.x, this.y, this.z, 0, 0, 0, 1.5, 1, 0.85, 0.6, 0);
+    if (this.hb) {
+      // v1.9.13: body rides the simulated position/velocity exactly
+      // (no visual homing, no speed change — the mesh IS where the
+      // physics is, nose along the velocity vector). Plume flickers
+      // like a real motor and stretches in the terminal dive, when
+      // the missile is falling onto the deck at full burn.
+      if (this.group) {
+        this.group.position.set(this.x, this.y, this.z);
+        this.group.lookAt(this.x + this.vx, this.y + this.vy, this.z + this.vz);
+        const dive = this.vy < -40 ? 1.35 : 1;
+        const flick = (0.9 + Math.random() * 0.22) * dive;
+        this._vis.plume.scale.set(1, flick, 1);
+        this._vis.core.scale.set(1, flick * (0.92 + Math.random() * 0.16), 1);
+        const gs = 0.85 + Math.random() * 0.4;
+        this._vis.glow.scale.set(gs, gs, gs);
+      }
+      if (this.trail) {
+        // Anchor the ribbon at the nozzle, not the centre: tail point
+        // = position - velocity dir * 4.5 m.
+        const vl = Math.hypot(this.vx, this.vy, this.vz) || 1;
+        this.trail.push(this.x - this.vx / vl * 4.5, this.y - this.vy / vl * 4.5, this.z - this.vz / vl * 4.5);
+      }
+    } else {
+      this.trailT -= dt;
+      if (this.trailT <= 0) {
+        this.trailT = 0.15; // ~10 live trail particles (1.5 s life) — helicarrier rocket, unchanged
+        if (this.ctx.vfx && this.ctx.vfx.liveParticles() < 1200) {
+          this.ctx.vfx.spawnParticle(this.x, this.y, this.z, 0, 0, 0, 1.5, 1, 0.85, 0.6, 0);
+        }
       }
     }
     // Detonate on deck proximity (below the target deck inside the
@@ -386,6 +583,7 @@ export class HeavyRocket {
       const seaH = this.ctx.sea ? this.ctx.sea.waveHeight(this.x, this.z, this.ctx.time) : 0;
       if (this.ctx.vfx) this.ctx.vfx.splash(this.x, Math.max(seaH, this.y), this.z, 8);
       this.alive = false;
+      this._removeVisual();
     }
   }
 }
@@ -405,6 +603,7 @@ export class RailgunSystem {
     // turret's live state, not a copy.
     this.turrets = carrier.turretDefs || [];
     this.rocketQueue = []; // v1.9.0: battleship 4-rocket volley, staggered 0.6 s — [{at, podIdx, target}]
+    this._hatchFx = [];    // v1.9.13: open-cell overlay discs after VLS launches (runtime visual)
     // Alternating reloads: gun 0 ready at once, gun 1 four seconds later.
     this.reloadT = [0, RAILGUN_RELOAD / 2];
     this.rocketT = 20; // first rocket 20 s in (not at t=0)
@@ -752,6 +951,7 @@ export class RailgunSystem {
       { x: c.vx || 0, y: c.vy || 0, z: c.vz || 0 },
       tgt, ctx, this._ships, c, def.dmg);
     slug.aimLx = aimLx; slug.aimLz = aimLz; // damage zone (see above)
+    slug.hb = def.kind === 'hb'; // v1.9.13: battleship slug visual language (impact/beam)
     this.slugs.push(slug);
     this._spawnBeam(slug, def, gunIdx, ctx);
     // v1.9.0: the reload lands on the firing mount — the ventral
@@ -761,12 +961,37 @@ export class RailgunSystem {
     else def.reloadT[0] = def.reload;
     this.shotsFired++;
     if (def.kind === 'ventral') { this.recoil = 1; this.charge = 0; } // charge-up glow discharges the moment the gun fires
-    else { def.recoil = 1; def.charge = 0; }
+    else {
+      // v1.9.13: recoil is an IMPULSE into a damped spring (integrated
+      // in update), not a teleport to full slide: the 3-barrel salvo
+      // kicks the elevation group back hard and it runs out and
+      // settles like mass on a recoil system. All 3 barrels fire in
+      // the same frame; only the first barrel's impulse counts, so
+      // the kick is per-salvo, not tripled.
+      if (gunIdx === 0) def.recoilVel = (def.recoilVel || 0) + 7.5;
+      def.charge = 0;
+    }
     // Muzzle flash + tracer (v1.7.7: flash sprite bigger/brighter for the
     // ventral mount — the flash is the gun's visible signature from below).
     if (ctx.vfx && ctx.vfx.liveParticles() < 1200) {
       ctx.vfx.burst(muzzle.x, muzzle.y, muzzle.z, 10, [1, 0.8, 0.4], 6, 2);
-      ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.4, 20, 20, 1, 0xffa040, 0.95);
+      if (def.kind === 'hb') {
+        // v1.9.13: battleship muzzle signature per barrel — white-hot
+        // core + orange flash (additive 'fire', so it GLOWS at play
+        // distance), a brief pale heat-shimmer puff blown forward off
+        // the muzzle, and a grey smoke wisp that drifts up/back and
+        // lingers over the turret after the salvo. ~+2 sprites/barrel.
+        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.32, 15, 15, 1.1, 0xffffff, 1, false, 'fire');
+        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.45, 27, 27, 1.0, 0xffa040, 0.95, false, 'fire');
+        const shim = ctx.vfx.spawnSprite(muzzle.x + dir.x * 14, muzzle.y + dir.y * 14, muzzle.z + dir.z * 14,
+          0.55, 13, 13, 2.2, 0xe8f2f6, 0.2, false, 'smoke');
+        shim.vx = dir.x * 26; shim.vy = dir.y * 26 + 3; shim.vz = dir.z * 26;
+        const sm = ctx.vfx.spawnSprite(muzzle.x, muzzle.y + 2, muzzle.z,
+          2.4, 10, 10, 0.45, 0x9aa2a8, 0.38, false, 'smoke');
+        sm.vx = -dir.x * 5; sm.vy = 4.5; sm.vz = -dir.z * 5;
+      } else {
+        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.4, 20, 20, 1, 0xffa040, 0.95);
+      }
       for (let i = 0; i < 8; i++) {
         const f = 0.05 + Math.random() * 0.1;
         ctx.vfx.spawnParticle(
@@ -789,28 +1014,49 @@ export class RailgunSystem {
     if (!scene || !ctx.vfx) return;
     if (this.beams.length >= BEAM_MAX_PER_SYS) this._removeBeam(this.beams[0]);
     const color = BEAM_COLOR[this.carrier.side] ?? 0xffffff;
+    const hb = def && def.kind === 'hb'; // v1.9.13: battleship slug read (ventral beam unchanged)
     // Core: NORMAL blending, near-opaque — a solid vivid line that reads
     // against both the bright sky and the dark sea (additive red over a
     // light sky washes to pink-white and nearly vanishes). The glow
     // stays additive for the halo.
-    const coreMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false, fog: true });
-    const glowMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, fog: true });
-    const core = new THREE.Mesh(beamGeometry(), coreMat);
-    const glow = new THREE.Mesh(beamGeometry(), glowMat);
+    // v1.9.13: the HB core is WHITE-HOT at the centre (side colour
+    // lerped 55% to white) inside the side-colour glow — a slug, not
+    // a laser. Tapered geometry: wide at the slug, dissipating astern.
+    const coreColor = hb ? new THREE.Color(color).lerp(_chargeWhite, 0.55) : color;
+    const coreMat = new THREE.MeshBasicMaterial({ color: coreColor, transparent: true, opacity: 0.95, depthWrite: false, fog: true });
+    const glowMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: hb ? 0.38 : 0.32, blending: THREE.AdditiveBlending, depthWrite: false, fog: true });
+    const core = new THREE.Mesh(hb ? beamGeometryTaper() : beamGeometry(), coreMat);
+    const glow = new THREE.Mesh(hb ? beamGeometryTaper() : beamGeometry(), glowMat);
     core.frustumCulled = false; glow.frustumCulled = false;
     const headMat = new THREE.SpriteMaterial({ map: ctx.vfx.softTex, color, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
     const head = new THREE.Sprite(headMat);
-    head.scale.set(16, 16, 1);
+    head.scale.set(hb ? 19 : 16, hb ? 19 : 16, 1);
     scene.add(core); scene.add(glow); scene.add(head);
+    // v1.9.13: the slug itself — a short white-hot elongated core at
+    // the head of the trail, aligned to the velocity vector, so at
+    // close range there is a physical projectile, not just a glow dot.
+    let slugCore = null, slugCoreMat = null;
+    if (hb) {
+      slugCoreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthWrite: false, fog: true });
+      slugCore = new THREE.Mesh(beamGeometry(), slugCoreMat);
+      slugCore.frustumCulled = false;
+      slugCore.scale.set(0.7, 16, 0.7);
+      slugCore.position.set(slug.x, slug.y, slug.z);
+      scene.add(slugCore);
+    }
     this.beams.push({
-      slug, def, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null,
+      slug, def, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null, hb, slugCore, slugCoreMat,
       start: new THREE.Vector3(slug.x, slug.y, slug.z),
       end: new THREE.Vector3(slug.x, slug.y, slug.z),
     });
   }
   _removeBeam(b) {
-    if (this._scene) { this._scene.remove(b.core); this._scene.remove(b.glow); this._scene.remove(b.head); }
+    if (this._scene) {
+      this._scene.remove(b.core); this._scene.remove(b.glow); this._scene.remove(b.head);
+      if (b.slugCore) this._scene.remove(b.slugCore);
+    }
     b.coreMat.dispose(); b.glowMat.dispose(); b.headMat.dispose();
+    if (b.slugCoreMat) b.slugCoreMat.dispose();
     const i = this.beams.indexOf(b);
     if (i >= 0) this.beams.splice(i, 1);
   }
@@ -824,12 +1070,21 @@ export class RailgunSystem {
         if (c.alive) { this._muzzleWorld(b.def, b.gunIdx, _beamV); b.start.copy(_beamV); } // v1.9.0: per-turret muzzle
         b.end.set(b.slug.x, b.slug.y, b.slug.z);
         b.head.position.copy(b.end);
+        if (b.slugCore) {
+          b.slugCore.position.copy(b.end);
+          _beamDir.set(b.slug.vx, b.slug.vy, b.slug.vz).normalize();
+          b.slugCore.quaternion.setFromUnitVectors(_UP, _beamDir);
+        }
       } else if (b.fade === null) {
         // Slug died: freeze the beam at muzzle -> hit point (or the
-        // last position on a miss) and fade it out.
-        b.fade = BEAM_FADE;
+        // last position on a miss) and fade it out. v1.9.13: the HB
+        // wake lingers a beat longer (0.55 s) — ionised air does not
+        // vanish the frame the slug lands.
+        b.fade = b.hb ? 0.55 : BEAM_FADE;
+        b.fadeMax = b.fade;
         if (b.slug.hitPoint) b.end.set(b.slug.hitPoint.x, b.slug.hitPoint.y, b.slug.hitPoint.z);
         b.head.visible = false;
+        if (b.slugCore) b.slugCore.visible = false;
       } else {
         b.fade -= dt;
         if (b.fade <= 0) { this._removeBeam(b); continue; }
@@ -841,14 +1096,14 @@ export class RailgunSystem {
       b.core.visible = true; b.glow.visible = true;
       _beamMid.addVectors(b.start, b.end).multiplyScalar(0.5);
       _beamDir.normalize();
-      for (const [mesh, r] of [[b.core, BEAM_CORE_R], [b.glow, BEAM_GLOW_R]]) {
+      for (const [mesh, r] of [[b.core, b.hb ? 1.15 : BEAM_CORE_R], [b.glow, b.hb ? 4.4 : BEAM_GLOW_R]]) {
         mesh.position.copy(_beamMid);
         mesh.quaternion.setFromUnitVectors(_UP, _beamDir);
         mesh.scale.set(r, len, r);
       }
-      const f = b.fade === null ? 1 : Math.max(0, b.fade / BEAM_FADE);
+      const f = b.fade === null ? 1 : Math.max(0, b.fade / (b.fadeMax || BEAM_FADE));
       b.coreMat.opacity = 0.95 * f;
-      b.glowMat.opacity = 0.32 * f;
+      b.glowMat.opacity = (b.hb ? 0.38 : 0.32) * f;
       b.headMat.opacity = f;
     }
   }
@@ -902,11 +1157,59 @@ export class RailgunSystem {
     const rocket = new HeavyRocket(from, tgt, ctx, this);
     G.missiles.push(rocket);
     this.rocketsFired++;
-    if (ctx.vfx) {
+    if (ctx.vfx && ctx.vfx.launchPlume) {
+      // v1.9.13: full VLS launch signature at the correct cell —
+      // vented gas rolling across the deck, flame core, rising
+      // column (vfx.launchPlume) — replacing the old white burst.
+      ctx.vfx.launchPlume(from.x, from.y, from.z);
+    } else if (ctx.vfx) {
       ctx.vfx.burst(from.x, from.y, from.z, 16, [1, 1, 1], 5, 8);
       ctx.vfx.spawnSprite(from.x, from.y + 4, from.z, 0.8, 18, 18, 1, 0xffffff, 0.8);
     }
+    // v1.9.13: open-cell overlay — a dark cell mouth + scorched rim
+    // that stays on the pod top after the missile leaves, cooling
+    // and fading over ~2.5 s. Runtime overlay only (the pod geometry
+    // is the model worker's); anchored to the carrier's local pod
+    // point every frame so it rides the ship, never floats. Flat
+    // meshes, not sprites (v1.9.12 orb rule).
+    if (pod && ctx.scene) this._spawnHatchFx(pod, ctx.scene);
     if (ctx.audio && ctx.audio.rocketLaunch) ctx.audio.rocketLaunch();
+  }
+  _spawnHatchFx(pod, scene) {
+    if (!this._hatchGeo) {
+      this._hatchGeo = new THREE.CircleGeometry(2.3, 20);
+      this._hatchRimGeo = new THREE.RingGeometry(2.3, 3.5, 20);
+    }
+    const discMat = new THREE.MeshBasicMaterial({ color: 0x0a0c0e, transparent: true, opacity: 0.9, depthWrite: false });
+    const rimMat = new THREE.MeshBasicMaterial({ color: 0x3a2c20, transparent: true, opacity: 0.75, depthWrite: false });
+    const disc = new THREE.Mesh(this._hatchGeo, discMat);
+    const rim = new THREE.Mesh(this._hatchRimGeo, rimMat);
+    disc.rotation.x = -Math.PI / 2; rim.rotation.x = -Math.PI / 2;
+    disc.renderOrder = 2; rim.renderOrder = 2;
+    scene.add(disc); scene.add(rim);
+    this._hatchFx.push({ pod: { x: pod.x, y: pod.y, z: pod.z }, disc, rim, discMat, rimMat, t: 0 });
+  }
+  _updateHatchFx(dt) {
+    for (let i = this._hatchFx.length - 1; i >= 0; i--) {
+      const h = this._hatchFx[i];
+      h.t += dt;
+      const f = Math.max(0, 1 - h.t / 2.5);
+      if (f <= 0) {
+        if (this._scene) { this._scene.remove(h.disc); this._scene.remove(h.rim); }
+        h.discMat.dispose(); h.rimMat.dispose();
+        this._hatchFx.splice(i, 1);
+        continue;
+      }
+      const wp = this.carrier.localPoint(h.pod.x, h.pod.y + 0.15, h.pod.z);
+      h.disc.position.set(wp.x, wp.y, wp.z);
+      h.rim.position.set(wp.x, wp.y - 0.05, wp.z);
+      // Orient flat on the deck: ship heading only (deck pitch/roll
+      // are small; the disc is an overlay read, not structure).
+      h.disc.rotation.z = this.carrier.heading;
+      h.rim.rotation.z = this.carrier.heading;
+      h.discMat.opacity = 0.9 * Math.min(1, f * 2);
+      h.rimMat.opacity = 0.75 * f;
+    }
   }
   // v1.9.0: charge glow per turret. Ventral rails are gunmetal
   // MeshStandardMaterial without emissive — the glow lerps their
@@ -916,11 +1219,48 @@ export class RailgunSystem {
   // swell with the charge.
   _applyCharge(def, charge) {
     for (const m of (def.rails || [])) {
-      if (m.userData && m.userData.hbGlow) { m.emissiveIntensity = charge * 2.5; continue; }
+      if (m.userData && m.userData.hbGlow) {
+        // v1.9.13: charge builds NON-linearly along the rails (dim
+        // for most of the window, then surging) with a fast shimmer
+        // near full charge — stored energy about to discharge, read
+        // at play distance. Battleship only (hbGlow is HB-only).
+        const surge = Math.pow(charge, 1.6);
+        const shimmer = charge > 0.75 ? Math.sin(Date.now() * 0.045) * 0.35 * (charge - 0.75) * 4 : 0;
+        m.emissiveIntensity = Math.max(0, surge * 3.4 + shimmer);
+        continue;
+      }
       if (!m.userData.base) m.userData.base = m.color.clone();
       m.color.copy(m.userData.base).lerp(_chargeWhite, charge * 0.7);
     }
     for (const m of (def.chargeGlow || [])) m.opacity = 0.12 + 0.65 * charge;
+    // v1.9.13: HB muzzle charge orbs — the ventral mount has had
+    // muzzle glow spheres since v1.7.7; the battleship turrets had
+    // chargeGlow: [] (nothing at the muzzle). Runtime-built orbs on
+    // the elevation group at each muzzle, swelling with charge.
+    // Solid additive MESHES parented to the turret (they train/
+    // elevate/recoil with it and die with it) — never sprites.
+    if (def.kind === 'hb' && def.elevGroup && def.muzzles && def.muzzles.length) {
+      if (!def._chargeOrbs) {
+        const col = BEAM_COLOR[this.carrier.side] ?? 0xffffff;
+        def._chargeOrbs = def.muzzles.map(mz => {
+          const mat = new THREE.MeshBasicMaterial({
+            color: col, transparent: true, opacity: 0,
+            blending: THREE.AdditiveBlending, depthWrite: false, fog: true,
+          });
+          const orb = new THREE.Mesh(new THREE.SphereGeometry(1.15, 12, 10), mat);
+          orb.position.copy(mz.position);
+          orb.name = 'hbChargeOrb';
+          def.elevGroup.add(orb);
+          return { orb, mat };
+        });
+      }
+      const sc = 0.35 + charge * 1.9;
+      for (const o of def._chargeOrbs) {
+        o.mat.opacity = charge * 0.8;
+        o.orb.scale.set(sc, sc, sc);
+        o.orb.visible = charge > 0.02;
+      }
+    }
   }
   update(dt, ctx, G) {
     const c = this.carrier;
@@ -973,9 +1313,17 @@ export class RailgunSystem {
     for (const def of this.turrets) {
       if (def.kind === 'hb') {
         def.reloadT[0] -= dt;
-        def.recoil = Math.max(0, def.recoil - dt * 2.5);
+        // v1.9.13: recoil spring — stiff, slightly under-damped, so
+        // the salvo kick runs back fast, overshoots a touch coming
+        // forward, and settles (mass on a recoil system). Integrated
+        // even for a dead turret so a husk never freezes mid-slide.
+        def.recoilVel = (def.recoilVel || 0) + (-90 * def.recoil - 13 * (def.recoilVel || 0)) * dt;
+        def.recoil += def.recoilVel * dt;
+        if (def.recoil < 0) { def.recoil = 0; if (def.recoilVel < 0) def.recoilVel = 0; }
+        if (def.recoil > 1.15) def.recoil = 1.15;
       }
     }
+    this._updateHatchFx(dt); // v1.9.13: open-cell overlays cool/fade
     this.fcT -= dt;
     if (this.fcT <= 0) {
       this.fcT = FC_TICK;
@@ -1028,7 +1376,16 @@ export class RailgunSystem {
       aimZ = this.target.z + (this.target.vz || 0) * tof;
     }
     for (const def of this.turrets) {
-      if (this._turretDead(def)) continue;
+      if (this._turretDead(def)) {
+        // v1.9.13: a dead turret is a frozen husk — pose held, charge
+        // dark (orbs hidden even if she died mid-charge), recoil
+        // spring still settling the slide home. She never trains,
+        // charges or fires (fire gate below skips her too).
+        def.charge = 0;
+        this._applyCharge(def, 0);
+        if (def.elevGroup) def.elevGroup.position.z = def.recoilZ * def.recoil * HB_RECOIL_SLIDE;
+        continue;
+      }
       const st = def.kind === 'ventral' ? this : def;
       const angKey = def.kind === 'ventral' ? 'elev' : 'elevAng';
       // v1.9.6: per-turret aim (lead point, ship-local, pivot-relative)
@@ -1042,10 +1399,39 @@ export class RailgunSystem {
         wantYaw = def.fwd ? 0 : Math.PI;
         wantElev = 0;
       }
-      const yawStep = TURRET_SLEW_YAW * dt;
-      st.trainYaw += clamp(angDiff(wantYaw, st.trainYaw), -yawStep, yawStep);
-      const elevStep = TURRET_SLEW_ELEV * dt;
-      st[angKey] += clamp(wantElev - st[angKey], -elevStep, elevStep);
+      if (def.kind === 'hb') {
+        // v1.9.13: traverse/elevation INERTIA for the 1,700 t mount.
+        // Velocity state per axis, acceleration-limited, with a
+        // braking curve (v <= sqrt(2*a*|err|)) so she spools up,
+        // runs at the SAME max rate as v1.9.12, and settles damped
+        // onto the aim point without overshoot or snapping. The
+        // stepped pose still goes through the exact v1.9.6 clamp
+        // below — inertia never widens the legal envelope.
+        const slewAxis = (err, vel, accel, maxRate) => {
+          const brake = Math.sqrt(2 * accel * Math.abs(err));
+          const wantVel = Math.sign(err) * Math.min(maxRate, brake);
+          const dv = clamp(wantVel - vel, -accel * dt, accel * dt);
+          return vel + dv;
+        };
+        def._yawVel = slewAxis(angDiff(wantYaw, st.trainYaw), def._yawVel || 0, HB_SLEW_YAW_ACCEL, TURRET_SLEW_YAW);
+        st.trainYaw += def._yawVel * dt;
+        // Never step past the aim point in one frame (settle, no hunt).
+        if (Math.abs(angDiff(wantYaw, st.trainYaw)) < Math.abs(def._yawVel * dt) &&
+            Math.sign(angDiff(wantYaw, st.trainYaw)) !== Math.sign(def._yawVel)) {
+          st.trainYaw = wantYaw; def._yawVel = 0;
+        }
+        def._elevVel = slewAxis(wantElev - st[angKey], def._elevVel || 0, HB_SLEW_ELEV_ACCEL, TURRET_SLEW_ELEV);
+        st[angKey] += def._elevVel * dt;
+        if (Math.abs(wantElev - st[angKey]) < Math.abs(def._elevVel * dt) &&
+            Math.sign(wantElev - st[angKey]) !== Math.sign(def._elevVel)) {
+          st[angKey] = wantElev; def._elevVel = 0;
+        }
+      } else {
+        const yawStep = TURRET_SLEW_YAW * dt;
+        st.trainYaw += clamp(angDiff(wantYaw, st.trainYaw), -yawStep, yawStep);
+        const elevStep = TURRET_SLEW_ELEV * dt;
+        st[angKey] += clamp(wantElev - st[angKey], -elevStep, elevStep);
+      }
       st[angKey] = clamp(st[angKey], RAILGUN_ELEV_MIN * Math.PI / 180, RAILGUN_ELEV_MAX * Math.PI / 180);
       // v1.9.6: pose clamp, per frame, per turret — the stepped
       // elevation is clamped into the sweep-clear interval nearest it
@@ -1055,14 +1441,19 @@ export class RailgunSystem {
       // the nearest clear edge on the first frame; a turret already
       // clear parks at the edge on its approach side and never enters
       // a blocked gap.
+      const _preClamp = st[angKey];
       st[angKey] = this._clampElevToClear(def, st.trainYaw, st[angKey] * 180 / Math.PI) * Math.PI / 180;
+      // v1.9.13: if the clamp moved the pose, the turret is parked on
+      // the envelope edge — kill the elevation velocity into it so
+      // inertia cannot build up pressure against the gun rule.
+      if (def.kind === 'hb' && Math.abs(st[angKey] - _preClamp) > 1e-6) def._elevVel = 0;
       if (def.train) def.train.rotation.y = def.homeYaw - st.trainYaw;
       if (def.elevGroup) def.elevGroup.rotation.x = def.elevSign * st[angKey];
       // Recoil slide (visual, driven from the system state): the
       // ventral mount slides its breech block; a battleship turret
       // slides its whole elevation group back along the barrel axis.
       if (def.slide) def.slide.position.z = st.recoil * 1.2;
-      else if (def.kind === 'hb' && def.elevGroup) def.elevGroup.position.z = def.recoilZ * st.recoil * 1.2;
+      else if (def.kind === 'hb' && def.elevGroup) def.elevGroup.position.z = def.recoilZ * st.recoil * HB_RECOIL_SLIDE;
       // v1.7.7: charge-up glow — over the last 2 s before the next gun
       // fires (target acquired, in arc, turret nearly on), the glowing
       // rails brighten toward white and the muzzle glow swells. Purely
@@ -1079,16 +1470,48 @@ export class RailgunSystem {
         const onTarget = Math.abs(angDiff(wantYaw, st.trainYaw)) < TURRET_AIM_TOL * 2
           && Math.abs(wantElev - st[angKey]) < TURRET_AIM_TOL * 2;
         const tgtBE = this._bearingElevLocal(this.target.x, this.target.y, this.target.z, def.pivot);
-        if (nextReload > 0 && nextReload < 2 && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev, def)) {
-          charge = 1 - nextReload / 2;
+        const chargeT = def.kind === 'hb' ? HB_CHARGE_T : 2; // v1.9.13: longer, readable HB charge build
+        if (nextReload > 0 && nextReload < chargeT && onTarget && this._inArc(tgtBE.bearing, tgtBE.elev, def)) {
+          charge = 1 - nextReload / chargeT;
         }
       }
       if (def.kind === 'ventral') this.charge = charge; else def.charge = charge;
       this._applyCharge(def, charge);
+      // v1.9.13: near full charge the rails start to spit — a few
+      // arc sparks off the muzzles in the last second before the
+      // salvo. Pool-guarded, ~6 particles per salvo total.
+      if (def.kind === 'hb' && charge > 0.72 && ctx.vfx && ctx.vfx.liveParticles() < 1200 &&
+          Math.random() < dt * 14 && def.muzzles && def.muzzles.length) {
+        const mz = def.muzzles[(Math.random() * def.muzzles.length) | 0];
+        const wp = mz.getWorldPosition(_v);
+        const col = this.carrier.side === 'enemy' ? [1, 0.35, 0.25] : [0.4, 1, 0.55];
+        ctx.vfx.spawnParticle(wp.x, wp.y, wp.z,
+          (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14,
+          0.32, col[0], col[1], col[2], 0);
+      }
     }
     // v1.9.0: a volley in flight completes even if the deck is wrecked
     // mid-volley — the pods are not the deck. Drained before the
     // gunsLive return below, which gates new fire only.
+    // v1.9.13: pre-launch venting — in the last ~0.35 s before each
+    // volley rocket leaves, its cell vents gas (the tell that a
+    // launch is coming, at the correct pod). Once per rocket.
+    if (this.rocketQueue.length) {
+      const nxt = this.rocketQueue[0];
+      if (!nxt.vented && G.time >= nxt.at - 0.35 && ctx.vfx && ctx.vfx.liveSprites() < 300) {
+        nxt.vented = true;
+        const pod = c.mslPods && c.mslPods[nxt.podIdx];
+        if (pod) {
+          const wp = c.localPoint(pod.x, pod.y, pod.z);
+          for (let i = 0; i < 3; i++) {
+            const s = ctx.vfx.spawnSprite(wp.x + (Math.random() - 0.5) * 3, wp.y + 1, wp.z + (Math.random() - 0.5) * 3,
+              1.4, 7, 6, 0.7, 0xd8dde2, 0.42, false, 'smoke');
+            s.vy = 5 + Math.random() * 3;
+            s.vx = (Math.random() - 0.5) * 4; s.vz = (Math.random() - 0.5) * 4;
+          }
+        }
+      }
+    }
     while (this.rocketQueue.length && G.time >= this.rocketQueue[0].at) {
       const entry = this.rocketQueue.shift();
       if (entry.target && entry.target.alive) this._launchVolleyRocket(entry, ctx, G);
