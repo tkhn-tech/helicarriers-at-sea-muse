@@ -79,7 +79,7 @@
 // cluster), so the pass re-tests every candidate pair from its pushed
 // positions until a full pass finds zero overlaps (cap 6).
 import * as THREE from 'three';
-import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1911';
+import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1912';
 
 export const CARRIER_BEAM = 70;   // hull beam, m (matches the sea-wake beam in game.js)
 export const CARRIER_MASS = PHYSICS.MASS; // v1.4.0 mass (audit F16):
@@ -94,7 +94,7 @@ const IMPACT_COOLDOWN = 1.5;      // s per pair between impact hits (Hurricane)
 const GRIND_INTERVAL = 1.0;       // s per pair between grind ticks
 const GENTLE_CLOSING = 1.5;       // m/s — below this, contact is a nudge: separate, no damage (Hurricane v10.3)
 const GRAZE_DEPTH = 0.5;          // m — shallower overlap is a brush-past: no damage (Hurricane v10.5)
-const CATASTROPHIC_CLOSING = 20;  // m/s — at/above this, a hit breaks the carrier up
+const CATASTROPHIC_CLOSING = 26;  // m/s — at/above this, a hit breaks the carrier up (v1.9.12: 20 -> 26, Nicholas's reduce-fragmentation direction; impact damage at 26 m/s is already ~409, a third of the hull — below that she is wrecked and falls/sinks whole, above it the structure fails outright)
 const AVOID_WINDOW = 30;      // s of game time a carrier steers clear after a collision (NEW-1 fix)
 const PIECE_HALF_BEAM = 42;   // bare-hull half-beam (STL stations peak
   // at 42 m mid-body) — the FALLBACK for pieces without segment bounds,

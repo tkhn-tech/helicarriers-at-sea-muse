@@ -50,7 +50,7 @@
 // a live carrier or jet sails straight through a wreck field
 // untouched, exactly as it sailed through the old debris sprites.
 import * as THREE from 'three';
-import { sliceGroupRegion } from './carrier.js?v=1911';
+import { sliceGroupRegion } from './carrier.js?v=1912';
 
 export const WRECK_MAX_CHUNKS = 144;
 export const WRECK_MAX_SLICKS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks ~25 slicks (fleet8c), 24 reclaimed live wreckage mid-battle
@@ -95,6 +95,48 @@ function makeOilTexture() {
   return t;
 }
 
+// v1.9.12: burning-slick edge as a soft irregular annulus texture
+// (was RingGeometry — a hard-edged perfect orange circle, exactly
+// the shape class Nicholas banned 11 Dec: "I don't want to see
+// solid squares and circles"). Feathered radial falloff with
+// angular noise lobes and rim bites, drawn once, seeded.
+function makeBurnRingTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  let s = 1912 >>> 0;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  // Annulus band: transparent centre, hot rim ~0.86R, feathered out.
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, 'rgba(255,106,30,0)');
+  grad.addColorStop(0.68, 'rgba(255,106,30,0)');
+  grad.addColorStop(0.82, 'rgba(255,120,40,0.55)');
+  grad.addColorStop(0.9, 'rgba(255,160,60,0.8)');
+  grad.addColorStop(1, 'rgba(200,60,10,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+  // Angular lobes: brighter flame tongues at random bearings.
+  g.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 26; i++) {
+    const a = rnd() * Math.PI * 2, r = 104 + rnd() * 14;
+    const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r, rad = 8 + rnd() * 18;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(255,190,90,0.5)');
+    lg.addColorStop(1, 'rgba(255,120,40,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  // Rim bites: gaps where the fire has burned out.
+  g.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 12; i++) {
+    const a = rnd() * Math.PI * 2, r = 108 + rnd() * 12;
+    const x = 128 + Math.cos(a) * r, y = 128 + Math.sin(a) * r, rad = 6 + rnd() * 14;
+    const lg = g.createRadialGradient(x, y, 0, x, y, rad);
+    lg.addColorStop(0, 'rgba(0,0,0,0.7)');
+    lg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = lg; g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  g.globalCompositeOperation = 'source-over';
+  return new THREE.CanvasTexture(c);
+}
+
 export class WreckageField {
   constructor(scene, sea) {
     this.scene = scene;
@@ -137,10 +179,13 @@ export class WreckageField {
     // v1.5.0 D12: burning slicks get an orange emissive-edge ring —
     // one preallocated ring per slick slot, so a burning field costs
     // no new GPU resources either.
-    this.ringGeo = new THREE.RingGeometry(0.86, 1, 40);
+    // v1.9.12: soft irregular annulus texture on a plane (was a
+    // hard-edged RingGeometry circle — banned shape class).
+    this.ringGeo = new THREE.PlaneGeometry(2, 2);
+    this.ringTex = makeBurnRingTexture();
     this.ringPool = [];
     for (let i = 0; i < WRECK_MAX_SLICKS; i++) {
-      const mat = new THREE.MeshBasicMaterial({ color: 0xff6a1e, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide });
+      const mat = new THREE.MeshBasicMaterial({ map: this.ringTex, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide });
       const m = new THREE.Mesh(this.ringGeo, mat);
       m.rotation.x = -Math.PI / 2;
       m.renderOrder = 2;

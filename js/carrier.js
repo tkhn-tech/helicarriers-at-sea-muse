@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=1911'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1911';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1911';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=1911';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1911'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=1912'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1912';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1912';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=1912';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1912'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -211,7 +211,13 @@ export const PHYSICS = {
 //   float cook-offs (startFall is a no-op when not 'alive') —
 //   found by the v181 repro (V1/F1/F2) and fixed the same day.
 export const DETONATION_MIDAIR_GATE = 5.0;
-export const DETONATION_FLOATING_GATE = 1.8;
+// v1.9.12: floating gate 1.8 -> 3.2 (Nicholas: reduce fragmentation
+// rates, physics-rooted). A cook-off on a floating wreck now needs
+// detonation-class energy to break her at the surface; weaker
+// cook-offs stay silent and she sinks whole. The v1.8.0 float
+// cook-offs measured E ~4.3-4.5, so a hot magazine/reactor fire
+// still breaks her — a marginal one no longer does.
+export const DETONATION_FLOATING_GATE = 3.2;
 // v1.8.1 (bedding-in): a floor-resting wreck beds into the sediment
 // after her face and heading have converged — the lowest corner sinks
 // until the highest corner reads flush (excess 0). BED_MAX_M is the
@@ -4521,8 +4527,8 @@ export class Helicarrier {
     // breakup. Radius by hit severity: 10 light / 18 heavy / 28
     // detonation-class. Turret hits mark the turret roof (level, at
     // roof height); hull/pod hits mark the deck at the hit point,
-    // clamped onto the deck. (The travelling-front trail still uses
-    // addScorch — capped at 20, FIFO, transient; see residuals.)
+    // clamped onto the deck. (v1.9.12: the travelling-front trail is
+    // a mesh decal too — _frontScorch; addScorch is deleted.)
     {
       const blastR = amount >= 100 ? 28 : amount >= 40 ? 18 : 10;
       if (zoneKey.startsWith('turret:')) {
@@ -4866,7 +4872,19 @@ export class Helicarrier {
       // sink intact instead of shedding a piece, and the marginal
       // shatter (frag 2.15) becomes a partial break. Fast falls
       // (frag >= 2.36, ~80 m/s) still shatter, as physics demands.
-      const outcome = frag < 1.3 ? 'intact' : frag < 2.2 ? 'partial' : 'shatter';
+      // v1.9.12 (Nicholas, 16 Dec: "reduce fragmentation rates
+      // while keep the rooted in real world physics conditions"):
+      // the hull girder is stronger than the v1.6.6 ladder credited
+      // — boundaries 1.3 -> 2.05 and 2.2 -> 3.35. A level fall from
+      // cruise altitude (frag ~1.6 cold / ~2.8 burning with pods
+      // gone) now lands intact or partial (one break) instead of
+      // shattering; only a genuinely violent entry (fall from high
+      // altitude, nose-down/side slam, frag >= 3.35) still
+      // shatters. Same frag physics, stronger structure. Measured
+      // before/after on the 48-kill protocol (v1912 report): the
+      // first, gentler step (1.7/2.7) barely moved the distribution
+      // because cruise-altitude falls measure frag 2.7-3.0.
+      const outcome = frag < 2.05 ? 'intact' : frag < 3.35 ? 'partial' : 'shatter';
       // v1.5.0 D10 slamming shatter: entry angle decides the damage.
       // Nose-down (|pitch| > 0.25): bow-flare slamming — the bow
       // crumples and the slam load runs aft as a whipping wave.
@@ -4890,9 +4908,14 @@ export class Helicarrier {
         const fwd = { x: Math.sin(this.heading), z: -Math.cos(this.heading) };
         const ivx = fwd.x * (this.forwardSpeed || 0) * 0.3, ivz = fwd.z * (this.forwardSpeed || 0) * 0.3;
         if (outcome === 'shatter') {
-          if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, bowCrumple: true });
-          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, midshipCut: true }); // v1.6.6: flat shatter 3 cuts -> 2 (3 sections, consistent with the nose-down shatter's 2 cuts + bow crumple)
-          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: 2, mode: 'diagonal' }); // v1.7.6: side shatter 3 sections max like the other two branches — the diagonal branch re-applied the detonation energy ladder (E = 2.2 + frag*0.5 crossed 3.8) and cut a 4th section from the same impact; the impact energy is already spent in the intact/partial/shatter decision
+          // v1.9.12: a shatter breaks in two pieces unless the entry
+          // is extreme (frag >= 4.2 — high fall / steep slam), which
+          // still cuts three sections. The whipping wave fractures
+          // the girder once; a second fracture needs far more energy.
+          const shatterCuts = frag >= 4.2 ? 2 : 1;
+          if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, bowCrumple: true });
+          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, midshipCut: true });
+          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, mode: 'diagonal' });
         }
         else this.breakUp(ctx, 'water impact', { cuts: 1, energy: 1.4, impactVx: ivx, impactVz: ivz });
         return;
@@ -5116,11 +5139,15 @@ export class Helicarrier {
         // transverse down 20% -> 18%. Capsize/longitudinal/diagonal
         // unchanged. (This table is only reached from a collision or
         // a mid-fall stress breakup, so its leverage is limited.)
-        if (r < 0.15 && this.hpFrac <= 0.35) mode = 'capsize';
-        else if (r < 0.40) mode = 'crippled';
-        else if (r < 0.55) mode = 'longitudinal';
-        else if (r < 0.70) mode = 'diagonal';
-        else if (r < 0.82) mode = 'asymmetric';
+        // v1.9.12: capsize (whole-ship flooding roll) 15% -> 25% on a
+        // wreck-level hull, longitudinal 15% -> 8%, crippled 25% ->
+        // 20% — structural/fire deaths end whole or in fewer pieces
+        // more often; the violent kinds above are untouched.
+        if (r < 0.25 && this.hpFrac <= 0.35) mode = 'capsize';
+        else if (r < 0.45) mode = 'crippled';
+        else if (r < 0.53) mode = 'longitudinal';
+        else if (r < 0.68) mode = 'diagonal';
+        else if (r < 0.80) mode = 'asymmetric';
         else mode = 'transverse';
       }
     }
@@ -5185,7 +5212,10 @@ export class Helicarrier {
     // turret). Pulverised deck-slab remnants and peel strips are small
     // debris, not big pieces (capped separately in _pulveriseSegment).
     let nCuts = 1;
-    if (energy > 1.8) nCuts = 2;
+    // v1.9.12: second cut needs energy > 3.2 (was 1.8) — ordinary
+    // breakups break in TWO pieces; three sections are reserved for
+    // genuinely violent energy (detonation-class and above).
+    if (energy > 3.2) nCuts = 2;
     if (opts.cuts) nCuts = opts.cuts;
     // v1.9.4: sections are capped by the hull budget too — a second
     // (core) breakup after a crippled first breakup may only cut what
@@ -5469,13 +5499,17 @@ export class Helicarrier {
     // tear-offs — the blast is a separate energy source from the fall.
     const tearoffs = [];
     const islHit = hit.lz >= 40 && hit.lz <= 105;
-    if (reason === 'detonation' && (islHit || this.zones.bridge.hp <= 0)) {
+    // v1.9.12: island/pod shear needs detonation-class energy
+    // (>= the mid-air gate), not merely a detonation reason — a
+    // marginal cook-off that breaks the hull in two no longer also
+    // shears assemblies off it.
+    if (reason === 'detonation' && energy >= DETONATION_MIDAIR_GATE && (islHit || this.zones.bridge.hp <= 0)) {
       if (killKind === 'reactor' || killKind === 'magazine' || rng() < 0.5) {
         tearoffs.push({ at: releaseStart + 0.3 + rng() * 0.5, kind: 'island', fired: false });
       }
     }
     const deadPods = this.pods.map((p, i) => ({ p, i })).filter(o => !o.p.alive);
-    if (reason === 'detonation' && deadPods.length && rng() < 0.6) {
+    if (reason === 'detonation' && energy >= DETONATION_MIDAIR_GATE && deadPods.length && rng() < 0.6) {
       const dp = deadPods[Math.floor(rng() * deadPods.length)];
       tearoffs.push({ at: releaseStart + 0.1 + rng() * 0.4, kind: 'pod', podIdx: dp.i, fired: false });
     }
@@ -5494,7 +5528,11 @@ export class Helicarrier {
     // its turrets mounted on their hull sections and lands at 2-3
     // big pieces; only a detonation-class breakup (E >= 5) shears a
     // turret off and reaches 4.
-    if (this.shipType === 'helibattleship' && energy >= DETONATION_MIDAIR_GATE) {
+    // v1.9.12: turret shear gate 5.0 -> 7.0 — turrets are armoured
+    // barbettes; only a truly catastrophic blast (high-energy
+    // collision class) shears one off. Fire cook-offs (E ~6.1) and
+    // ordinary collision detonations (E ~6.8) keep their turrets.
+    if (this.shipType === 'helibattleship' && energy >= 7.0) {
       for (let ti = 0; ti < HB_TURRET_STATIONS.length; ti++) {
         tearoffs.push({ at: releaseStart + 0.2 + ti * 0.35 + rng() * 0.3, kind: 'turret', podIdx: ti, fired: false });
       }
@@ -5864,6 +5902,28 @@ export class Helicarrier {
     this.group.add(mesh);
     list.push(mesh);
     while (list.length > 3) { const old = list.shift(); if (old.parent) old.parent.remove(old); old.geometry.dispose(); old.material.dispose(); }
+  }
+  // v1.9.12: travelling-front scorch trail as flat deck decals.
+  // One irregular blotch (14 m across, so consecutive marks 10 m
+  // apart overlap into a continuous charred trail rather than a
+  // dotted line), lying on the deck at the local slope, capped at
+  // 20 FIFO like the sprite trail it replaces. Because it is a
+  // MESH in the ship group, fragment clones clip it to their own
+  // segment — the trail can only ever render on solid deck.
+  _frontScorch(lx, lz) {
+    const h = _dmgHash('front:' + Math.round(lx) + ':' + Math.round(lz) + ':' + this.scorches.length);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(14, 14),
+      new THREE.MeshBasicMaterial({ color: 0x070707, map: dmgAtlas().blotch, transparent: true, opacity: 0.55, depthWrite: false }));
+    mesh.rotation.set(-Math.PI / 2 + this._deckTilt(lz), 0, (h % 360) * Math.PI / 180);
+    mesh.position.set(lx, this.deckYAt(lz) + 0.6, lz);
+    mesh.name = 'frontScorch';
+    this.group.add(mesh);
+    this.scorches.push(mesh);
+    while (this.scorches.length > 20) {
+      const s = this.scorches.shift();
+      if (s.parent) s.parent.remove(s);
+      s.geometry.dispose(); s.material.dispose();
+    }
   }
   _dmgScorchMeshes(pred) {
     const mat = new THREE.MeshStandardMaterial({ color: 0x2a2a2e, roughness: 1, metalness: 0.1 });
@@ -6499,7 +6559,10 @@ export class Helicarrier {
       const clone = this.group.clone(true);
       this.group.userData.carrier = savedCarrierRef;
       const overlays = [];
-      clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup') overlays.push(o); });
+      // v1.9.12: strip sprites + fireGlow too — a sprite ignores the
+      // slice clip planes and would float unclipped off the piece
+      // (the black-orb leak). No sprite may ever enter a clone.
+      clone.traverse(o => { if (o.isSprite || o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup' || o.name === 'fireGlow') overlays.push(o); });
       for (const o of overlays) o.parent.remove(o);
       clone.updateMatrixWorld(true);
       const invM = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
@@ -6674,7 +6737,9 @@ export class Helicarrier {
       : [new THREE.Plane(new THREE.Vector3(0, 0, 1), -zc)];
     const clone = this.group.clone(true);
     const ribbons = [];
-    clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup') ribbons.push(o); });
+    // v1.9.12: strip sprites + fireGlow too (black-orb leak — see
+    // _frontScorch). A flex half must never carry an unclipped sprite.
+    clone.traverse(o => { if (o.isSprite || o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup' || o.name === 'fireGlow') ribbons.push(o); });
     for (const r of ribbons) r.parent.remove(r);
     clone.visible = false; // hidden until hingeStart (see updateBreakup)
     const mats = [];
@@ -7385,8 +7450,13 @@ export class Helicarrier {
     // to a piece clone. v1.9.6: fireGlow too — a piece never inherits
     // a glow patch (only the parent's live fires glow, and the parent
     // keeps its own glow while it survives as the core).
+    // v1.9.12: sprites too — ANY sprite in the group ignores the
+    // piece clip planes and floats unclipped off the fragment. This
+    // was the black-orb leak (travelling-front scorch sprites cloned
+    // into every piece); the trail is a mesh decal now, and this
+    // strip is defence in depth so no future sprite can recur it.
     const ribbons = [];
-    clone.traverse(o => { if (o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup' || o.name === 'fireGlow') ribbons.push(o); });
+    clone.traverse(o => { if (o.isSprite || o.name === 'crackRibbon' || o.name === 'deckRipple' || o.name === 'peelStripGroup' || o.name === 'fireGlow') ribbons.push(o); });
     for (const r of ribbons) r.parent.remove(r);
     clone.visible = true;
     const clipMats = [];
@@ -8091,19 +8161,30 @@ export class Helicarrier {
       f.intensity = Math.min(1, f.intensity + dt * 0.05);
       // v1.5.0 §6/D12 travelling fire front: the front advances along
       // the deck at 5-10 m/s (frontSpeed, set at ignite), leaving a
-      // scorch sprite every ~10 m behind it. It runs the deck length
+      // scorch mark every ~10 m behind it. It runs the deck length
       // and stops at the bow/stern — it never leaves the deck.
-      if (f.frontLz !== undefined) {
+      // v1.9.12 (Nicholas, 16 Dec: "Why are the black floating things
+      // still there??!! REMOVE THEM."): the mark is a FLAT DECAL MESH
+      // now, not the old addScorch billboard sprite. The sprite was
+      // the last black-orb emitter: it ignored the fragment clip
+      // planes, so _separatePiece/_buildFlexHalf/deck-slice clones
+      // each inherited the ship's full 20-dot trail — evenly spaced
+      // black orbs arcing through empty sky and sea around wreck
+      // fragments (his 16 Dec screenshot). A mesh decal lies on the
+      // deck, clips to the fragment segment it belongs to, and can
+      // never billboard into a floating orb. See _frontScorch.
+      // v1.9.12: the front freezes once she is sinking/capsizing —
+      // a drowned fire does not keep travelling the deck painting
+      // scorch underwater.
+      if (f.frontLz !== undefined && this.state !== 'sinking' && this.state !== 'capsizing') {
         const prevLz = f.frontLz;
         f.frontLz += f.frontDir * f.frontSpeed * dt;
         if (f.frontLz > 160 || f.frontLz < -160) f.frontDir *= -1;
         f.frontLz = Math.max(-160, Math.min(160, f.frontLz));
         f.scorchAcc = (f.scorchAcc || 0) + Math.abs(f.frontLz - prevLz);
-        if (f.scorchAcc >= 10 && ctx.vfx) {
+        if (f.scorchAcc >= 10) {
           f.scorchAcc = 0;
-          const sc = ctx.vfx.addScorch(this.group, f.frontLx, this.deckYAt(f.frontLz) + 1, f.frontLz, 12);
-          this.scorches.push(sc);
-          if (this.scorches.length > 20) { const s = this.scorches.shift(); this.group.remove(s); }
+          this._frontScorch(f.frontLx, f.frontLz);
         }
       }
       const zoneScale = f.zone === 'reactor' ? 1.5 : f.zone === 'magazine' ? 1.35 : f.zone === 'deck' ? 1.1 : f.zone.startsWith('pod:') ? 0.85 : 1;
@@ -8172,6 +8253,15 @@ export class Helicarrier {
         // in the water; the fire is drowned). HP drain and spread
         // above are untouched — mechanics, not visuals.
         const quenched = !!ctx.sea && wp.y < ctx.sea.waveHeight(wp.x, wp.z, ctx.time);
+        // v1.9.12: per-fire quench transition — the first tick the
+        // waterline takes this fire, it sighs steam at its own
+        // origin (once per fire; hysteresis via the latch, so wave
+        // wash cannot retrigger it). Sequential drowning, bow to
+        // stern / low side first, instead of a binary toggle.
+        if (quenched && !f._quenchSteam && (this.state === 'sinking' || this.state === 'capsizing')) {
+          f._quenchSteam = true;
+          ctx.vfx.steamPuff(wp.x, ctx.sea.waveHeight(wp.x, wp.z, ctx.time), wp.z);
+        }
         if (!quenched) {
         const nFl = 3 + Math.floor(f.intensity * 6);
         const fc = f.zone === 'magazine' ? [1, 0.4, 0.15] : [1, 0.65, 0.2];
@@ -8259,7 +8349,19 @@ export class Helicarrier {
         // smoke sprite count (each puff lives 4.5 s, so ~15 live per
         // fire instead of ~23, inside the pool with room to spare).
         f.smokeTick = (f.smokeTick || 0) + 1;
-        if (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1 && f.smokeTick % 2 === 0) {
+        // v1.9.12: smoke also on a SINKING/CAPSIZING ship while the
+        // fire origin is above the water (the !quenched block above)
+        // and descent is flooding-slow (vy > -3; flooding max is
+        // 2.5 m/s). Before, a burning wreck showed flames with NO
+        // smoke column through the whole sinking — the distance read
+        // halved exactly during the spectacle. Falling/breaking-up
+        // ships still vent nothing (the orb gate stands), and the
+        // plunge (vy -> -10) closes the gate again; puffs already
+        // emitted rise from where the fire drowned, a continuous
+        // column at 0.3 s cadence, not dots.
+        const smokeGate = (this.state === 'alive' && this.breakState === 'none' && (this.liftThrustNow || 0) >= 1 && this.vy >= -1)
+          || ((this.state === 'sinking' || this.state === 'capsizing') && this.vy > -3);
+        if (smokeGate && f.smokeTick % 2 === 0) {
           const smokeCol = f.zone === 'reactor' ? 0xd8ecf2 : burnFrac > 0.5 ? 0x0a0a0a : (f.zone === 'magazine' ? 0x241812 : 0x141414);
           // v1.9.4 item 4b: a mature fire's smoke is bigger and
           // darker (×1.15 size, opacity 0.5 -> 0.62) — the column
@@ -8304,7 +8406,12 @@ export class Helicarrier {
             this._fireGlow[fz] = glow;
           }
           const flick = 0.5 * Math.sin((ctx.time || 0) * 37 + f.lz) + 0.5 * Math.sin((ctx.time || 0) * 23 + f.lx * 0.7);
-          glow.material.opacity = quenched ? 0 : 0.35 * (1 + 0.25 * flick);
+          // v1.9.12: quench fades the glow over ~0.5 s (lerp per
+          // 0.15 s tick) instead of snapping it off the frame the
+          // waterline crosses the fire origin — a drowning fire
+          // dims, it does not switch off.
+          const glowTarget = quenched ? 0 : 0.35 * (1 + 0.25 * flick);
+          glow.material.opacity += (glowTarget - glow.material.opacity) * 0.35;
           glow.scale.setScalar(Math.max(8, f.height * 0.55) / glow.userData.r0);
           glow.position.set(gx, this.deckYAt(gz) + 0.7, gz);
           glow.rotation.x = -Math.PI / 2 + this._deckTilt(gz);
@@ -8877,7 +8984,14 @@ export class Helicarrier {
         // an upper bound (she is still accelerating), so 3 s of it
         // guarantees the first release happens in the air.
         const ttw = (this.y - seaH0) / Math.max(1, speed);
-        if (speed > 25 && ttw > 3 && this._brkRng() < stress * 0.05) { this.breakUp(ctx, this.fires.length ? 'fire' : 'stressed in the fall'); return; }
+        // v1.9.12: mid-fall structural failure now requires a
+        // wreck-level hull (hpFrac <= 0.35 — the same badly-damaged
+        // condition as Nicholas's R11 tear-off gate) and the stress
+        // rate drops 0.05 -> 0.02 per check. A ship killed by pod
+        // loss with her hull girder largely intact rides the fall
+        // down whole and the water-impact ladder decides; only a
+        // hull already torn to wreck level comes apart in the air.
+        if (speed > 25 && ttw > 3 && this.hpFrac <= 0.35 && this._brkRng() < stress * 0.02) { this.breakUp(ctx, this.fires.length ? 'fire' : 'stressed in the fall'); return; }
       }
       // v1.5.0 §3 freefall breakup: aerodynamic load grows with v²
       // and finishes already-weakened damage — a cracked deck, a
@@ -8975,7 +9089,11 @@ export class Helicarrier {
         // Progress fraction for the bubble cadence (was cap.sinkT).
         const f = Math.max(0, Math.min(1, (capStartY - this.y) / Math.max(1, capStartY - capRestY)));
         this.bubbleT = (this.bubbleT || 0) - dt;
-        if (this.bubbleT <= 0 && f < 0.9) { this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, cap.impactY, this.z, 6 + Math.floor(f * 8), 200); }
+        // v1.9.12: bubble diet (see vfx.bubbles) + capsize gets the
+        // boil/foam surface signature it never had.
+        if (this.bubbleT <= 0 && f < 0.9 && ctx.vfx.liveParticles() < 1200) { this.bubbleT = 0.4 - 0.22 * Math.min(1, f / 0.7); ctx.vfx.bubbles(this.x, cap.impactY, this.z, 3 + Math.floor(f * 4), 160); }
+        this.boilT = (this.boilT || 0) - dt;
+        if (this.boilT <= 0 && f < 0.9) { this.boilT = 0.45; ctx.vfx.sinkSurface(this.x, cap.impactY, this.z, 333); }
         if (cap._baseY <= capRestY || cap.t > 600) {
           this.state = 'rested';
           // v1.7.2: slope tilt first, so the rest snap uses the tilted attitude.
@@ -9235,7 +9353,15 @@ export class Helicarrier {
       // The deck edge is under: the flooding phase ends and the plunge
       // begins (judged on the visual y, so the settle and the swell
       // count — the deck goes under when the SHIP is that deep).
-      if (!climbingOut && this._sinkPhase === 0 && this.y <= this._sinkPlungeY) this._sinkPhase = 1;
+      if (!climbingOut && this._sinkPhase === 0 && this.y <= this._sinkPlungeY) {
+        this._sinkPhase = 1;
+        // v1.9.12: plunge entry is a visible beat — the deck goes
+        // under: a foam ring races out and, if she is still burning
+        // above the waterline, a steam burst as the sea takes the
+        // fires. One-shot, pool-guarded inside vfx.
+        ctx.vfx.sinkRing(this.x, this.impactY, this.z);
+        if (this.fires.length) ctx.vfx.steamBurst(this.x, this.impactY, this.z);
+      }
       // v1.5.0 §4.2: flooding is a CASCADE, not a fill — the list
       // grows in steps as compartments flood (each step adds ~3.5°
       // toward the damage side), and the trim is set by where the
@@ -9251,10 +9377,17 @@ export class Helicarrier {
       const floodTopY = (this._draftY !== undefined && this._draftY !== null) ? this._draftY : startY;
       const floodSpan = Math.max(1, floodTopY - this._sinkPlungeY);
       const floodProg = Math.max(0, Math.min(1, (floodTopY - this.y) / floodSpan));
-      if (this._sinkFloodStage === 0 && floodProg >= 0.25) { this._sinkFloodStage = 1; this.sinkRollTarget += floodSide * 0.06; }
-      if (this._sinkFloodStage === 1 && floodProg >= 0.5) { this._sinkFloodStage = 2; this.sinkRollTarget += floodSide * 0.06; }
-      if (this._sinkFloodStage === 2 && floodProg >= 0.75) { this._sinkFloodStage = 3; this.sinkRollTarget += floodSide * 0.06; }
-      this._sinkTrimTarget = -0.05; // bow-first
+      // v1.9.12: the flooding list develops CONTINUOUSLY with
+      // floodProg (compartment flooding is progressive, not three
+      // ratchet clicks at 25/50/75%), to the same total the three
+      // +0.06 steps reached, scaled by how holed she is (floodFrac)
+      // — a shattered hull lists harder as she floods than a lightly
+      // damaged one. Bow trim likewise scales (below). The roll-rate
+      // cap downstream is unchanged.
+      if (this._sinkRollBase === undefined || this._sinkRollBase === null) this._sinkRollBase = this.sinkRollTarget;
+      this.sinkRollTarget = this._sinkRollBase + floodSide * 0.18 * (0.7 + 0.6 * (this.floodFrac || 0)) * floodProg;
+      this._sinkFloodStage = floodProg >= 0.75 ? 3 : floodProg >= 0.5 ? 2 : floodProg >= 0.25 ? 1 : 0; // probe compat
+      this._sinkTrimTarget = -(0.03 + 0.07 * (this.floodFrac || 0)); // bow-first, harder when holed
       this.pitch += (this._sinkTrimTarget - this.pitch) * Math.min(1, dt * 0.2);
       const rollErr = this.sinkRollTarget - this.roll;
       this.roll += Math.max(-0.035 * dt, Math.min(0.035 * dt, rollErr));
@@ -9324,11 +9457,13 @@ export class Helicarrier {
       }
       this.bubbleT = (this.bubbleT || 0) - dt;
       // v1.5.0 §4.2: bubbles/boil INCREASE as trapped air is forced
-      // out, then stop when the hull is full (interval 0.12 -> 0.04 s
-      // to f = 0.7, silent past f = 0.9).
-      if (this.bubbleT <= 0 && f < 0.9) {
-        this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7);
-        ctx.vfx.bubbles(this.x, this.impactY, this.z, 6 + Math.floor(f * 8), 200);
+      // out, then stop when the hull is full (silent past f = 0.9).
+      // v1.9.12 pool diet: interval 0.12->0.04 s was ~275-325
+      // spawns/s (~1,100-1,300 live per ship); now 0.4->0.18 s with
+      // half the count and a pool guard — same read, ~1/6 the pool.
+      if (this.bubbleT <= 0 && f < 0.9 && ctx.vfx.liveParticles() < 1200) {
+        this.bubbleT = 0.4 - 0.22 * Math.min(1, f / 0.7);
+        ctx.vfx.bubbles(this.x, this.impactY, this.z, 3 + Math.floor(f * 4), 160);
         // v1.7.4: a bubble trail rises from the hull itself for the
         // underwater view (guarded — the surface bubbles above are not).
         if (this.y < -5 && ctx.vfx.liveParticles() < 1200) {
@@ -9336,7 +9471,18 @@ export class Helicarrier {
         }
       }
       this.boilT = (this.boilT || 0) - dt;
-      if (this.boilT <= 0 && f > 0.15 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.sinkSurface(this.x, this.impactY, this.z, 333); }
+      // v1.9.12: the boil starts at the surface (draft settle /
+      // flooding), not only past f = 0.15 of the whole drop — on a
+      // deep sink f = 0.15 is ~70 m down, so the surface above a
+      // flooding hull was glassy for the first half-minute.
+      if (this.boilT <= 0 && (this.y > this.impactY - 40 || f > 0.15) && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); ctx.vfx.sinkSurface(this.x, this.impactY, this.z, 333); }
+      // v1.9.12: foam collar at the waterline while she settles to
+      // her draft and floods at the surface (phase 0, near impactY).
+      this._collarT = (this._collarT || 0) - dt;
+      if (this._collarT <= 0 && this._sinkPhase === 0 && this.y > this.impactY - 25) {
+        this._collarT = 0.35;
+        ctx.vfx.foamCollar(this.x, this.impactY, this.z, this.heading, CARRIER_LEN);
+      }
       // v1.7.4: the expanding foam ring, on its own slow timer (see the
       // piece branch — same signature for a whole sinking hull).
       this._sinkRingT = (this._sinkRingT || 0) - dt;
@@ -9376,9 +9522,12 @@ export class Helicarrier {
           vx: this.vx || 0, vz: this.vz || 0, born: ctx.time,
           burning: this.fires.length > 0, // v1.5.0 D12: burning slick
         });
+        // v1.9.12: final gasp tightened — was 4 dark sprites scattered
+        // ±50 m at opacity 0.7, readable as detached dark blobs on the
+        // sea. Now clustered over the wreck site, paler, and rising.
         for (let i = 0; i < 4; i++) {
-          const s = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 100, this.impactY + 1, this.z + (Math.random() - 0.5) * 100, 4, 12, 12, 0.1, 0x3a2a1a, 0.7);
-          s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2;
+          const s = ctx.vfx.spawnSprite(this.x + (Math.random() - 0.5) * 60, this.impactY + 1, this.z + (Math.random() - 0.5) * 60, 4, 14, 10, 0.1, 0x4a3a2a, 0.45);
+          s.vx = (Math.random() - 0.5) * 2; s.vz = (Math.random() - 0.5) * 2; s.vy = 1.5;
         }
         if (ctx.onCarrierLost) ctx.onCarrierLost(this);
       }

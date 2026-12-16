@@ -724,10 +724,24 @@ export class VFX {
     this.spawnSprite(x, y + 2, z, 2.0, 40, 40, 1.5, 0xd8ecf2, 0.5);
   }
   bubbles(x, y, z, n, spread) {
+    // v1.9.12 pool diet: life 4.0 -> 2.2 s and gentler rise — the
+    // old stream held ~1,100-1,700 live particles per sinking ship
+    // (of 2400) and rose 26-34 m ABOVE the sea as pale dots. Now a
+    // surface boil that stays at the surface.
     for (let i = 0; i < n; i++) {
       this.spawnParticle(x + (Math.random() - 0.5) * spread, y + Math.random() * 2, z + (Math.random() - 0.5) * spread,
-        (Math.random() - 0.5) * 1.5, 2.5 + Math.random() * 2, (Math.random() - 0.5) * 1.5,
-        4.0, 0.8, 0.9, 1, 2);
+        (Math.random() - 0.5) * 1.5, 1.2 + Math.random() * 1.3, (Math.random() - 0.5) * 1.5,
+        2.2, 0.8, 0.9, 1, 0.8);
+    }
+  }
+  // v1.9.12: one fire drowning — a small steam sigh at the fire's
+  // own origin (3 sprites, pool-guarded), not the ship-centre burst.
+  steamPuff(x, y, z) {
+    if (this.liveSprites() >= 300) return;
+    for (let i = 0; i < 3; i++) {
+      const s = this.spawnSprite(x + (Math.random() - 0.5) * 10, y + 2 + Math.random() * 3, z + (Math.random() - 0.5) * 10,
+        3.0, 16 + Math.random() * 10, 14 + Math.random() * 8, 0.35, 0xe8f2f6, 0.4, false, 'smoke');
+      s.vy = 2.5 + Math.random() * 1.5;
     }
   }
   boil(x, y, z, size) {
@@ -758,12 +772,31 @@ export class VFX {
     // Starts 30 m, grows ~25%/s for 4 s to ~80 m, pale, fading.
     this.spawnSprite(x, y + 1, z, 4.0, 30, 30, 0.25, 0xd8ecf2, 0.45);
   }
-  addScorch(parent, lx, ly, lz, scale) {
-    const m = new THREE.SpriteMaterial({ map: this.softTex, color: 0x050505, transparent: true, opacity: 0.9, depthWrite: false });
-    const sp = new THREE.Sprite(m);
-    sp.position.set(lx, ly, lz);
-    sp.scale.set(scale, scale, 1);
-    parent.add(sp);
-    return sp;
+  // v1.9.12: foam collar — the waterline lap around a hull settling
+  // to her draft / flooding at the surface. Six flat pale foam
+  // patches along both hull sides (bow/mid/stern), short-lived and
+  // pool-guarded, so the ship reads as displacing water while she
+  // floats and floods instead of sitting on a glassy sea. heading
+  // in radians (game convention: fwd = (sin h, -cos h)).
+  foamCollar(x, y, z, heading, len = 333) {
+    if (this.liveSprites() >= 300) return;
+    const fx = Math.sin(heading), fz = -Math.cos(heading);
+    const rx = Math.cos(heading), rz = Math.sin(heading);
+    for (const along of [-0.38, 0, 0.38]) {
+      for (const side of [-1, 1]) {
+        const px = x + fx * along * len + rx * side * 36;
+        const pz = z + fz * along * len + rz * side * 36;
+        const s = this.spawnSprite(px, y + 0.8, pz, 2.2, 70, 22, 0.12, 0xe4f0f4, 0.32);
+        s.vx = rx * side * 1.2; s.vz = rz * side * 1.2; // lap outward
+      }
+    }
   }
+  // v1.9.12: addScorch() REMOVED. It created a black billboard
+  // sprite parented to the ship group; fragment clones inherited it
+  // unclipped (sprites ignore clip planes), drawing dotted black
+  // orb lines through empty sky/sea around wreck pieces — Nicholas,
+  // 16 Dec 2026: "Why are the black floating things still there??!!
+  // REMOVE THEM." Scorch marks are flat mesh decals on the deck now
+  // (carrier.js _frontScorch / _dmgDecal / _dmgBlast). Do not
+  // reintroduce a group-parented sprite.
 }

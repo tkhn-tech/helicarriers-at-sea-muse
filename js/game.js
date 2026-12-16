@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1911';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1911';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1911';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1911';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1911';
-import { GameAudio } from './audio.js?v=1911';
-import { AirDefenseSystem } from './airdefense.js?v=1911';
-import { RailgunSystem } from './railgun.js?v=1911'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1911';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1912';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1912';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1912';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1912';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1912';
+import { GameAudio } from './audio.js?v=1912';
+import { AirDefenseSystem } from './airdefense.js?v=1912';
+import { RailgunSystem } from './railgun.js?v=1912'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1912';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -1306,14 +1306,29 @@ function zoneLine(c) {
   }
   if (c.state === 'sinking') {
     // v1.9.7: rate and ETA read from the live sink model — the rate
-    // is the current descent speed (sinkRate), the ETA is the
-    // remaining drop over that rate, not the old sink clock. (Early
-    // in the sink the rate is the slow flooding rate, so the ETA
-    // reads long until the plunge starts — that is what the ship is
-    // actually doing.)
+    // is the current descent speed (sinkRate).
+    // v1.9.12: the ETA integrates the TWO-PHASE model instead of
+    // dividing the whole remaining drop by the current rate. The old
+    // division over-read badly during the flooding phase (a deep
+    // sink at 1 m/s flooding read ~460 s when the plunge would take
+    // her down in ~70 s — the v1.9.7 audit residual). Now: flooding
+    // drop at _sinkFloodV, then the drag-limited plunge integrated
+    // in 0.5 s steps to _sinkVTerm. Display only — the sink itself
+    // is unchanged.
     const rate = c.sinkRate || 0;
     const restY = (c._sinkRestY !== undefined && c._sinkRestY !== null) ? c._sinkRestY : Math.max(c._floorRestY(), c._supportRestY());
-    const eta = rate > 0.05 ? Math.ceil(Math.max(0, c.y - restY) / rate) : null;
+    let eta = null;
+    if (c._sinkPhase === 1) {
+      eta = rate > 0.05 ? Math.ceil(Math.max(0, c.y - restY) / rate) : null;
+    } else if (c._sinkFloodV) {
+      const plungeY = (c._sinkPlungeY !== undefined && c._sinkPlungeY !== null) ? c._sinkPlungeY : c.y;
+      const floodT = Math.max(0, c.y - plungeY) / Math.max(0.05, c._sinkFloodV);
+      const plungeDrop = Math.max(0, plungeY - restY);
+      const vT = c._sinkVTerm || 10;
+      let t = 0, v = c._sinkFloodV, d = 0;
+      while (d < plungeDrop && t < 600) { v += (vT - v) * (1 - Math.exp(-0.5 / 3)); d += v * 0.5; t += 0.5; }
+      eta = Math.ceil(floodT + t);
+    }
     extra += `<br><span class="sink">💀 SINKING ${Math.round(c.floodFrac * 100)}% flooded · ${rate.toFixed(1)} m/s · ~${eta === null ? '—' : eta + 's'} to seabed</span>`;
   } else if (c.state === 'capsizing') {
     extra += `<br><span class="sink">💀 CAPSIZING — listing ${Math.round(Math.abs(c.list) * 57.3)}°</span>`;
