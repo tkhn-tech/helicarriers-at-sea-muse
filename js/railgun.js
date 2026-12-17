@@ -92,7 +92,7 @@ export const TURRET_AIM_TOL = 0.05;     // rad — turret must be on target to f
 // HOW the turret arrives, never WHERE it may point (gun rule).
 export const HB_SLEW_YAW_ACCEL = 0.55;  // rad/s^2 traverse spool-up (max rate still TURRET_SLEW_YAW)
 export const HB_SLEW_ELEV_ACCEL = 0.45; // rad/s^2 elevation spool-up (max rate still TURRET_SLEW_ELEV)
-export const HB_CHARGE_T = 3.5;         // s of charge-up glow before a salvo (ventral keeps 2 s)
+export const HB_CHARGE_T = 6.0;         // v1.9.14: 3.5 -> 6.0 s longer, phased charge build (ventral keeps 2 s); no firing delay/reload change — charge is a tell over the reload tail
 export const HB_RECOIL_SLIDE = 2.4;     // m of barrel slide at full recoil (ventral keeps 1.2)
 
 // Zone anchors (local deck coords) for the rocket blast falloff — the same
@@ -119,7 +119,7 @@ const _v2 = new THREE.Vector3();
 const BEAM_COLOR = { player: 0x00ff44, enemy: 0xff2a1a };
 const BEAM_CORE_R = 1.6, BEAM_GLOW_R = 6;
 const BEAM_FADE = 0.4; // s after the slug dies
-const BEAM_MAX_PER_SYS = 16; // v1.9.0: a battleship salvo is 12 slugs — 8 beams would drop a third of them
+const BEAM_MAX_PER_SYS = 24; // v1.9.14: soft cap — a live slug's beam is never stolen (see _spawnBeam)
 const _UP = new THREE.Vector3(0, 1, 0);
 const _beamV = new THREE.Vector3();
 const _beamDir = new THREE.Vector3();
@@ -910,41 +910,90 @@ export class RailgunSystem {
     // Fallback: bow deck point (turret geometry not built — probes).
     return c.deckPoint(gunIdx === 0 ? -1.6 : 1.6, -150);
   }
-  _fireGun(def, gunIdx, ctx) {
+  // v1.9.14 beam rule (Nicholas, 17 Dec): beams travel only FROM
+  // the muzzle and OUTWARD, never through their own ship. The BB
+  // muzzle anchor sits 0.81 m INSIDE the barrel tip (measured:
+  // anchor z -145.69, tip -146.5), so the old beam/slug origin was
+  // inside the barrel and the first 0.8 m of every trail phased
+  // through muzzle geometry. Exit origin = anchor + barrel-axis
+  // offset past the tip (HB 1.0 m, ventral anchor is at the tip
+  // so 0.15 m). Barrel axis from the turret pose, ship-local ->
+  // world via the carrier group.
+  _barrelDirWorld(def, out) {
+    const st = def.kind === 'ventral' ? this : def;
+    const yaw = st.trainYaw || 0;
+    const elev = (def.kind === 'ventral' ? this.elev : def.elevAng) || 0;
+    out.set(Math.sin(yaw) * Math.cos(elev), Math.sin(elev), -Math.cos(yaw) * Math.cos(elev));
+    return out.transformDirection(this.carrier.group.matrixWorld).normalize();
+  }
+  _muzzleExitWorld(def, gunIdx, out) {
+    const exit = this._muzzleWorld(def, gunIdx, out || new THREE.Vector3());
+    const dir = this._barrelDirWorld(def, _beamV);
+    return exit.addScaledVector(dir, def.kind === 'hb' ? 1.0 : 0.15);
+  }
+  // Exact own-ship ray test for one prepared shot: raycast the
+  // firing ship's actual meshes from the muzzle exit along the
+  // slug's real direction (lead + dispersion included — the arc
+  // gate only sees the target-centre bearing). Any own structure
+  // on that line (sister barrel, mast, pod, parked jet) holds the
+  // shot; dispersion re-rolls next frame, a real obstruction holds
+  // until it moves. Charge/muzzle glow and near-invisible blur
+  // discs are not solid and are excluded.
+  _ownShipRayBlocked(exit, dir, far) {
+    const c = this.carrier;
+    if (!this._ownMeshes) {
+      this._ownMeshes = [];
+      c.group.traverse(o => { if (o.isMesh) this._ownMeshes.push(o); });
+    }
+    const meshes = this._ownMeshes.filter(o => {
+      if (!o.visible || o.name === 'hbChargeOrb' || o.name === 'turretMuzzleGlow') return false;
+      let p = o.parent;
+      while (p && p !== c.group) { if (!p.visible) return false; p = p.parent; }
+      const m = Array.isArray(o.material) ? o.material[0] : o.material;
+      if (m && m.transparent && m.opacity < 0.5) return false;
+      return true;
+    });
+    c.group.updateMatrixWorld(true);
+    const hits = new THREE.Raycaster(exit, dir, 0, far).intersectObjects(meshes, false);
+    return hits.length ? hits[0] : null;
+  }
+  // Prepare one barrel's shot (aim, exit, direction) and validate
+  // it against the beam rule. Returns null when the exact line
+  // would phase through the firing ship — caller holds fire and
+  // does not consume reload. Salvos prepare all barrels first so
+  // a blocked barrel holds the whole salvo, never a partial one.
+  _prepareShot(def, gunIdx) {
     const c = this.carrier;
     const tgt = this.target;
-    if (!tgt) return;
+    if (!tgt) return null;
     const range = Math.hypot(tgt.x - c.x, tgt.y - c.y, tgt.z - c.z);
     const tof = range / RAILGUN_MUZZLE_V;
-    // Lead-predicted aim (SAM 0.3 s lead, generalised to time-of-flight).
     let ax = tgt.x + (tgt.vx || 0) * tof;
     const ay = tgt.y + (tgt.vy || 0) * tof;
     let az = tgt.z + (tgt.vz || 0) * tof;
-    // v1.7.0: aim dispersion — a mount that always hit the exact centre
-    // would put every 40-damage slug into the reactor (150 HP) and kill
-    // a carrier in 4 hits (~16 s, verified by v17-gundiag: both carriers
-    // 'gone' at 3 hits each). A real mount has dispersion; spread the
-    // aim ±25 m across the beam and ±120 m along the hull (in the
-    // target's local frame, via its group quaternion) so hits land
-    // across zones — reactor ~1/3, bridge/magazine/engines/deck the
-    // rest — while staying on the hull (beam ±34 m, length ±166 m).
-    // The lead prediction is unchanged; the dispersion only spreads
-    // WHERE on the hull the slug lands, not whether it hits.
     _v.set((Math.random() - 0.5) * 50, 0, (Math.random() - 0.5) * 240).applyQuaternion(tgt.group.quaternion);
     ax += _v.x; az += _v.z;
-    // The damage zone resolves from the AIM point (the dispersed point
-    // on the hull), not the entry point: the hit test returns the first
-    // sample inside the box, which for a dead-ahead shot is the bow face
-    // (lz≈−166 → magazine), so resolving from it put every slug into
-    // the magazine (120 HP) and killed a carrier in 3 hits — the
-    // dispersion above changed nothing. The slug flies straight to the
-    // aim point, so the aim point is where it lands.
     const aimL = tgt.localFromWorld(ax, az);
-    const aimLx = clamp(aimL.lx, -34, 34), aimLz = clamp(aimL.lz, -166, 166);
-    const muzzle = this._muzzleWorld(def, gunIdx, _v);
-    const dx = ax - muzzle.x, dy = ay - muzzle.y, dz = az - muzzle.z;
-    const dl = Math.hypot(dx, dy, dz) || 1;
-    const dir = _v2.set(dx / dl, dy / dl, dz / dl);
+    const exit = this._muzzleExitWorld(def, gunIdx, new THREE.Vector3());
+    const dir = new THREE.Vector3(ax - exit.x, ay - exit.y, az - exit.z);
+    const dl = dir.length() || 1;
+    dir.divideScalar(dl);
+    const blocked = this._ownShipRayBlocked(exit, dir, Math.min(800, dl + 50));
+    if (blocked) { this.beamHolds = (this.beamHolds || 0) + 1; return null; }
+    return { exit, dir, aimLx: clamp(aimL.lx, -34, 34), aimLz: clamp(aimL.lz, -166, 166) };
+  }
+  _fireGun(def, gunIdx, ctx, shot) {
+    const c = this.carrier;
+    const tgt = this.target;
+    if (!tgt) return false;
+    // Aim (lead + v1.7.0 dispersion ±25 m across / ±120 m along the
+    // target hull, damage zone from the aim point) is prepared and
+    // beam-validated in _prepareShot; a blocked line holds fire.
+    if (!shot) shot = this._prepareShot(def, gunIdx);
+    if (!shot) return false;
+    const aimLx = shot.aimLx, aimLz = shot.aimLz;
+    const muzzle = shot.exit;
+    const dir = shot.dir;
     const slug = new RailgunSlug(
       { x: muzzle.x, y: muzzle.y, z: muzzle.z },
       { x: dir.x, y: dir.y, z: dir.z },
@@ -974,23 +1023,25 @@ export class RailgunSystem {
     // Muzzle flash + tracer (v1.7.7: flash sprite bigger/brighter for the
     // ventral mount — the flash is the gun's visible signature from below).
     if (ctx.vfx && ctx.vfx.liveParticles() < 1200) {
-      ctx.vfx.burst(muzzle.x, muzzle.y, muzzle.z, 10, [1, 0.8, 0.4], 6, 2);
+      // v1.9.14 beam rule: flash/burst centred OUTBOARD of the exit
+      // plane, blown outward — nothing spawns inside the barrel.
+      ctx.vfx.burst(muzzle.x + dir.x * 3, muzzle.y + dir.y * 3, muzzle.z + dir.z * 3, 10, [1, 0.8, 0.4], 6, 2);
       if (def.kind === 'hb') {
         // v1.9.13: battleship muzzle signature per barrel — white-hot
         // core + orange flash (additive 'fire', so it GLOWS at play
         // distance), a brief pale heat-shimmer puff blown forward off
         // the muzzle, and a grey smoke wisp that drifts up/back and
         // lingers over the turret after the salvo. ~+2 sprites/barrel.
-        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.32, 15, 15, 1.1, 0xffffff, 1, false, 'fire');
-        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.45, 27, 27, 1.0, 0xffa040, 0.95, false, 'fire');
+        ctx.vfx.spawnSprite(muzzle.x + dir.x * 2, muzzle.y + dir.y * 2, muzzle.z + dir.z * 2, 0.32, 9, 9, 1.1, 0xffffff, 1, false, 'fire'); // v1.9.14 flash thinned per barrel, centred outboard
+        ctx.vfx.spawnSprite(muzzle.x + dir.x * 3, muzzle.y + dir.y * 3, muzzle.z + dir.z * 3, 0.45, 15, 15, 1.0, 0xffa040, 0.95, false, 'fire'); // v1.9.14
         const shim = ctx.vfx.spawnSprite(muzzle.x + dir.x * 14, muzzle.y + dir.y * 14, muzzle.z + dir.z * 14,
-          0.55, 13, 13, 2.2, 0xe8f2f6, 0.2, false, 'smoke');
+          0.55, 9, 9, 2.2, 0xe8f2f6, 0.2, false, 'smoke'); // v1.9.14
         shim.vx = dir.x * 26; shim.vy = dir.y * 26 + 3; shim.vz = dir.z * 26;
         const sm = ctx.vfx.spawnSprite(muzzle.x, muzzle.y + 2, muzzle.z,
           2.4, 10, 10, 0.45, 0x9aa2a8, 0.38, false, 'smoke');
         sm.vx = -dir.x * 5; sm.vy = 4.5; sm.vz = -dir.z * 5;
       } else {
-        ctx.vfx.spawnSprite(muzzle.x, muzzle.y, muzzle.z, 0.4, 20, 20, 1, 0xffa040, 0.95);
+        ctx.vfx.spawnSprite(muzzle.x + dir.x * 3, muzzle.y + dir.y * 3, muzzle.z + dir.z * 3, 0.4, 20, 20, 1, 0xffa040, 0.95);
       }
       for (let i = 0; i < 8; i++) {
         const f = 0.05 + Math.random() * 0.1;
@@ -999,7 +1050,8 @@ export class RailgunSystem {
           dir.x * 900, dir.y * 900, dir.z * 900, 0.25, 1, 0.85, 0.5, 0);
       }
     }
-    if (ctx.audio && ctx.audio.railgun) ctx.audio.railgun();
+    if (ctx.audio && ctx.audio.railgun && (def.kind !== 'hb' || gunIdx === 0)) ctx.audio.railgun(); // v1.9.14: one crack per 3-barrel salvo, not three stacked
+    return true;
   }
   // v1.7.1: tracer beam for one slug — additive core + glow cylinders
   // muzzle -> slug, plus a glowing head sprite at the slug itself.
@@ -1012,7 +1064,13 @@ export class RailgunSystem {
   _spawnBeam(slug, def, gunIdx, ctx) { // v1.9.0: def + gunIdx, so the beam tracks the firing turret's live muzzle
     const scene = ctx.scene || this._scene;
     if (!scene || !ctx.vfx) return;
-    if (this.beams.length >= BEAM_MAX_PER_SYS) this._removeBeam(this.beams[0]);
+    // v1.9.14: never steal a LIVE slug's beam — reclaim only a
+    // fading (dead-slug) beam; if every beam is live, exceed the
+    // soft cap rather than erase a trail mid-flight.
+    if (this.beams.length >= BEAM_MAX_PER_SYS) {
+      const faded = this.beams.find(b => b.fade !== null);
+      if (faded) this._removeBeam(faded);
+    }
     const color = BEAM_COLOR[this.carrier.side] ?? 0xffffff;
     const hb = def && def.kind === 'hb'; // v1.9.13: battleship slug read (ventral beam unchanged)
     // Core: NORMAL blending, near-opaque — a solid vivid line that reads
@@ -1030,7 +1088,7 @@ export class RailgunSystem {
     core.frustumCulled = false; glow.frustumCulled = false;
     const headMat = new THREE.SpriteMaterial({ map: ctx.vfx.softTex, color, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
     const head = new THREE.Sprite(headMat);
-    head.scale.set(hb ? 19 : 16, hb ? 19 : 16, 1);
+    head.scale.set(hb ? 11 : 16, hb ? 11 : 16, 1); // v1.9.14: HB head thinned so 3 trails stay distinct at 4.2 m spacing
     scene.add(core); scene.add(glow); scene.add(head);
     // v1.9.13: the slug itself — a short white-hot elongated core at
     // the head of the trail, aligned to the velocity vector, so at
@@ -1040,12 +1098,20 @@ export class RailgunSystem {
       slugCoreMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthWrite: false, fog: true });
       slugCore = new THREE.Mesh(beamGeometry(), slugCoreMat);
       slugCore.frustumCulled = false;
-      slugCore.scale.set(0.7, 16, 0.7);
+      slugCore.scale.set(0.55, 13, 0.55); // v1.9.14 thinned
       slugCore.position.set(slug.x, slug.y, slug.z);
       scene.add(slugCore);
     }
     this.beams.push({
       slug, def, gunIdx, core, glow, head, coreMat, glowMat, headMat, fade: null, hb, slugCore, slugCoreMat,
+      // v1.9.14 beam rule: origin anchored in SHIP-LOCAL space at
+      // the muzzle exit (not the live turret muzzle — recoil/train
+      // after firing must not drag the beam backward through the
+      // barrel or across the ship). rawStart/rawEnd are the
+      // unclipped segment; start is the rendered, own-ship-clipped
+      // start computed in _updateBeams.
+      originLocal: this.carrier.group.worldToLocal(new THREE.Vector3(slug.x, slug.y, slug.z)),
+      rawStart: new THREE.Vector3(slug.x, slug.y, slug.z),
       start: new THREE.Vector3(slug.x, slug.y, slug.z),
       end: new THREE.Vector3(slug.x, slug.y, slug.z),
     });
@@ -1060,19 +1126,84 @@ export class RailgunSystem {
     const i = this.beams.indexOf(b);
     if (i >= 0) this.beams.splice(i, 1);
   }
+  // v1.9.14 beam rule: clip the rendered segment against the
+  // firing ship's own solids (carrier-local analytic test, margin
+  // = glow radius). The exact shot gate already proved the line
+  // clear at firing; this covers ship motion during flight/fade
+  // sweeping the segment across structure. Rendered start moves
+  // to just past the last own-solid sample — the beam can shorten
+  // at the ship, never phase through her.
+  _clipBeamStart(b) {
+    const c = this.carrier;
+    b.start.copy(b.rawStart);
+    if (!c._ownShipSolidAt) return;
+    const a = c.group.worldToLocal(b.rawStart.clone());
+    const e = c.group.worldToLocal(b.end.clone());
+    const dx = e.x - a.x, dy = e.y - a.y, dz = e.z - a.z;
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 0.5) return;
+    const margin = b.hb ? 2.0 : BEAM_GLOW_R;
+    // Barrel capsules at CURRENT turret poses: recoil/train after
+    // firing can swing a muzzle into the frozen beam (natural-round
+    // sample caught a fading beam through its own muzzle brake).
+    // Barrels protrude beyond the analytic turret boxes, so they
+    // get their own capsule test in the clip sampling.
+    const capsules = [];
+    for (const def of c.turretDefs) {
+      const st = def.kind === 'ventral' ? this : def;
+      const yaw = st.trainYaw || 0;
+      const elev = (def.kind === 'ventral' ? this.elev : def.elevAng) || 0;
+      const cb = Math.cos(yaw), sb = Math.sin(yaw), ce = Math.cos(elev), se = Math.sin(elev);
+      const ddx = sb * ce, ddy = se, ddz = -cb * ce;
+      const offs = def.kind === 'hb' ? [-4.2, 0, 4.2] : [-1.6, 1.6];
+      const r0 = def.kind === 'hb' ? 3.5 : 0, r1 = def.kind === 'hb' ? 26.7 : 16.15;
+      for (const off of offs) {
+        capsules.push({
+          ax: def.pivot.x + cb * off + ddx * r0, ay: def.pivot.y + ddy * r0, az: def.pivot.z + sb * off + ddz * r0,
+          bx: def.pivot.x + cb * off + ddx * r1, by: def.pivot.y + ddy * r1, bz: def.pivot.z + sb * off + ddz * r1,
+          rad: margin + (def.kind === 'hb' ? 1.2 : 0.6),
+        });
+      }
+    }
+    const inCapsule = (x, y, z) => {
+      for (const cp of capsules) {
+        const abx = cp.bx - cp.ax, aby = cp.by - cp.ay, abz = cp.bz - cp.az;
+        const t = clamp(((x - cp.ax) * abx + (y - cp.ay) * aby + (z - cp.az) * abz) /
+          (abx * abx + aby * aby + abz * abz || 1), 0, 1);
+        const px = cp.ax + abx * t - x, py = cp.ay + aby * t - y, pz = cp.az + abz * t - z;
+        if (px * px + py * py + pz * pz <= cp.rad * cp.rad) return true;
+      }
+      return false;
+    };
+    let lastInside = -1;
+    const steps = Math.min(240, Math.ceil(len / 3));
+    for (let i = 0; i <= steps; i++) {
+      const r = (i / steps) * len;
+      const x = a.x + dx * (r / len), y = a.y + dy * (r / len), z = a.z + dz * (r / len);
+      if (Math.abs(x) > 110 || Math.abs(z) > 190 || y > 70 || y < -60) break;
+      if (c._ownShipSolidAt(x, y, z, margin, null) || inCapsule(x, y, z)) lastInside = r;
+    }
+    if (lastInside >= 0) {
+      const r = Math.min(len, lastInside + 3.5);
+      const p = new THREE.Vector3(a.x + dx * (r / len), a.y + dy * (r / len), a.z + dz * (r / len));
+      b.start.copy(c.group.localToWorld(p));
+    }
+  }
   _updateBeams(dt) {
     const c = this.carrier;
     for (const b of [...this.beams]) {
       if (b.slug.alive) {
-        // Start tracks the live muzzle (the firing ship moves); end is
-        // the slug — the beam grows with the projectile. A dead firing
-        // carrier keeps her last muzzle (the slug outlives her).
-        if (c.alive) { this._muzzleWorld(b.def, b.gunIdx, _beamV); b.start.copy(_beamV); } // v1.9.0: per-turret muzzle
+        // v1.9.14: raw start is the muzzle exit anchored in
+        // ship-local space (moves/rotates with the ship, immune to
+        // turret recoil/train after firing); end is the slug.
+        if (c.alive && b.originLocal) b.rawStart.copy(c.group.localToWorld(b.originLocal.clone()));
         b.end.set(b.slug.x, b.slug.y, b.slug.z);
         b.head.position.copy(b.end);
         if (b.slugCore) {
-          b.slugCore.position.copy(b.end);
+          // Core sits AHEAD of the beam head: trailing end at the
+          // slug, never extending backward toward/into the muzzle.
           _beamDir.set(b.slug.vx, b.slug.vy, b.slug.vz).normalize();
+          b.slugCore.position.copy(b.end).addScaledVector(_beamDir, 6.5);
           b.slugCore.quaternion.setFromUnitVectors(_UP, _beamDir);
         }
       } else if (b.fade === null) {
@@ -1089,6 +1220,7 @@ export class RailgunSystem {
         b.fade -= dt;
         if (b.fade <= 0) { this._removeBeam(b); continue; }
       }
+      this._clipBeamStart(b);
       // Orient the cylinders muzzle -> end.
       _beamDir.subVectors(b.end, b.start);
       const len = _beamDir.length();
@@ -1096,7 +1228,7 @@ export class RailgunSystem {
       b.core.visible = true; b.glow.visible = true;
       _beamMid.addVectors(b.start, b.end).multiplyScalar(0.5);
       _beamDir.normalize();
-      for (const [mesh, r] of [[b.core, b.hb ? 1.15 : BEAM_CORE_R], [b.glow, b.hb ? 4.4 : BEAM_GLOW_R]]) {
+      for (const [mesh, r] of [[b.core, b.hb ? 0.8 : BEAM_CORE_R], [b.glow, b.hb ? 2.0 : BEAM_GLOW_R]]) { // v1.9.14: HB glow 4.4 -> 2.0, core 1.15 -> 0.8
         mesh.position.copy(_beamMid);
         mesh.quaternion.setFromUnitVectors(_UP, _beamDir);
         mesh.scale.set(r, len, r);
@@ -1218,15 +1350,20 @@ export class RailgunSystem {
   // emissiveIntensity instead. chargeGlow sprites (ventral only)
   // swell with the charge.
   _applyCharge(def, charge) {
-    for (const m of (def.rails || [])) {
+    const rails = def.rails || [];
+    for (let ri = 0; ri < rails.length; ri++) {
+      const m = rails[ri];
       if (m.userData && m.userData.hbGlow) {
-        // v1.9.13: charge builds NON-linearly along the rails (dim
-        // for most of the window, then surging) with a fast shimmer
-        // near full charge — stored energy about to discharge, read
-        // at play distance. Battleship only (hbGlow is HB-only).
-        const surge = Math.pow(charge, 1.6);
-        const shimmer = charge > 0.75 ? Math.sin(Date.now() * 0.045) * 0.35 * (charge - 0.75) * 4 : 0;
-        m.emissiveIntensity = Math.max(0, surge * 3.4 + shimmer);
+        // v1.9.14 phased per-barrel stagger over the 6 s build:
+        // barrel groups light in sequence (outer, centre, outer)
+        // and converge at full charge; vivid surge 3.4 -> 4.6 with
+        // the near-full shimmer kept. Battleship only.
+        const perBarrel = Math.max(1, Math.round(rails.length / 3));
+        const barrel = Math.min(2, Math.floor(ri / perBarrel));
+        const phase = Math.max(0, Math.min(1, charge * 1.3 - barrel * 0.15));
+        const surge = Math.pow(phase, 1.6);
+        const shimmer = phase > 0.75 ? Math.sin(Date.now() * 0.045 + barrel * 2.1) * 0.4 * (phase - 0.75) * 4 : 0;
+        m.emissiveIntensity = Math.max(0, surge * 4.6 + shimmer);
         continue;
       }
       if (!m.userData.base) m.userData.base = m.color.clone();
@@ -1251,15 +1388,27 @@ export class RailgunSystem {
           orb.position.copy(mz.position);
           orb.name = 'hbChargeOrb';
           def.elevGroup.add(orb);
-          return { orb, mat };
+          // v1.9.14 beam rule: base anchor + outward sign in
+          // elev-local space (fwd muzzles at -z, aft at +z) so the
+          // orb can sit tangent to the muzzle-tip plane.
+          return { orb, mat, base: mz.position.clone(), outSign: Math.sign(mz.position.z) || -1 };
         });
       }
-      const sc = 0.35 + charge * 1.9;
-      for (const o of def._chargeOrbs) {
-        o.mat.opacity = charge * 0.8;
+      // v1.9.14: per-barrel phase (same stagger as the rails) and
+      // orb diameter capped below the 4.2 m barrel spacing
+      // (geo r=1.15, scale <= 1.55 -> diameter <= 3.57 m) so the
+      // three charge orbs never merge into one blob.
+      def._chargeOrbs.forEach((o, i) => {
+        const phase = Math.max(0, Math.min(1, charge * 1.3 - i * 0.15));
+        const sc = 0.3 + phase * 1.25;
+        o.mat.opacity = phase * 0.95;
         o.orb.scale.set(sc, sc, sc);
-        o.orb.visible = charge > 0.02;
-      }
+        // Centre one radius + the 0.81 m anchor-to-tip distance
+        // OUTBOARD of the anchor: sphere tangent to the tip plane,
+        // never straddling back into the barrel.
+        if (o.base) o.orb.position.set(o.base.x, o.base.y, o.base.z + o.outSign * (0.81 + 1.15 * sc));
+        o.orb.visible = phase > 0.02;
+      });
     }
   }
   update(dt, ctx, G) {
@@ -1480,13 +1629,18 @@ export class RailgunSystem {
       // v1.9.13: near full charge the rails start to spit — a few
       // arc sparks off the muzzles in the last second before the
       // salvo. Pool-guarded, ~6 particles per salvo total.
-      if (def.kind === 'hb' && charge > 0.72 && ctx.vfx && ctx.vfx.liveParticles() < 1200 &&
-          Math.random() < dt * 14 && def.muzzles && def.muzzles.length) {
-        const mz = def.muzzles[(Math.random() * def.muzzles.length) | 0];
-        const wp = mz.getWorldPosition(_v);
+      // v1.9.14: sparks ramp with the phased charge (from half
+      // charge, rate rising to ~19/s at full), pool-guarded.
+      if (def.kind === 'hb' && charge > 0.5 && ctx.vfx && ctx.vfx.liveParticles() < 1200 &&
+          Math.random() < dt * (4 + 30 * (charge - 0.5)) && def.muzzles && def.muzzles.length) {
+        const gi = (Math.random() * def.muzzles.length) | 0;
+        // v1.9.14 beam rule: sparks spawn at the muzzle EXIT with
+        // an outward velocity bias, never inside the barrel.
+        const wp = this._muzzleExitWorld(def, gi, _v);
+        const bd = this._barrelDirWorld(def, _v2);
         const col = this.carrier.side === 'enemy' ? [1, 0.35, 0.25] : [0.4, 1, 0.55];
         ctx.vfx.spawnParticle(wp.x, wp.y, wp.z,
-          (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14,
+          bd.x * 10 + (Math.random() - 0.5) * 10, bd.y * 10 + (Math.random() - 0.5) * 10, bd.z * 10 + (Math.random() - 0.5) * 10,
           0.32, col[0], col[1], col[2], 0);
       }
     }
@@ -1556,9 +1710,17 @@ export class RailgunSystem {
               }
             }
           } else if (def.reloadT[0] <= 0) {
-            // 3-barrel salvo: all three barrels fire together, one reload.
+            // 3-barrel salvo: all three barrels fire together, one
+            // reload. v1.9.14 beam rule: prepare+validate every
+            // barrel's exact line first — one blocked barrel holds
+            // the whole salvo (reload unconsumed), never a partial
+            // salvo and never a beam through the own ship.
             if (held) wouldFire = true;
-            else for (let b = 0; b < def.barrels; b++) this._fireGun(def, b, ctx);
+            else {
+              const shots = [];
+              for (let b = 0; b < def.barrels; b++) shots.push(this._prepareShot(def, b));
+              if (shots.every(s => s)) for (let b = 0; b < def.barrels; b++) this._fireGun(def, b, ctx, shots[b]);
+            }
           }
         }
         // Rising edge only: a held gun stays ready frame after frame,

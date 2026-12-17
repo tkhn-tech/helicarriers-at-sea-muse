@@ -50,7 +50,7 @@
 // a live carrier or jet sails straight through a wreck field
 // untouched, exactly as it sailed through the old debris sprites.
 import * as THREE from 'three';
-import { sliceGroupRegion } from './carrier.js?v=1913';
+import { sliceGroupRegion } from './carrier.js?v=1914';
 
 export const WRECK_MAX_CHUNKS = 144;
 export const WRECK_MAX_SLICKS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks ~25 slicks (fleet8c), 24 reclaimed live wreckage mid-battle
@@ -331,30 +331,20 @@ export class WreckageField {
     for (const m of this.slickPool) if (!m.visible) return m;
     return null;
   }
-  _reclaimOldest() {
-    // v1.6.0 D2: reclamation is a FADE, not a pop — the oldest
-    // non-fading field starts a ~3 s fade (chunks shrink, slick/ring
-    // opacity → 0, see update()); its pool slots free only when the
-    // fade completes (_purgeFaded). Returns false when every field is
-    // already fading — the caller then spawns with fewer chunks.
-    const f = this.fields.find(f => f.fading === undefined);
-    if (!f) return false;
-    f.fading = 0;
-    return true;
-  }
-  _purgeFaded() {
-    let n = 0;
-    for (let i = this.fields.length - 1; i >= 0; i--) {
-      const f = this.fields[i];
-      if (f.fading === undefined || f.fading < 3) continue;
-      for (const rec of f.chunks) { rec.mesh.visible = false; rec.mesh.userData.wreck = null; }
-      if (f.slick) { f.slick.visible = false; f.slick.userData.wreck = null; }
-      if (f.ring) { f.ring.visible = false; f.ring.userData.wreck = null; }
-      this.fields.splice(i, 1);
-      n++;
-    }
-    return n;
-  }
+  // v1.9.14 (Nicholas: no parts vanish): the cap NEVER reclaims,
+  // shrinks or fades an existing field's real fragments. The old
+  // _reclaimOldest faded the oldest field over 3 s, shrinking its
+  // 20-34 m carrier fragments to nothing. Mechanism now: existing
+  // fields are permanent for the round; a new spawn at the cap
+  // simply does not create a new field (spawn() returns null), and
+  // a spawn short of free chunk/slick slots creates a smaller new
+  // field with what is free. Performance is preserved by the same
+  // fixed pools (144 chunks / 32 slicks / 32 fields) — the bound is
+  // on NEW fields, not on the lifetime of existing wreckage. The
+  // burning ring's opacity fade in update() is a non-geometry
+  // overlay (flame ring), not a fragment, and stays.
+  _reclaimOldest() { return false; }
+  _purgeFaded() { return 0; }
   // Spawn one wreck field. opts: {name, heading, along (field half-length
   // along the hull, m), across (half-width, m), chunks, slickR0 (oil
   // radius at birth, m), vx, vz (inherited surface velocity, m/s)}.
@@ -369,19 +359,9 @@ export class WreckageField {
     // still short. A fade frees its slots in ~3 s — the spawn does not
     // wait for it, it just gets fewer chunks if the pools are full
     // (the allocation loop below breaks on a null mesh).
-    this._purgeFaded();
-    let free = this.chunkPool.filter(m => !m.visible).length;
-    let guard = 0;
-    while (free < n && this.fields.length && guard++ < WRECK_MAX_FIELDS + 2) {
-      if (this._purgeFaded() > 0) { free = this.chunkPool.filter(m => !m.visible).length; continue; }
-      if (!this._reclaimOldest()) break;
-      break; // one fade at a time per spawn
-    }
-    while (this.fields.length >= WRECK_MAX_FIELDS) {
-      if (this._purgeFaded() > 0) continue;
-      if (!this._reclaimOldest()) break;
-      break;
-    }
+    // v1.9.14: at the field cap, stop creating new fields — every
+    // existing fragment stays exactly as it is (see above).
+    if (this.fields.length >= WRECK_MAX_FIELDS) return null;
     const heading = opts.heading || 0;
     const along = opts.along || 120, across = opts.across || 35;
     const side = opts.side === 'enemy' ? 'enemy' : 'player';
@@ -561,22 +541,8 @@ export class WreckageField {
       }
       if (f.chunks.length) { f.cx = sx / f.chunks.length; f.cz = sz / f.chunks.length; }
       else if (f.slick) { f.cx = f.slick.position.x; f.cz = f.slick.position.z; }
-      // v1.6.0 D2: a fading field shrinks its chunks and fades its
-      // slick/ring to nothing over 3 s, then _purgeFaded frees the
-      // slots. Nothing pops: the wreck visibly disperses instead.
-      if (f.fading !== undefined) {
-        f.fading += dt;
-        const ff = Math.min(1, f.fading / 3);
-        for (const rec of f.chunks) {
-          // v1.6.5: fragments are scaled uniformly (rec.k), so the fade
-          // shrinks them uniformly too — never stretch a deck fragment.
-          rec.mesh.scale.setScalar(rec.k * (1 - ff));
-        }
-        if (f.slick) f.slick.material.opacity = 0.55 * (1 - ff);
-        if (f.ring) f.ring.material.opacity = 0.8 * (1 - ff);
-      }
+      // v1.9.14: no fading/shrinking of real fragments at the cap.
     }
-    this._purgeFaded();
   }
   get chunkCount() { return this.chunkPool.filter(m => m.visible).length; }
   get slickCount() { return this.slickPool.filter(m => m.visible).length; }

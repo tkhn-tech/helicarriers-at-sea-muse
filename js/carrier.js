@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=1913'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1913';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1913';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=1913';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1913'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=1914'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1914';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1914';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=1914';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1914'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -2569,10 +2569,14 @@ export class BreakupPiece {
       // Bubbles while flooding (same cadence shape as the sinking
       // branch, driven by flood fraction instead of sink fraction).
       this.bubbleT -= dt;
-      if (this.bubbleT <= 0 && this.floodF < 0.9) {
-        this.bubbleT = 0.12 - 0.08 * Math.min(1, this.floodF / 0.7);
+      // v1.9.14 bubble diet: piece bubbles now match the carrier
+      // standard cadence (0.4 -> 0.18 s) with a pool guard — the old
+      // 0.12 -> 0.04 s unguarded cadence per piece could pin the
+      // shared pool in a many-piece sinking.
+      if (this.bubbleT <= 0 && this.floodF < 0.9 && ctx.vfx.liveParticles() < 1200) {
+        this.bubbleT = 0.4 - 0.22 * Math.min(1, this.floodF / 0.7);
         this.centreWorld(_bpV); // v1.9.13 E
-        ctx.vfx.bubbles(_bpV.x, this.impactY, _bpV.z, 4, 60);
+        ctx.vfx.bubbles(_bpV.x, this.impactY, _bpV.z, 3, 60);
       }
       this._fireCookoffs(dt, ctx);
       if (this.floodF >= 1) {
@@ -2663,20 +2667,19 @@ export class BreakupPiece {
         if (ctx.audio) ctx.audio.boom(false);
       }
       this.bubbleT -= dt;
-      if (this.bubbleT <= 0 && f < 0.9) {
-        this.bubbleT = 0.12 - 0.08 * Math.min(1, f / 0.7);
-        // v1.7.4: bubble count scales with piece size (a 100 m section
-        // fizzes harder than a 20 m remnant), and a trail also rises
-        // from the piece itself for the underwater view.
-        const nBub = 4 + Math.min(8, Math.round((this.segLen || 60) / 15));
+      // v1.9.14 bubble diet (see floating branch): carrier-standard
+      // cadence + pool guard; count still scales with piece size.
+      if (this.bubbleT <= 0 && f < 0.9 && ctx.vfx.liveParticles() < 1200) {
+        this.bubbleT = 0.4 - 0.22 * Math.min(1, f / 0.7);
+        const nBub = 3 + Math.min(5, Math.round((this.segLen || 60) / 20));
         this.centreWorld(_bpV); // v1.9.13 E: boil/bubbles over THIS piece
         ctx.vfx.bubbles(_bpV.x, this.impactY, _bpV.z, nBub, 60);
-        if (this.group.position.y < -5 && ctx.vfx.liveParticles() < 1200) {
+        if (this.group.position.y < -5) {
           ctx.vfx.bubbles(_bpV.x, this.group.position.y, _bpV.z, Math.max(2, nBub >> 1), 20);
         }
       }
       this.boilT -= dt;
-      if (this.boilT <= 0 && f > 0.1 && f < 0.9) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); this.centreWorld(_bpV); ctx.vfx.sinkSurface(_bpV.x, this.impactY, _bpV.z, this.segLen || 60); } // v1.9.13 E
+      if (this.boilT <= 0 && f > 0.1 && f < 0.9 && ctx.vfx.liveSprites() < 300) { this.boilT = 0.4 - 0.2 * Math.min(1, f / 0.7); this.centreWorld(_bpV); ctx.vfx.sinkSurface(_bpV.x, this.impactY, _bpV.z, this.segLen || 60); } // v1.9.13 E
       // v1.7.4: the expanding foam ring, on its own slow timer — the
       // surface disturbance where she went down, readable from the
       // normal play camera while she descends.
@@ -4093,7 +4096,10 @@ export class Helicarrier {
       // (turret.chargeGlow); the firing flash itself is a VFX sprite.
       const glowMat = new THREE.MeshBasicMaterial({ color: railCol, transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false });
       const glow = new THREE.Mesh(new THREE.SphereGeometry(0.9, 10, 8), glowMat);
-      glow.position.set(sx, 0, -16);
+      // v1.9.14 beam rule: glow sphere tangent to the muzzle-tip
+      // plane (centre one radius OUTBOARD of the tip), never
+      // straddling back into the barrel.
+      glow.position.set(sx, 0, -16.9);
       glow.name = 'turretMuzzleGlow';
       slide.add(glow);
       chargeGlow.push(glowMat);
@@ -4212,6 +4218,16 @@ export class Helicarrier {
         }
       });
       muzzles.sort((a, b) => (a.name < b.name ? -1 : 1));
+      // v1.9.14 muzzle anchors: the aft turrets' (T3/T4) muzzle
+      // anchor x positions had collapsed to ~0.09 m separation
+      // (barrels are at +/-4.2 m), so all three slugs/beams left
+      // from effectively one point and their halos merged. Anchor
+      // each muzzle in the elevation group at its barrel's x —
+      // forward [-4.2, 0, 4.2], aft [4.2, 0, -4.2] (the aft train
+      // home yaw is pi, so elev-local x is mirrored in carrier
+      // space) — centre y/z unchanged.
+      const barrelX = st.fwd ? [-4.2, 0, 4.2] : [4.2, 0, -4.2];
+      muzzles.forEach((mz, i) => { if (barrelX[i] !== undefined) mz.position.x = barrelX[i]; });
       this.turretDefs.push({
         kind: 'hb', name: st.name, idx: ti, fwd: st.fwd,
         train, elevGroup: elev, muzzles, rails, chargeGlow: [],
@@ -4224,43 +4240,90 @@ export class Helicarrier {
       });
     });
   }
+  // v1.9.14 beam rule (Nicholas, 17 Dec): a railgun beam travels
+  // only FROM the muzzle and OUTWARD — it must never phase through
+  // its own ship. Analytic own-ship solid test in carrier-local
+  // coords, shared by the barrel sweep, the slug-ray clearance and
+  // the rendered-beam clip in railgun.js. Hull profile (margin on
+  // every side, not just the keel), rotor-pod discs (the sponsons
+  // sit outside the hull profile width), island/superstructure,
+  // every turret solid box, VLS pods and the ventral fairing.
+  // excludeDef skips the firing turret's own box (its barrel
+  // legitimately emerges from it); slug/beam tests pass null so a
+  // shot back across its own housing is blocked/clipped too.
+  _ownShipSolidAt(x, y, z, margin = 0, excludeDef = null) {
+    const s = hullSectionAt(z);
+    if (Math.abs(z) <= 166.5 + margin && Math.abs(x) <= s.w + margin &&
+        y > s.k - margin && y < this.deckYAt(z) + margin) return true;
+    for (const p of this.pods) {
+      const dx = x - p.local.x, dz = z - p.local.z, r = (p.local.r || 19) + 2.5 + margin;
+      if (dx * dx + dz * dz <= r * r && y > -5.2 - margin && y < -0.2 + margin) return true;
+    }
+    // Deck apron / pod shelf (deck_outer measured x ±94, y -4.24..1.86,
+    // z -82..131): wider and higher than the hull profile at the
+    // sides — downward side-aft rays clipped it in the mesh sweep.
+    if (Math.abs(x) <= 94 + margin && z >= -82 - margin && z <= 131 + margin &&
+        y >= -4.3 - margin && y <= 1.9 + margin) return true;
+    if (this.shipType === 'helibattleship') {
+      const b = HB_SUPERSTRUCTURE_BOX;
+      if (Math.abs(x) <= b.x + margin && y >= b.yLo - margin && y <= b.yHi + margin &&
+          z >= b.zLo - margin && z <= b.zHi + margin) return true;
+      for (const o of this.turretDefs) {
+        if (o === excludeDef || !o.solidBox) continue;
+        const t = o.solidBox;
+        if (Math.abs(x) <= t.x + margin && y >= t.yLo - margin && y <= t.yHi + margin &&
+            z >= t.zLo - margin && z <= t.zHi + margin) return true;
+      }
+      for (const mp of (this.mslPods || [])) {
+        if (Math.abs(x - mp.x) <= 2.2 + margin && Math.abs(z - mp.z) <= 3.1 + margin &&
+            y >= -4.1 - margin && y <= 4.2 + margin) return true;
+      }
+    } else {
+      // Helicarrier island (measured bounds x 8.9..32.2, y -1.7..35,
+      // z 45.9..99.3) — above-deck structure the hull profile misses.
+      if (x >= 8.9 - margin && x <= 32.2 + margin && y >= -1.7 - margin && y <= 35 + margin &&
+          z >= 45.9 - margin && z <= 99.3 + margin) return true;
+      // Bow underside lobes (hull_19 measured x ±36, y -25.3..-4.2,
+      // z -155..-2): the shell hangs deeper at the sides than the
+      // centreline keel profile — side-aft ventral rays clipped it
+      // in the mesh sweep. Centreline (|x|<12) stays open for the
+      // ventral mount itself.
+      if (Math.abs(x) >= 12 - margin && Math.abs(x) <= 36 + margin &&
+          z >= -140 - margin && z <= -90 + margin &&
+          y >= -25.5 - margin && y <= -13 + margin) return true;
+      if (this._pointInFairing(x, y, z, Math.max(0.55, margin))) return true;
+    }
+    return false;
+  }
   // v1.9.6: the barrel-sweep half of the clearance test, shared by
   // _hbClear/_ventralClear AND by RailgunSystem's pose-clamp table —
-  // one function, so the table and the fire gate cannot drift. The
-  // 22 m BB barrel (0.55 m margin) must clear the hull, the
-  // superstructure and every SISTER turret's solid box; the 16 m
-  // ventral barrel (2 m hull margin) must clear the hull and the
-  // ventral fairing. The slug ray is NOT part of this test: a pose
-  // is legal when the barrel itself is clear, even where the slug
-  // ray is blocked (that is what the full test gates fire on).
+  // one function, so the table and the fire gate cannot drift.
+  // v1.9.14: the sweep samples the ACTUAL barrel segment — BB pivot
+  // to muzzle tip is 26.5 m (the old 22 m sweep from the pivot
+  // missed the last 4.5 m and sampled breech space instead), all
+  // three barrels at ±4.2 m, against the full own-ship solid test
+  // (pods/island/VLS included). The slug ray is NOT part of this
+  // test: a pose is legal when the barrel itself is clear, even
+  // where the slug ray is blocked (the full test gates fire).
   _barrelSweepClear(def, bearing, elev) {
     const cb = Math.cos(bearing), sb = Math.sin(bearing);
     const ce = Math.cos(elev), se = Math.sin(elev);
     const dx = sb * ce, dy = se, dz = -cb * ce; // firing direction, carrier-local
     if (def && def.kind === 'hb') {
       const px = def.pivot.x, py = def.pivot.y, pz = def.pivot.z;
-      const inBox = (x, y, z, b, m) => Math.abs(x) <= b.x + m && y >= b.yLo - m && y <= b.yHi + m && z >= b.zLo - m && z <= b.zHi + m;
-      const blocked = (x, y, z, m) => {
-        if (this._pointInHull(x, y, z, m)) return true;
-        if (inBox(x, y, z, HB_SUPERSTRUCTURE_BOX, m)) return true;
-        for (const o of this.turretDefs) {
-          if (o === def) continue;
-          if (inBox(x, y, z, o.solidBox, m)) return true;
+      for (const off of [-4.2, 0, 4.2]) {
+        const ox = px + cb * off, oz = pz + sb * off;
+        for (let r = 3.5; r <= 26.7; r += 1.45) {
+          if (this._ownShipSolidAt(ox + dx * r, py + dy * r, oz + dz * r, 0.55, def)) return false;
         }
-        return false;
-      };
-      for (let f = 0; f <= 1.0001; f += 1 / 8) {
-        const x = px + dx * 22 * f, y = py + dy * 22 * f, z = pz + dz * 22 * f;
-        if (blocked(x, y, z, 0.55)) return false;
       }
       return true;
     }
-    for (let f = 0; f <= 1.0001; f += 1 / 8) {
-      const x = VENTRAL_PIVOT.x + dx * 16 * f;
-      const y = VENTRAL_PIVOT.y + dy * 16 * f;
-      const z = VENTRAL_PIVOT.z + dz * 16 * f;
-      if (this._pointInHull(x, y, z, 2)) return false;
-      if (this._pointInFairing(x, y, z)) return false;
+    for (const off of [-1.6, 1.6]) {
+      const ox = VENTRAL_PIVOT.x + cb * off, oz = VENTRAL_PIVOT.z + sb * off;
+      for (let r = 0; r <= 16.15; r += 1.35) {
+        if (this._ownShipSolidAt(ox + dx * r, VENTRAL_PIVOT.y + dy * r, oz + dz * r, 0.55, null)) return false;
+      }
     }
     return true;
   }
@@ -4279,25 +4342,23 @@ export class Helicarrier {
     const cb = Math.cos(bearing), sb = Math.sin(bearing);
     const ce = Math.cos(elev), se = Math.sin(elev);
     const dx = sb * ce, dy = se, dz = -cb * ce; // firing direction, carrier-local
-    // Barrel sweep: the 22 m barrel pivoting at the turret pivot must
-    // not clip the hull, the superstructure or a sister turret.
     if (!this._barrelSweepClear(def, bearing, elev)) return false;
-    // Slug ray: from the muzzle, 4 m steps to 500 m.
-    const mx = def.muzzleLocal.x, my = def.muzzleLocal.y, mz = def.muzzleLocal.z;
-    const inBox = (x, y, z, b, m) => Math.abs(x) <= b.x + m && y >= b.yLo - m && y <= b.yHi + m && z >= b.zLo - m && z <= b.zHi + m;
-    const blocked = (x, y, z, m) => {
-      if (this._pointInHull(x, y, z, m)) return true;
-      if (inBox(x, y, z, HB_SUPERSTRUCTURE_BOX, m)) return true;
-      for (const o of this.turretDefs) {
-        if (o === def) continue;
-        if (inBox(x, y, z, o.solidBox, m)) return true;
+    // v1.9.14 beam rule: slug rays start at the ACTUAL muzzle exit
+    // for this pose — pivot + 26.7 m along the firing direction
+    // (anchor 25.69 m + 1.0 m exit offset, matching railgun.js),
+    // outer barrels ±4.2 m perpendicular. The old ray marched from
+    // the HOME muzzle (def.muzzleLocal) whatever the train, so an
+    // aft shot was judged from the bow and could be called clear
+    // while the real beam started inside a sister turret's barrels.
+    for (const off of [-4.2, 0, 4.2]) {
+      const ox = def.pivot.x + cb * off + dx * 26.7;
+      const oy = def.pivot.y + dy * 26.7;
+      const oz = def.pivot.z + sb * off + dz * 26.7;
+      for (let r = 0; r <= 500; r += 3) {
+        const x = ox + dx * r, y = oy + dy * r, z = oz + dz * r;
+        if (Math.abs(x) > 110 || Math.abs(z) > 190 || y > 70 || y < -60) break;
+        if (this._ownShipSolidAt(x, y, z, 1.25, null)) return false;
       }
-      return false;
-    };
-    for (let r = 4; r <= 500; r += 4) {
-      const x = mx + dx * r, y = my + dy * r, z = mz + dz * r;
-      if (Math.abs(z) > 166) return true;
-      if (blocked(x, y, z, 2)) return false;
     }
     return true;
   }
@@ -4326,15 +4387,20 @@ export class Helicarrier {
     // forward elevation — the barrel passes ~1.4 m under the
     // flat-bottom edge at +38 deg).
     if (!this._barrelSweepClear(null, bearing, elev)) return false;
-    // Slug ray: from the muzzle, 4 m steps to 500 m. The ray moves
-    // monotonically away from the hull; any step inside the hull volume
-    // is a block, and passing the bow/stern tips (|z| > 166) is clear.
-    const mx = VENTRAL_MUZZLE.x, my = VENTRAL_MUZZLE.y, mz = VENTRAL_MUZZLE.z;
-    for (let r = 4; r <= 500; r += 4) {
-      const x = mx + dx * r, y = my + dy * r, z = mz + dz * r;
-      if (Math.abs(z) > 166) return true;
-      if (this._pointInHull(x, y, z, 2)) return false;
-      if (this._pointInFairing(x, y, z)) return false;
+    // v1.9.14 beam rule: slug rays from the ACTUAL muzzle exits for
+    // this pose (pivot + 16.15 m along the firing direction, guns
+    // ±1.6 m perpendicular) — the old ray marched from the fixed
+    // bow muzzle whatever the train. Same own-ship solid test as
+    // the battleship, island and pods included.
+    for (const off of [-1.6, 1.6]) {
+      const ox = VENTRAL_PIVOT.x + cb * off + dx * 16.15;
+      const oy = VENTRAL_PIVOT.y + dy * 16.15;
+      const oz = VENTRAL_PIVOT.z + sb * off + dz * 16.15;
+      for (let r = 0; r <= 500; r += 3) {
+        const x = ox + dx * r, y = oy + dy * r, z = oz + dz * r;
+        if (Math.abs(x) > 110 || Math.abs(z) > 190 || y > 70 || y < -60) break;
+        if (this._ownShipSolidAt(x, y, z, 1.25, null)) return false;
+      }
     }
     return true;
   }
@@ -5499,62 +5565,152 @@ export class Helicarrier {
         for (let i = cuts.length - 1; i > 0; i--) if (cuts[i] - cuts[i - 1] < 35) cuts.splice(i, 1);
       }
     }
-    const bounds = [rLo, ...cuts, rHi];
-    const segments = [];
-    for (let i = 0; i < bounds.length - 1; i++) {
-      segments.push({ lo: bounds[i], hi: bounds[i + 1], centre: (bounds[i] + bounds[i + 1]) / 2 });
+    // v1.9.14 DESTROYED SLOT (fragment completeness, Nicholas: no
+    // parts vanish). The old pulverisation deleted the WHOLE hit
+    // segment (mean 29-71 m, worst a 245 m core) and replaced it
+    // with at most 2 deck slabs; assemblies inside it vanished when
+    // the big-piece budget denied them a tear-off (island, second/
+    // dead pod, BB turrets/VLS/ventral had no path at all), and the
+    // slab blanket-hid island/rotors wherever it landed. Now the
+    // SAME trigger (detonation E >= 6.0, hit or centre — the double
+    // trigger collapses to ONE slot; forced 'pulverised' mode for
+    // probes) carves a destroyed slot of length
+    // D = clamp(16 + (E-6)*6, 16, 36) m centred on the hit. The
+    // neighbouring segments extend to the slot edges, so the plan
+    // partitions [rLo, rHi] exactly minus the slot: every metre of
+    // hull is rendered exactly once, or is inside the stated slot.
+    // segBudget < 2: visual-only (burst, no slot) — the last budget
+    // slot is the hull itself and it must not be carved. Diagonal:
+    // the slot edges are parallel diagonal planes (the segment clip
+    // planes already are), so the destroyed band is a diagonal band
+    // of centreline width D. Longitudinal + slot: the unzip becomes
+    // a transverse fracture with the slot (a transverse band cannot
+    // be subtracted from two full-length halves within the 3-piece
+    // cap — justified equivalent, recorded in lastBreakup).
+    // Crippled: the slot is carved from the segment intervals like
+    // any other mode, so it can fall inside what becomes the core;
+    // the largest surviving interval is the core (see below).
+    const islBox = this._islandBoxLocal();
+    const slotTrigger = mode === 'pulverised' || (reason === 'detonation' && energy >= 6.0);
+    let slot = null;         // { lo, hi, width, visualOnly, centre }
+    let slotModeConverted = false;
+    if (slotTrigger && mode === 'longitudinal') { mode = 'transverse'; slotModeConverted = true; }
+    // Assembly stations (d = -localZ) for slot avoidance + the
+    // ownership ledger below: every island/pod/turret/VLS/ventral
+    // assembly gets exactly one owner (tear-off piece or a hull
+    // segment/core); budget denial means carried by the hull,
+    // never deleted.
+    const assemblies = [];
+    if (islBox) assemblies.push({ kind: 'island', idx: 0, x: (islBox.min.x + islBox.max.x) / 2, dLo: -islBox.max.z, dHi: -islBox.min.z });
+    // Pod interval = mount/root station (+/-8 m), not the full duct
+    // diameter: the duct sits outboard (x +/-54..62) and a slot
+    // beside the root does not swallow the fan assembly.
+    this.pods.forEach((pd, i) => assemblies.push({ kind: 'pod', idx: i, x: pd.local.x, dLo: -pd.local.z - 8, dHi: -pd.local.z + 8 }));
+    if (this.shipType === 'helibattleship') {
+      HB_TURRET_STATIONS.forEach((st, i) => assemblies.push({ kind: 'turret', idx: i, x: 0, dLo: -HB_TURRET_SOLID[i].zHi, dHi: -HB_TURRET_SOLID[i].zLo }));
+      (this.mslPods || []).forEach((mp, i) => assemblies.push({ kind: 'vls', idx: i, x: mp.x, dLo: -mp.z - 5, dHi: -mp.z + 5 }));
+    } else {
+      assemblies.push({ kind: 'ventral', idx: 0, x: 0, dLo: 134, dHi: 158 }); // TURRET_AABB z -158..-134
     }
-    // v1.5.0 D7 pulverisation rule (DECIDED — predictable from the
-    // kill, never random): a segment pulverises iff the kill is a
-    // detonation and the segment is the blast segment, at high
-    // energy — OR it is the centre segment at extreme energy.
-    // v1.6.6 rebalance: the thresholds move up (hit 3.0 -> 3.8,
-    // centre 4.5 -> 5.0) and the blast segment is now the ONE segment
-    // whose centre is nearest the detonation point. The old
-    // containsHit test pulverised TWO segments whenever the
-    // detonation sat on a cut (the first cut runs through the hit),
-    // doubling the debris cloud — measured in v1.6.5: 15 of 22
-    // detonations pulverised, 2 segments each, 7-11 pieces total.
-    // Battle-speed bomb/missile detonations run 2.84-3.21, so only a
-    // flank-speed, high-altitude or big-hit detonation pulverises
-    // the hit segment now, and only the most violent kills (energy
-    // >= 5.0, e.g. a catastrophic collision detonation) take the
-    // centre segment too. Forced 'pulverised' mode pulverises the
-    // centre segment (probes). A pulverised segment is not a piece
-    // at all: it becomes a debris burst + a few large remnants at
-    // its release time (see _separatePiece).
-    // v1.7.6 gate raise (Nicholas, 2026-12-03): both thresholds to
-    // 6.0. Measured bands — protocol detonations 2.9-3.43, wild
-    // detonations at combat speed/altitude up to 4.65, head-on
-    // collision detonations 7.71-9.06. At 6.0 the wild regime never
-    // pulverises (1.35 headroom above the wild max) while collisions
-    // still pulverise hit + centre (1.71 headroom below the
-    // collision min). Both gates move together: a centre gate left
-    // behind would pulverise a segment the ladder no longer cuts.
-    // v1.9.4 (Nicholas, 2026-12-11): the v1.7.6 ladder above is
-    // SUPERSEDED by the hard 4-big-piece cap — the ladder is now
-    // 1–2 cuts and violence past that shows as pulverisation, not
-    // more sections. The 6.0 gates are UNCHANGED: only the most
-    // violent kills (E ≥ 6.0, e.g. a catastrophic collision
-    // detonation) pulverise, and a pulverised segment yields at most
-    // 2 deck-slab remnants + 1 pod/island if the live budget allows
-    // (see _pulveriseSegment), never a fresh crop of big pieces.
-    let hitSeg = 0;
-    for (let i = 1; i < segments.length; i++) {
-      if (Math.abs(segments[i].centre - cutOff) < Math.abs(segments[hitSeg].centre - cutOff)) hitSeg = i;
+    if (slotTrigger) {
+      const hitD = Math.max(rLo, Math.min(rHi, -hit.lz));
+      let D = Math.max(16, Math.min(36, 16 + (energy - 6) * 6));
+      if (rHi - rLo < D + 24) D = Math.max(0, rHi - rLo - 24); // leave real neighbours
+      if (segBudget < 2 || D < 8) {
+        slot = { lo: hitD, hi: hitD, width: 0, visualOnly: true, centre: hitD };
+      } else {
+        // Place [lo, hi] centred on the hit, then shrink/shift it
+        // around assembly intervals: the slot must not swallow an
+        // assembly (that was the vanishing path). Shrink from the
+        // overlapping side first; if that leaves < 8 m, try the
+        // nearest clear berth beside the blocking assembly.
+        const place = (centre) => {
+          let lo = Math.max(rLo, centre - D / 2), hi = Math.min(rHi, centre + D / 2);
+          for (let pass = 0; pass < 3; pass++) {
+            for (const a of assemblies) {
+              if (a.dHi <= lo + 0.5 || a.dLo >= hi - 0.5) continue;
+              const aC = (a.dLo + a.dHi) / 2;
+              if (aC >= centre) hi = Math.min(hi, a.dLo - 1);
+              else lo = Math.max(lo, a.dHi + 1);
+            }
+          }
+          return { lo, hi };
+        };
+        let placed = place(hitD);
+        if (placed.hi - placed.lo < 8) {
+          let best = null;
+          for (const a of assemblies) {
+            for (const c of [a.dLo - 1 - D / 2, a.dHi + 1 + D / 2]) {
+              if (c - D / 2 < rLo || c + D / 2 > rHi) continue;
+              const cand = place(c);
+              // Score: distance from the hit plus width shortfall —
+              // a narrower slot near the blast beats a full-width
+              // slot at the far end of the ship.
+              const score = Math.abs(c - hitD) + 2 * Math.max(0, D - (cand.hi - cand.lo));
+              if (cand.hi - cand.lo >= 8 && (!best || score < best.score)) best = { ...cand, c, score };
+            }
+          }
+          if (best) placed = best;
+        }
+        // No sliver neighbour at a range end (a 5 m bow tip piece
+        // is an overly small part): shrink the slot to leave a
+        // real >= 14 m end segment, or extend it to the end.
+        if (placed.lo - rLo > 0.5 && placed.lo - rLo < 14) {
+          if (placed.hi - (rLo + 14) >= 8) placed.lo = rLo + 14; else placed.lo = rLo;
+        }
+        if (rHi - placed.hi > 0.5 && rHi - placed.hi < 14) {
+          if ((rHi - 14) - placed.lo >= 8) placed.hi = rHi - 14; else placed.hi = rHi;
+        }
+        if (placed.hi - placed.lo >= 8) {
+          slot = { lo: placed.lo, hi: placed.hi, width: placed.hi - placed.lo, visualOnly: false, centre: (placed.lo + placed.hi) / 2 };
+        } else {
+          slot = { lo: hitD, hi: hitD, width: 0, visualOnly: true, centre: hitD };
+        }
+      }
     }
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      const containsHit = seg.lo <= cutOff && seg.hi >= cutOff;
-      const isCentre = Math.abs(seg.centre) < 60;
-      if (mode === 'pulverised') seg.pulverised = isCentre || containsHit;
-      else if (reason === 'detonation') seg.pulverised = (i === hitSeg && energy >= 6.0) || (isCentre && energy >= 6.0);
-      else seg.pulverised = false;
+    // Segment intervals: cuts partition [rLo, rHi]; the slot is
+    // subtracted (neighbours extend to its edges). Cuts are dropped
+    // (farthest from the hit first) while the interval count would
+    // exceed the segment budget, and sliver intervals (< 14 m, a cut
+    // landing beside a slot edge) merge back into a neighbour — the
+    // slot edges and range ends are never dropped.
+    const capSegments = segBudget;
+    const buildIntervals = (cutList) => {
+      const b = [rLo, ...cutList, rHi].sort((x, y) => x - y);
+      let iv = [];
+      for (let i = 0; i < b.length - 1; i++) if (b[i + 1] - b[i] > 0.01) iv.push({ lo: b[i], hi: b[i + 1] });
+      if (slot && !slot.visualOnly) {
+        const out = [];
+        for (const sgm of iv) {
+          if (sgm.hi <= slot.lo || sgm.lo >= slot.hi) { out.push(sgm); continue; }
+          if (sgm.lo < slot.lo) out.push({ lo: sgm.lo, hi: slot.lo });
+          if (sgm.hi > slot.hi) out.push({ lo: slot.hi, hi: sgm.hi });
+        }
+        iv = out;
+      }
+      return iv;
+    };
+    let intervals = buildIntervals(cuts);
+    while (intervals.length > capSegments && cuts.length) {
+      let far = 0;
+      for (let i = 1; i < cuts.length; i++) if (Math.abs(cuts[i] - cutOff) > Math.abs(cuts[far] - cutOff)) far = i;
+      cuts.splice(far, 1);
+      intervals = buildIntervals(cuts);
     }
-    // v1.5.0 D2 longitudinal deck split: the deck unzips along the
-    // centreline trench; the hull parts into side-by-side halves —
-    // port full-length, starboard split transversely at the hit so a
-    // transverse tear finishes the job at one end of the split.
+    for (let guard = 0; guard < 8; guard++) {
+      const sliver = intervals.findIndex(sgm => sgm.hi - sgm.lo < 14);
+      if (sliver < 0 || intervals.length <= 1 || !cuts.length) break;
+      const sgm = intervals[sliver];
+      // Drop the cut bounding the sliver (not a slot/range edge).
+      const cand = cuts.filter(c => Math.abs(c - sgm.lo) < 0.01 || Math.abs(c - sgm.hi) < 0.01);
+      if (!cand.length) break;
+      cuts.splice(cuts.indexOf(cand[0]), 1);
+      intervals = buildIntervals(cuts);
+    }
+    const segments = intervals.map(sgm => ({ lo: sgm.lo, hi: sgm.hi, centre: (sgm.lo + sgm.hi) / 2, pulverised: false }));
+    // v1.5.0 D2 longitudinal deck split (no slot — see above): the
+    // deck unzips along the centreline trench; port full-length,
+    // starboard split transversely at the hit.
     let longCutD = null;
     if (mode === 'longitudinal') {
       longCutD = Math.max(rLo + 5, Math.min(rHi - 5, Math.max(-120, Math.min(120, cutOff))));
@@ -5564,11 +5720,10 @@ export class Helicarrier {
       segments.push({ lo: rLo, hi: longCutD, centre: (rLo + longCutD) / 2, kind: 'longStbd', half: 'stbd' });
       cuts.length = 0; cuts.push(longCutD);
     }
-    // Island footprint in the carrier's local space, for section caps.
-    // v1.6.7 F6: via _islandBoxLocal (tight local box — the inline
-    // world-AABB version inflated under pitch/roll).
-    const islBox = this._islandBoxLocal();
-    this.lastBreakup = { reason, kind: killKind, mode, diagAngleDeg: +(diagAngle * 180 / Math.PI).toFixed(1), pulverised: segments.filter(s => s.pulverised).length, pieces: segments.length, energy: +energy.toFixed(2), cuts: cuts.map(c => +c.toFixed(0)), hitZone: hit.zone, hitAmount: hit.amount, alt: +hit.alt.toFixed(0), speed: +hit.speed.toFixed(1), spread, order: PROFILE.order, stagger: 0, cookoffsPlanned: 0, cookoffsFired: 0, tearoffs: 0, tearoffsFired: 0 };
+    this.lastBreakup = { reason, kind: killKind, mode, diagAngleDeg: +(diagAngle * 180 / Math.PI).toFixed(1), pulverised: 0, pieces: segments.length, energy: +energy.toFixed(2), cuts: cuts.map(c => +c.toFixed(0)), hitZone: hit.zone, hitAmount: hit.amount, alt: +hit.alt.toFixed(0), speed: +hit.speed.toFixed(1), spread, order: PROFILE.order, stagger: 0, cookoffsPlanned: 0, cookoffsFired: 0, tearoffs: 0, tearoffsFired: 0,
+      slot: slot ? { lo: +slot.lo.toFixed(1), hi: +slot.hi.toFixed(1), width: +slot.width.toFixed(1), visualOnly: !!slot.visualOnly, centre: +slot.centre.toFixed(1), modeConverted: slotModeConverted } : null,
+      destroyedFrac: slot && !slot.visualOnly ? +(slot.width / (rHi - rLo)).toFixed(4) : 0,
+      range: [rLo, rHi] };
     // Object3D.clone() JSON-deep-clones userData; group.userData.carrier
     // points back at this Helicarrier (which owns the group) — a cycle
     // that throws "Converting circular structure to JSON" and kills the
@@ -5729,7 +5884,7 @@ export class Helicarrier {
     // off; the rest ride their sections down. Tear-offs skipped at
     // runtime by assemblyReleased (segment already gone with the
     // assembly aboard) only lower the real count further.
-    const hullBig = segments.filter(s => !s.pulverised && s.releaseAt !== Infinity).length;
+    const hullBig = segments.filter(s => s.releaseAt !== Infinity).length; // v1.9.14: every segment is a real piece now (no pulverised deletion)
     // v1.9.4: a crippled breakup reserves one slot for its core (see
     // the hull budget above) — the core is a future piece if it
     // breaks again at the water, so the tear-offs must not spend it.
@@ -5746,12 +5901,37 @@ export class Helicarrier {
       tearoffs.sort((a, b) => _tearDist(a) - _tearDist(b));
       tearoffs.length = tearBudget;
     }
+    // v1.9.14 assembly ownership ledger: exactly one owner per
+    // assembly. A planned tear-off owns it; otherwise the hull
+    // segment containing its centre carries it (the core segment
+    // included — owner 'core'); an assembly outside the surviving
+    // range left with an earlier piece; one already torn off in a
+    // descent/fall is owned by that piece. Budget denial above
+    // therefore reads as owner 'hull:*' — carried, never deleted.
+    // A runtime tear-off skip (assemblyReleased) rewrites its entry
+    // to the hull owner in updateBreakup.
+    const assemblyLedger = assemblies.map(a => {
+      const aC = (a.dLo + a.dHi) / 2;
+      const alreadyPiece = this.pieces.some(pc => pc.assembly === a.kind && (a.kind === 'island' || pc.podIdx === a.idx));
+      let owner;
+      if (alreadyPiece) owner = 'tearoff-piece';
+      else if (aC < rLo || aC > rHi) owner = 'prior-hull';
+      else if (tearoffs.some(tf => tf.kind === a.kind && (a.kind === 'island' || tf.podIdx === a.idx))) owner = 'tearoff';
+      else {
+        let si = segments.findIndex(sgm => aC >= sgm.lo && aC <= sgm.hi
+          && (sgm.kind !== 'longPort' || a.x <= 0) && (sgm.kind !== 'longStbd' || a.x >= 0));
+        if (si < 0) si = segments.findIndex(sgm => aC >= sgm.lo && aC <= sgm.hi);
+        owner = si < 0 ? 'slot-gap' : (segments[si].releaseAt === Infinity ? 'core' : 'hull:' + si);
+      }
+      return { kind: a.kind, idx: a.idx, x: +a.x.toFixed(1), dLo: +a.dLo.toFixed(1), dHi: +a.dHi.toFixed(1), owner };
+    });
     if (this.lastBreakup) {
       this.lastBreakup.bigPieces = hullBig + tearoffs.length;
       this.lastBreakup.capTrimmed = _capTrimmed;
       this.lastBreakup.alreadyBig = alreadyBig0;
       this.lastBreakup.coreReserved = coreReserve;
       this.lastBreakup.segBudget = segBudget;
+      this.lastBreakup.assemblyLedger = assemblyLedger;
     }
     tearoffs.sort((a, b) => a.at - b.at);
     // v1.5.0 fix: a tear-off scheduled past the last release never
@@ -5772,7 +5952,7 @@ export class Helicarrier {
     this._breakList = 0;
     this._breakPlan = {
       reason, kind: killKind, mode, diagAngle, coreIdx, longCutD, energy, severity, speedF, cuts, cutOff, hit, islBox,
-      segments, fallVy, fwd: { x: Math.sin(this.heading), z: -Math.cos(this.heading) },
+      segments, slot, slotFired: false, assemblyLedger, fallVy, fwd: { x: Math.sin(this.heading), z: -Math.cos(this.heading) },
       impactVx: opts.impactVx || 0, impactVz: opts.impactVz || 0,
       stagger, crackDur, hingeStart, hingeEnd, cookoffs, tearoffs,
       // v1.5.0 D13 true hull flex — prototype on ONE kill path, the
@@ -5821,6 +6001,19 @@ export class Helicarrier {
         const pts3 = path.map(p => new THREE.Vector3(p.x, p.y, zc + p.x * tanA));
         return mkRibbon(pts3, ci);
       });
+      // v1.9.14: crack ribbons on both destroyed-slot edges too —
+      // the slot tears open along the same jagged paths its caps
+      // will show (parallel diagonal edges in diagonal mode).
+      if (slot && !slot.visualOnly) {
+        for (const edge of [slot.lo, slot.hi]) {
+          if (edge <= rLo + 1 || edge >= rHi - 1) continue;
+          const zc = -edge;
+          const path = jaggedFracturePath(fracSeed(this._brkSeed, 40 + Math.round(edge), hit.lz), zc, hit.lx, this.shipType);
+          const tanA = diagAngle ? Math.tan(diagAngle) : 0;
+          const pts3 = path.map(pt => new THREE.Vector3(pt.x, pt.y, zc + pt.x * tanA));
+          this._crackRibbons.push(mkRibbon(pts3, this._crackRibbons.length));
+        }
+      }
     }
     // v1.5.0 D3 deck buckling + peel strips: before any piece
     // separates, the flight deck develops visible transverse
@@ -6889,30 +7082,34 @@ export class Helicarrier {
         const pg = addTornPetals(clone, -hi, -1, { shipType: this.shipType, hot: hotCut, seed: capSeed + 13, tensionSide, hitLx, detonation: hotCut });
         if (pg) pg.scale.setScalar(1);
       }
-      // The island tore off as its own piece and the pod fans left as
-      // theirs — hide them in the slice so no part renders twice.
-      // v1.6.7 partition fix (F2): a pod that leaves as its own piece
-      // takes its WHOLE mesh set with it — duct caps included. The old
-      // code kept the caps in the slice "to close the bottom of the
-      // empty ducts", which rendered the same cap twice (partition
-      // probe: 232-390 m^3). Pods that stay in the slice keep their
-      // caps (their ducts are not empty).
-      const leavingPodNames = new Set();
-      for (const pi of ((opts && opts.podIdxs) || [])) {
-        const pd = this.pods[pi];
-        if (pd) for (const m of pd.meshes) if (m.name) leavingPodNames.add(m.name);
+      // v1.9.14 ledger hide list: hide ONLY assemblies the ledger
+      // says tore off (opts.hideAssemblies) — the old blanket hide
+      // (every island_*/rotorSpin_*/rotorBlur_* in every slab) made
+      // the island and rotors vanish from a slab that was their
+      // only remaining rendering. A pod that leaves takes its WHOLE
+      // mesh set (v1.6.7 F2, duct caps included); pods that stay
+      // keep everything. Slot placement avoids assembly stations,
+      // so a slot slab normally contains no assembly at all.
+      const hideNames = new Set();
+      for (const ha of ((opts && opts.hideAssemblies) || [])) {
+        if (ha.kind === 'island') {
+          clone.traverse(o => {
+            if (o.isMesh && (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
+              o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
+              o.name === 'islandAntenna' || o.name === 'islandPanelLine')) hideNames.add(o.name);
+          });
+        } else if (ha.kind === 'pod') {
+          const pd = this.pods[ha.idx];
+          if (pd) for (const m of pd.meshes) m.traverse(o => { if (o.isMesh && o.name) hideNames.add(o.name); });
+        } else if (ha.kind === 'turret') {
+          const st = HB_TURRET_STATIONS[ha.idx];
+          if (st) clone.traverse(o => { if (o.isMesh && o.name && o.name.startsWith(st.name)) hideNames.add(o.name); });
+        }
       }
-      clone.traverse(o => {
-        if (!o.isMesh) return;
-        if (o.name.startsWith('island_') || o.name === 'islandCoaming' || o.name === 'islandBridgeWindows' ||
-            o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
-            o.name === 'islandAntenna' || o.name === 'islandPanelLine' ||
-            o.name.startsWith('rotorSpin_') || o.name.startsWith('rotorBlur_')) o.visible = false;
-        else if (o.name && leavingPodNames.has(o.name)) o.visible = false;
-      });
+      clone.traverse(o => { if (o.isMesh && o.name && hideNames.has(o.name)) o.visible = false; });
       g.add(clone);
       sliceClipMats = clipMats;
-      segLen = deckLen; massFrac = 0.13; areaFrac = 0.7; dragK = 1.5; halfBeam = 34; halfH = 10;
+      segLen = deckLen; massFrac = deckLen / CARRIER_LEN; areaFrac = Math.min(0.7, deckLen / 44 * 0.7); // v1.9.14: slot slab mass scales with its real length dragK = 1.5; halfBeam = 34; halfH = 10;
     }
     g.position.copy(worldPos);
     if (worldRot) {
@@ -7349,7 +7546,7 @@ export class Helicarrier {
         const cx = ib ? (ib.min.x + ib.max.x) / 2 : 20;
         const cy = ib ? (ib.min.y + ib.max.y) / 2 : 15;
         const cz = ib ? (ib.min.z + ib.max.z) / 2 : 72;
-        if (assemblyReleased(-cz, cx)) continue;
+        if (assemblyReleased(-cz, cx)) { this._ledgerToHull(plan, 'island', 0); continue; }
         const wp = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
         this._spawnAssemblyPiece(ctx, 'island', undefined, wp);
         // v1.7.4 sign (probed): the island sits starboard (+x), so the
@@ -7371,7 +7568,7 @@ export class Helicarrier {
       } else {
         const pod = this.pods[tf.podIdx];
         if (pod) {
-          if (assemblyReleased(-pod.local.z, pod.local.x)) continue;
+          if (assemblyReleased(-pod.local.z, pod.local.x)) { this._ledgerToHull(plan, 'pod', tf.podIdx); continue; }
           const wp = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
           this._spawnAssemblyPiece(ctx, 'pod', tf.podIdx, wp);
           // v1.7.4 sign (probed): toward the torn-off pod's side —
@@ -7414,6 +7611,36 @@ export class Helicarrier {
       if (seg._heldPiece) this._releaseHeldPiece(ctx, seg);
       else this._separatePiece(ctx, seg);
       released = true;
+    }
+    // v1.9.14 destroyed slot fires at the first release: the burst
+    // that used to delete a whole segment now blows out only the
+    // slot band, and ONE gap debris slab — a real slice of exactly
+    // the slot interval (diagonal: inset so it cannot overlap the
+    // wedge neighbours) — leaves as small debris. Visual-only slots
+    // (budget/placement) burst with no geometry removed. The slab's
+    // hide list is the ledger's tear-off assemblies only (see the
+    // 'deck' branch of _spawnAssemblyPiece) — no blanket hiding.
+    if (plan.slot && !plan.slotFired && released) {
+      plan.slotFired = true;
+      const sl = plan.slot;
+      const wp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-sl.centre) + 2, -sl.centre));
+      if (ctx.vfx.liveParticles() < 1200) {
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 100, [0.9, 0.9, 0.9], 12, 8);
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.55, 0.15], 10, 6);
+      }
+      if (ctx.audio) ctx.audio.boom(true);
+      if (!sl.visualOnly) {
+        const inset = 34 * Math.abs(Math.tan(plan.diagAngle || 0));
+        const slabLo = sl.lo + inset, slabHi = sl.hi - inset;
+        if (slabHi - slabLo >= 10) {
+          const cD = (slabLo + slabHi) / 2;
+          const rp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-cD) + 2, -cD));
+          const hideAssemblies = (plan.assemblyLedger || []).filter(e => e.owner === 'tearoff' || e.owner === 'tearoff-piece')
+            .map(e => ({ kind: e.kind, idx: e.idx }));
+          this._spawnAssemblyPiece(ctx, 'deck', undefined, rp, undefined, 0,
+            { deckLen: slabHi - slabLo, hideAssemblies, slotSlab: true });
+        }
+      }
     }
     if (released && !this._breakFirstReleased) {
       this._breakFirstReleased = true;
@@ -7581,90 +7808,15 @@ export class Helicarrier {
     }
     return false;
   }
-  // v1.5.0 D7: the segment bursts into a debris cloud — a big burst
-  // (budgeted first, ~100 particles + 8 sprites, pool-guarded) and
-  // 2-3 large remnants as solid assembly pieces (they fall slowly and
-  // drift, never like a hull section). (v1.6.2: the black smoke column
-  // is gone — six big black sprites hanging over the burst read as
-  // floating black orbs. The particle bursts are the cloud now.)
-  _pulveriseSegment(ctx, seg) {
-    const wp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-seg.centre) + 2, -seg.centre));
-    if (ctx.vfx.liveParticles() < 1200) {
-      ctx.vfx.burst(wp.x, wp.y, wp.z, 100, [0.9, 0.9, 0.9], 12, 8);
-      ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.55, 0.15], 10, 6);
-    }
-    if (ctx.audio) ctx.audio.boom(true);
-    const rng = mulberry32(fracSeed(this._brkSeed, 700, seg.centre));
-    // v1.6.3: a pulverised segment becomes RECOGNISABLE carrier parts,
-    // not tetrahedra — deck segments (full beam, deck markings) plus
-    // the actual pod / island when the segment contains one and it has
-    // not already torn off (a tearoff hides the island meshes / sets
-    // pod.alive false, so the checks below never double-spawn). Each
-    // part gets its own physics (see _spawnAssemblyPiece
-    // 'deck'/'pod'/'island' + _buoyancy). The old 2-3 tetrahedra were
-    // ~80% of the section's volume gone and read as floating black
-    // triangles; the deck slabs span the full beam and the island/pod
-    // are the ship's own parts, so nothing disappears.
-    const plan = this._breakPlan;
-    const segLenP = seg.hi - seg.lo;
-    let spawnIsland = false;
-    if (plan && plan.islBox) {
-      const ib = plan.islBox;
-      const islDLo = -ib.max.z, islDHi = -ib.min.z; // d = -localZ
-      if (islDHi >= seg.lo && islDLo <= seg.hi) {
-        let vis = false;
-        this.group.traverse(o => { if (o.isMesh && o.name && o.name.startsWith('island_') && o.visible) vis = true; });
-        spawnIsland = vis;
-      }
-    }
-    const podsHere = this.pods.filter(p => p.alive && (-p.local.z) >= seg.lo && (-p.local.z) <= seg.hi);
-    // v1.6.7 partition fix (F1): a remnant is a slice OF its pulverised
-    // segment, never wider. The old fixed 44 m slice centred on the
-    // segment overflowed short segments by metres on each side and
-    // double-claimed deck/hull there (partition probe: up to 27,744 m^3
-    // per overlap). In diagonal mode the segment is a wedge, so the
-    // safe slab is the centreline span inset by half-beam x |tan(angle)|
-    // on each side (the diagonal edge extends that far past the
-    // centreline cut). Remnants tile the safe span; a safe span under
-    // 20 m yields no remnant at all — that segment is fully destroyed.
-    const diagA = plan ? (plan.diagAngle || 0) : 0;
-    const inset = 34 * Math.abs(Math.tan(diagA));
-    const safeLo = seg.lo + inset, safeHi = seg.hi - inset;
-    const safeLen = safeHi - safeLo;
-    const podsLeaving = podsHere.slice(0, 1);
-    // v1.9.4 item 4a — a pulverised segment's debris is capped too:
-    // at most 2 deck slabs (was up to 3) and 1 pod (was 2) leave as
-    // small pieces; the rest of the segment is the debris cloud.
-    const nDeck = safeLen >= 20 ? Math.max(1, Math.min(2, Math.round(safeLen / 60))) : 0;
-    for (let i = 0; i < nDeck; i++) {
-      const deckLen = Math.min(44, safeLen / nDeck);
-      const cD = safeLo + safeLen * (i + 0.5) / nDeck;
-      const rp = this.group.localToWorld(new THREE.Vector3((rng() - 0.5) * 20, this.deckYAt(-cD) + 2, -cD));
-      this._spawnAssemblyPiece(ctx, 'deck', undefined, rp, undefined, i, { deckLen, podIdxs: podsLeaving.map(p => this.pods.indexOf(p)) });
-    }
-    // v1.9.4 item 4a — a pulverised segment's island/pod are BIG
-    // pieces too, so they only leave if the live budget allows:
-    // MAX_BIG_PIECES (v1.9.13: 3) minus big pieces already born
-    // (held, unreleased hull sections count — they are future big
-    // pieces) minus tear-offs still scheduled in this breakup's
-    // plan (they fire after this release). Deck slabs are small
-    // debris and are not budgeted.
-    const _bigNow = () => this.pieces.filter(p => !p.assembly || p.assembly === 'island' || p.assembly === 'pod' || p.assembly === 'turret').length;
-    const _plannedLeft = (plan && plan.tearoffs) ? plan.tearoffs.filter(tf => !tf.fired).length : 0;
-    let _pulvBudget = Math.max(0, MAX_BIG_PIECES - _bigNow() - _plannedLeft);
-    if (spawnIsland && _pulvBudget > 0) {
-      _pulvBudget--;
-      const ib = plan.islBox;
-      const cx = (ib.min.x + ib.max.x) / 2, cy = (ib.min.y + ib.max.y) / 2, cz = (ib.min.z + ib.max.z) / 2;
-      const wpI = this.group.localToWorld(new THREE.Vector3(cx, cy, cz));
-      this._spawnAssemblyPiece(ctx, 'island', undefined, wpI);
-    }
-    for (const pod of podsHere.slice(0, 1)) {
-      if (_pulvBudget <= 0) break;
-      _pulvBudget--;
-      const wpP = this.group.localToWorld(new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z));
-      this._spawnAssemblyPiece(ctx, 'pod', this.pods.indexOf(pod), wpP);
-    }
+  // v1.9.14: a runtime-skipped tear-off (its segment released
+  // first, assembly aboard) is owned by that hull piece — rewrite
+  // the ledger entry so the accounting stays exactly-one-owner.
+  _ledgerToHull(plan, kind, idx) {
+    const e = (plan.assemblyLedger || []).find(en => en.kind === kind && en.idx === idx);
+    if (!e || e.owner !== 'tearoff') return;
+    const aC = (e.dLo + e.dHi) / 2;
+    const si = plan.segments.findIndex(sgm => aC >= sgm.lo && aC <= sgm.hi);
+    e.owner = si < 0 ? 'prior-hull' : (plan.segments[si].releaseAt === Infinity ? 'core' : 'hull:' + si);
   }
   // Phase 4 — one segment becomes a free BreakupPiece (the old mkPiece
   // loop, refactored to a per-segment call). Cut planes live in the
@@ -7678,17 +7830,8 @@ export class Helicarrier {
     const { lo, hi, centre: segCentre } = seg;
     const { hit, islBox, reason } = plan;
     const segIdx = plan.segments.indexOf(seg);
-    // v1.5.0 D7: a pulverised segment is not a piece at all — it
-    // bursts into a debris cloud with a few large remnants, leaving
-    // the bow and stern sections with a debris-filled gap between them.
-    // A pulverised segment built held is NOT burst yet — it stays visible
-    // as part of the ship until its release time, when _releaseHeldPiece
-    // bursts it. Only an immediate (non-held) release bursts at once.
-    if (seg.pulverised && !held) {
-      this._pulveriseSegment(ctx, seg);
-      this._breakReleased++;
-      return;
-    }
+    // v1.9.14: every segment is a real piece — the destroyed slot
+    // was subtracted from the plan intervals in breakUp().
     const diagAngle = plan.diagAngle || 0;
     const locals = [];
     if (seg.kind === 'longPort' || seg.kind === 'longStbd') {
@@ -7701,37 +7844,28 @@ export class Helicarrier {
       if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), hi));
     } else if (diagAngle) {
       // D1 diagonal tear: rotated clip planes (see diagonalPlane).
-      if (lo > -CARRIER_LEN / 2 + 1) locals.push(diagonalPlane(-lo, diagAngle, -1));
-      if (hi < CARRIER_LEN / 2 - 1) locals.push(diagonalPlane(-hi, diagAngle, 1));
+      // v1.9.14: at a CORE end (second breakup of a crippled core)
+      // the bound is TRANSVERSE, not diagonal — the first breakup
+      // clipped the core transversely, so a diagonal end plane left
+      // a wedge gap (1-2% per end) between the piece and the
+      // segment that left in stage one. Transverse at the core
+      // bound partitions exactly against that cut.
+      const loCore = this._coreRange && lo < this._coreRange[0] + 1;
+      const hiCore = this._coreRange && hi > this._coreRange[1] - 1;
+      seg._loTransverse = !!loCore; seg._hiTransverse = !!hiCore;
+      if (lo > -CARRIER_LEN / 2 + 1) locals.push(loCore ? new THREE.Plane(new THREE.Vector3(0, 0, -1), -lo) : diagonalPlane(-lo, diagAngle, -1));
+      if (hi < CARRIER_LEN / 2 - 1) locals.push(hiCore ? new THREE.Plane(new THREE.Vector3(0, 0, 1), hi) : diagonalPlane(-hi, diagAngle, 1));
     } else {
       if (lo > -CARRIER_LEN / 2 + 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), -lo)); // keep z <= -lo
       if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), hi));    // keep z >= -hi
     }
-    // v1.7.2 fragmentation audit (§2/§8b): intersect the new cut with
-    // the first-stage core range. A crippled ship's core survives the
-    // first stage clipped to [_coreRange] (transverse planes at
-    // core.lo/core.hi, set in the crippled teardown); the second-stage
-    // plan re-segments ONLY that range, but the clip above replaced
-    // the core clip with only the new cut's planes — so a second-stage
-    // DIAGONAL end segment's slanted plane extended 34·|tan(angle)|
-    // past the core bound at one beam edge, and the piece over-claimed
-    // geometry past the first-stage cut (measured: 15–18 m overshoot,
-    // 17–19k m³ overlaps, 3/6 samples, every occurrence diagonal).
-    // Add the transverse core-bound planes for diagonal segments
-    // touching the core bounds (same constructions as the transverse
-    // cut above, so the wedge is truncated at the core bound).
-    // Transverse/longitudinal segments need none: their own planes
-    // already enforce the bound transversely. clipLo/clipHi are
-    // recorded in srcRegion below so the probe's wedge model accounts
-    // for the truncation. Interior cuts need none either: cut clamping
-    // keeps them ≥35 m inside the core bounds and the wedge overshoot
-    // is ≤28.6 m, so only a cut AT the core bound can pass it.
-    let clipLo = null, clipHi = null;
-    if (this._coreRange && diagAngle) {
-      const [rLo, rHi] = this._coreRange;
-      if (lo < rLo + 1) { locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), -rLo)); clipLo = rLo; }
-      if (hi > rHi - 1) { locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), rHi)); clipHi = rHi; }
-    }
+    // v1.9.14: the v1.7.2 core-bound truncation planes are gone —
+    // the core-end bound itself is transverse now (above), which
+    // partitions exactly; adding the diagonal as well would
+    // re-open the wedge gap. clipLo/clipHi stay in srcRegion as the
+    // transverse core bounds for the partition probe.
+    const clipLo = (this._coreRange && diagAngle && lo < this._coreRange[0] + 1) ? this._coreRange[0] : null;
+    const clipHi = (this._coreRange && diagAngle && hi > this._coreRange[1] - 1) ? this._coreRange[1] : null;
     const clone = this.group.clone(true);
     // Crack ribbons + buckle overlays belong to the intact group, not
     // to a piece clone. v1.9.6: fireGlow too — a piece never inherits
@@ -7796,18 +7930,18 @@ export class Helicarrier {
     } else if (diagAngle) {
       const stretchX = 1 / (Math.cos(diagAngle) || 1);
       if (lo > -CARRIER_LEN / 2 + 1) {
-        const cap = addDiagonalCap(clone, -lo, diagAngle, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: 1 });
+        const cap = seg._loTransverse ? addSectionCap(clone, -lo, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: 1 }) : addDiagonalCap(clone, -lo, diagAngle, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: 1 });
         if (cap) capMeshes.push(cap);
-        const pg = addTornPetals(clone, -lo, +1, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX });
-        pg.rotation.y = -diagAngle;
+        const pg = addTornPetals(clone, -lo, +1, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX: seg._loTransverse ? 1 : stretchX });
+        if (!seg._loTransverse) pg.rotation.y = -diagAngle;
         petalGroups.push(pg);
         cutFaces.push({ lx: 0, ly: this.deckYAt(-lo), lz: -lo });
       }
       if (hi < CARRIER_LEN / 2 - 1) {
-        const cap = addDiagonalCap(clone, -hi, diagAngle, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: -1 });
+        const cap = seg._hiTransverse ? addSectionCap(clone, -hi, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: -1 }) : addDiagonalCap(clone, -hi, diagAngle, islBox, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, zDir: -1 });
         if (cap) capMeshes.push(cap);
-        const pg = addTornPetals(clone, -hi, -1, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX });
-        pg.rotation.y = -diagAngle;
+        const pg = addTornPetals(clone, -hi, -1, { shipType: this.shipType, seed: fracSeed(this._brkSeed, segIdx * 2 + 1, hit.lz), hot: hotCut, hitLx: hit.lx, tensionSide, detonation: hotCut, stretchX: seg._hiTransverse ? 1 : stretchX });
+        if (!seg._hiTransverse) pg.rotation.y = -diagAngle;
         petalGroups.push(pg);
         cutFaces.push({ lx: 0, ly: this.deckYAt(-hi), lz: -hi });
       }
@@ -7860,7 +7994,7 @@ export class Helicarrier {
     // from midships; local z = -d). 'seg' = full cross-section over
     // [lo, hi]; 'wedge' = the same span cut by one diagonal plane;
     // 'half' = one side (x<=0 port / x>=0 starboard) over [lo, hi].
-    piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0, clipLo, clipHi }; // v1.7.2 audit §2: core-range truncation, null when not applied
+    piece.srcRegion = { type: (seg.kind === 'longPort' || seg.kind === 'longStbd') ? 'half' : (diagAngle ? 'wedge' : 'seg'), lo, hi, half: seg.half || null, diagAngle: diagAngle || 0, clipLo, clipHi, loTransverse: !!seg._loTransverse, hiTransverse: !!seg._hiTransverse }; // v1.7.2 audit §2: core-range truncation, null when not applied
     piece.carrierName = this.name;
     // v1.5.0: per-piece fall identity. A longitudinal half is half
     // the ship's width over its own length, so its mass/area fraction
@@ -8000,13 +8134,6 @@ export class Helicarrier {
     const piece = seg._heldPiece;
     seg._heldPiece = null;
     if (!piece) return;
-    if (seg.pulverised) {
-      if (piece.group.parent) piece.group.parent.remove(piece.group);
-      this.pieces = this.pieces.filter(p => p !== piece);
-      this._pulveriseSegment(ctx, seg);
-      this._breakReleased++;
-      return;
-    }
     this._armPiece(ctx, seg, piece);
     piece.group.visible = true; // v1.6.0 perf: a piece released before the first-release flip (or pre-built hidden) shows now
     this._breakReleased++;
@@ -8271,6 +8398,22 @@ export class Helicarrier {
     }
     return wy;
   }
+  // v1.9.14: aim the crippled-core clip planes at the live group
+  // transform. The rested branch returns early and never reached
+  // the end-of-update aiming, so a rested core that kept sliding/
+  // settling carried frozen world clip planes — the hull visually
+  // sheared against its own clip. Called from rested + end of
+  // update (temporal rested verification in the v1914 probe).
+  _aimCoreClip() {
+    if (!this._coreClipMats || !this._coreClipMats.length || this.state === 'gone') return;
+    this.group.updateMatrix();
+    this.group.matrixWorld.copy(this.group.matrix);
+    for (const m of this._coreClipMats) {
+      const locals = m.userData.clipLocals;
+      if (!locals) continue;
+      for (let i = 0; i < locals.length; i++) m.clippingPlanes[i].copy(locals[i]).applyMatrix4(this.group.matrixWorld);
+    }
+  }
   update(dt, ctx) {
     // Breakup pieces always update.
     for (const p of this.pieces) p.update(dt, ctx);
@@ -8332,6 +8475,7 @@ export class Helicarrier {
         }
         this.group.position.y = this.y;
       }
+      this._aimCoreClip(); // v1.9.14: rested/sliding core clip follows the hull
       return;
     }
     // v1.4.0 rotor spool (spec §2.4): spin rate follows rotor demand —
@@ -9183,30 +9327,49 @@ export class Helicarrier {
       // Spray velocities are visual, not the 325 m/s jet itself: the
       // particles are the water thrown up by the blast (radial outward
       // from each pod + up), capped so they read as spray, not tracers.
+      // v1.9.14 dotted-spray fix: the old emitter fired ALL pods in
+      // one batch every 0.25 s with no velocity inheritance, so a
+      // moving ship left a dotted line of spray puffs astern. Now:
+      // split cadence (one pod per 0.0625 s tick, round-robin),
+      // emission interpolated along the pod's sea path since its
+      // last tick, and spray/mist inherit 0.4x ship velocity.
+      // Budget: same per-pod rate as before (mist sprite every
+      // other tick per pod at shorter life, 2 spray particles per
+      // tick vs 3 before) — pool churn does not grow.
       this._washAcc = (this._washAcc || 0) + dt;
-      if (liftThrust > 0.5 && this.y < 220 && this._washAcc > 0.25) {
-        this._washAcc = 0;
+      if (liftThrust > 0.5 && this.y < 220 && this._washAcc > 0.0625) {
+        this._washAcc = Math.min(this._washAcc - 0.0625, 0.0625);
         const seaH = ctx.sea.waveHeight(this.x, this.z, ctx.time);
         const h = Math.max(1, this.y - seaH);
         const fall = Math.min(1, (76 / h) * (76 / h));
-        const nAlive = this.pods.filter(p => p.alive).length;
-        if (nAlive && ctx.vfx.liveSprites() < 300 && ctx.vfx.liveParticles() < 1200) {
-          for (const p of this.pods) {
-            if (!p.alive) continue;
-            const sPod = (liftThrust / nAlive) * fall;
-            if (sPod < 0.02) continue;
+        const alivePods = this.pods.map((pd, i) => ({ pd, i })).filter(o => o.pd.alive);
+        if (alivePods.length && ctx.vfx.liveSprites() < 300 && ctx.vfx.liveParticles() < 1200) {
+          this._washIdx = ((this._washIdx || 0) + 1) % alivePods.length;
+          const { pd: p, i: podIdx } = alivePods[this._washIdx];
+          const sPod = (liftThrust / alivePods.length) * fall;
+          if (sPod >= 0.02) {
             _bpV.set(p.local.x, p.local.y, p.local.z);
             this.group.localToWorld(_bpV);
+            if (!this._washPrev) this._washPrev = {};
+            const prev = this._washPrev[podIdx];
+            // Interpolate along the sea path: emit partway between
+            // the pod's last emission point and its current one.
+            const ex = prev ? prev.x + (_bpV.x - prev.x) * 0.5 : _bpV.x;
+            const ez = prev ? prev.z + (_bpV.z - prev.z) * 0.5 : _bpV.z;
+            this._washPrev[podIdx] = { x: _bpV.x, z: _bpV.z };
             const R = Math.min(60, 19 * (1 + h / 76));
-            // Mist: a wide soft sprite hanging over the sea under the
-            // pod, growing slowly and fading — the spray cloud.
-            ctx.vfx.spawnSprite(_bpV.x, seaH + 3, _bpV.z, 1.2, R * 2, R * 1.2, 0.5, 0xd8ecf2, Math.min(0.4, 0.12 + sPod));
-            // Spray: water thrown radially outward from under the pod.
-            const sp = 6 + 14 * sPod; // m/s outward, visual scale
-            for (let k = 0; k < 3; k++) {
+            this._washTick = (this._washTick || 0) + 1;
+            if (this._washTick % 2 === 0) {
+              const mist = ctx.vfx.spawnSprite(ex, seaH + 3, ez, 0.8, R * 2, R * 1.2, 0.5, 0xd8ecf2, Math.min(0.4, 0.12 + sPod));
+              mist.vx = (this.vx || 0) * 0.4; mist.vz = (this.vz || 0) * 0.4; mist.vy = 0.5;
+            }
+            const sp = 6 + 14 * sPod;
+            for (let k = 0; k < 2; k++) {
               const a = Math.random() * Math.PI * 2;
-              ctx.vfx.spawnParticle(_bpV.x + (Math.random() - 0.5) * 10, seaH + 1, _bpV.z + (Math.random() - 0.5) * 10,
-                Math.cos(a) * sp * (0.6 + Math.random() * 0.8), 4 + Math.random() * 8, Math.sin(a) * sp * (0.6 + Math.random() * 0.8),
+              ctx.vfx.spawnParticle(ex + (Math.random() - 0.5) * 10, seaH + 1, ez + (Math.random() - 0.5) * 10,
+                Math.cos(a) * sp * (0.6 + Math.random() * 0.8) + (this.vx || 0) * 0.4,
+                4 + Math.random() * 8,
+                Math.sin(a) * sp * (0.6 + Math.random() * 0.8) + (this.vz || 0) * 0.4,
                 0.7 + Math.random() * 0.5, 0.85, 0.95, 1, -9.81);
             }
           }
@@ -9875,14 +10038,6 @@ export class Helicarrier {
     // v1.5.0 D9: re-aim the core clip planes every frame (same rule as
     // BreakupPiece.refreshClipPlanes — the planes live in local space
     // and the group moves/turns under them).
-    if (this._coreClipMats && this._coreClipMats.length && this.state !== 'gone') {
-      this.group.updateMatrix();
-      this.group.matrixWorld.copy(this.group.matrix);
-      for (const m of this._coreClipMats) {
-        const locals = m.userData.clipLocals;
-        if (!locals) continue;
-        for (let i = 0; i < locals.length; i++) m.clippingPlanes[i].copy(locals[i]).applyMatrix4(this.group.matrixWorld);
-      }
-    }
+    this._aimCoreClip();
   }
 }

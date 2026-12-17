@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1913';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1913';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1913';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1913';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1913';
-import { GameAudio } from './audio.js?v=1913';
-import { AirDefenseSystem } from './airdefense.js?v=1913';
-import { RailgunSystem } from './railgun.js?v=1913'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1913';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1914';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1914';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1914';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1914';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1914';
+import { GameAudio } from './audio.js?v=1914';
+import { AirDefenseSystem } from './airdefense.js?v=1914';
+import { RailgunSystem } from './railgun.js?v=1914'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1914';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -1268,15 +1268,41 @@ function tacTargetValid() {
 }
 
 // ---------- HUD ----------
-function podDot(p) {
+// v1.9.14 HUD freeze fix (display only): a lost ship's fields used
+// to stop at death — hp bar frozen (97% on a snapped carrier), pods
+// still green, altitude frozen at the death point. lost = not alive
+// or breaking up, EXCEPT a recoverable zero-throttle fall (pods
+// alive, she can spool back up — her readouts stay live).
+function hudLost(c) {
+  if (c.state === 'falling' && c._fallZeroThrottle && c.breakState === 'none') return false;
+  return !c.alive || c.breakState !== 'none';
+}
+function hudStateTag(c) {
+  return c.breakState !== 'none' ? 'BREAKING UP' : c.state.toUpperCase();
+}
+// Altitude/speed follow the whole wreck while she exists as one
+// body, then the largest wreck piece once she is 'gone'.
+function hudAlt(c) {
+  if (c.state === 'gone') { const pc = largestWreckPiece(c); if (pc) return pc.group.position.y; }
+  return c.y;
+}
+function hudSpeed(c) {
+  if (!hudLost(c)) return Math.abs(c.forwardSpeed);
+  if (c.state === 'gone') { const pc = largestWreckPiece(c); if (pc) return Math.hypot(pc.vx || 0, pc.vz || 0); return 0; }
+  return Math.hypot(c.vx || 0, c.vz || 0);
+}
+function podDot(p, lost) {
   // v1.7.0 graded lift: pod grade chips — dead dark ✕, else ● coloured
   // by thrust fraction (green ≥0.75, amber ≥0.5, orange ≥0.25, red below).
+  // v1.9.14: denominator 120 (pod HP max, matching the % readout);
+  // a lost ship's pods read grey regardless of their frozen hp.
+  if (lost) return '<span style="color:#555">●</span>';
   if (!p.alive) return '<span style="color:#555">✕</span>';
-  const f = p.hp / 100;
+  const f = p.hp / 120;
   const col = f >= 0.75 ? '#7ed491' : f >= 0.5 ? '#ffd166' : f >= 0.25 ? '#ff9f43' : '#ff5a5a';
   return `<span style="color:${col}">●</span>`;
 }
-function zoneLine(c) {
+function zoneLine(c, lost) {
   // v1.4.1: zones as single-letter codes + numbers (R reactor, M
   // magazine, B bridge, D deck, E engines) — same readouts, no words.
   // v1.7.5 damage roster (AF DamageRosterObject grammar, own data):
@@ -1286,9 +1312,9 @@ function zoneLine(c) {
   // the timers shown are the ones the game actually has (fire burn
   // time, flood/sink progress). See the v1.7.5 build report.
   const z = c.zones;
-  const podLine = 'Pods ' + c.pods.map(podDot).join('') + ' <span style="color:#5f7d92">' +
-    c.pods.map((p, i) => `P${i + 1} ${p.alive ? Math.round(p.hp / 120 * 100) + '%' : '✕'}`).join(' ') + '</span>';
-  const f = (k, label) => `<b>${label}</b> ${Math.round(z[k].hp / z[k].max * 100)}%`;
+  const podLine = 'Pods ' + c.pods.map(p => podDot(p, lost)).join('') + ' <span style="color:#5f7d92">' +
+    c.pods.map((p, i) => `P${i + 1} ${lost ? '—' : p.alive ? Math.round(p.hp / 120 * 100) + '%' : '✕'}`).join(' ') + '</span>';
+  const f = (k, label) => lost ? `<b>${label}</b> —` : `<b>${label}</b> ${Math.round(z[k].hp / z[k].max * 100)}%`; // v1.9.14: no frozen zone % on a lost ship
   const fires = c.fires.map(fl => {
     const eta = c.fireEta(fl.zone);
     // v1.7.5: no ETA once the zone is consumed (eta 0) — the fire
@@ -1337,14 +1363,15 @@ function zoneLine(c) {
   // v1.9.0: a battleship's turret HP rides on the zones line (T1–T4,
   // 120 HP each — a dead turret reads ✕, like a dead pod).
   const turretLine = c.shipType === 'helibattleship' && c.turrets
-    ? ' · ' + c.turrets.map((t, i) => `<b>T${i + 1}</b> ${t.dead ? '✕' : Math.round(t.hp / 120 * 100) + '%'}`).join(' ')
+    ? ' · ' + c.turrets.map((t, i) => `<b>T${i + 1}</b> ${lost ? '—' : t.dead ? '✕' : Math.round(t.hp / 120 * 100) + '%'}`).join(' ')
     : '';
   return `${podLine}<br>${f('reactor', 'R')} · ${f('magazine', 'M')} · ${f('bridge', 'B')} · ${f('deck', 'D')} · ${f('engines', 'E')}${turretLine}${fires ? '<br>' + fires : ''}${extra}`;
 }
 function carrierRowHTML(c, selectable) {
-  const cls = 'carrierRow' + (G.selected === c ? ' sel' : '') + (c.state === 'gone' || c.state === 'rested' || c.state === 'sinking' ? ' dead' : '') + (G.camSpectate === c ? ' watch' : '');
-  const hpCls = c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? ' hurt' : ' crit';
-  const barCls = c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? 'mid' : 'low';
+  const lost = hudLost(c); // v1.9.14 display-only lost state
+  const cls = 'carrierRow' + (G.selected === c ? ' sel' : '') + (lost ? ' dead' : '') + (G.camSpectate === c ? ' watch' : '');
+  const hpCls = lost ? ' crit' : c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? ' hurt' : ' crit';
+  const barCls = lost ? 'low' : c.hpFrac > 0.6 ? '' : c.hpFrac > 0.3 ? 'mid' : 'low';
   const wing = c.wing ? ` · ✈ ${c.wing.remaining} (${c.wing.airborneCount()} ↑)` + (c.wing.squadrons.some(s => s.state === 'launchQueued') ? ' · ⏳' : '') + (c.wing.squadrons.some(s => s.loadout === 'cap' && ['catapult', 'climb', 'patrol', 'intercept'].includes(s.state)) ? ' · 🛡' : c.wing.capOn ? ' · 🛡' : '') : '';
   const guns = c.guns ? (c.deckFactor >= 0.3 ? ' · 🎯' : ' · 🎯✕') : ''; // v1.7.0: railgun live (🎯) or deck-wrecked silent (🎯✕)
   // v1.1.0: Hurricane v11.30 visual row — icon + short code + health bar
@@ -1357,14 +1384,14 @@ function carrierRowHTML(c, selectable) {
   const ffRecent = G.time - (c.lastFriendlyHit ?? -1e9) < 10;
   const fic = G.camSpectate === c ? '🎥' : ffRecent ? '⚠' : c.fires.length ? '🔥' : (c.state !== 'alive' ? '💥' : G.camFollow === c ? '🎥' : '🚢');
   const code = c.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
-  const pct = Math.round(c.hpFrac * 100);
-  const hpText = G.camSpectate === c ? 'WATCHING' : c.state === 'alive' ? pct + '%' : c.state.toUpperCase();
+  const pct = lost ? 0 : Math.round(c.hpFrac * 100); // v1.9.14: empty bar on a lost ship, never frozen hp
+  const hpText = G.camSpectate === c ? 'WATCHING' : lost ? hudStateTag(c) : pct + '%';
   const ffNote = ffRecent ? ` · ⚠ FRIENDLY FIRE vs ${c.lastFriendlyWith}` : '';
   return `<div class="${cls}" data-cid="${c.id}">
     <h4><span class="fic">${fic}</span><span class="fcode">${code}</span><span class="nm">${c.name}${c.shipType === 'helibattleship' ? ' · BB' : ' · CV'}</span><span class="hp">${hpText}</span></h4>
-    <div class="fbar"><i class="${barCls}" style="width:${pct}%"></i></div>
-    <div class="bar${hpCls}"><i style="width:${pct}%"></i></div>
-    <div class="zones">⇧ ${Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(c.y)} · ➤ ${Math.abs(c.forwardSpeed).toFixed(0)}${wing}${guns}${ffNote}<br>${zoneLine(c)}</div>
+    <div class="fbar"><i class="${barCls}" style="width:${pct}%${lost ? ';background:#555' : ''}"></i></div>
+    <div class="bar${hpCls}"><i style="width:${pct}%${lost ? ';background:#555' : ''}"></i></div>
+    <div class="zones">⇧ ${lost ? 0 : Math.round(c.liftFrac * 100)}% · ⬍ ${Math.round(hudAlt(c))} · ➤ ${hudSpeed(c).toFixed(0)}${lost ? ' · ' + hudStateTag(c) : ''}${wing}${guns}${ffNote}<br>${zoneLine(c, lost)}</div>
   </div>`;
 }
 // v1.9.1: the Smoke button is gone with the Air Ops panel (Nicholas:
@@ -1412,7 +1439,7 @@ function updateTeleBox() {
   $('teleNotch').textContent = t.name;
   const s = G.selected;
   // v1.4.1: icon readouts — speed ➤, rudder ⎋, mode as icon + code.
-  $('teleSub').textContent = (s ? `➤ ${Math.abs(s.forwardSpeed).toFixed(0)} · ⎋ ${Math.round(s.rudderDeg)}°` : '—');
+  $('teleSub').textContent = (s ? `➤ ${hudSpeed(s).toFixed(0)} · ⎋ ${Math.round(s.rudderDeg)}°` : '—'); // v1.9.14 wreck-following speed
   document.querySelectorAll('#teleDots i').forEach((d, i) => d.classList.toggle('on', i === G.telegraphIdx));
   document.querySelectorAll('#teleBtns .teleBtn').forEach(b => b.classList.toggle('on', +b.dataset.idx === G.telegraphIdx));
 }
@@ -1425,16 +1452,17 @@ function updateStatus() {
   // v1.4.1: icons/bars/dots/numbers — ship icon + code + lift mini-bar
   // + % + pod dots; alt/speed as icons + numbers; jets/bombs/sea as
   // icons + numbers. No readout lost, no words left in the pills.
-  const pods = s.pods.map(podDot).join('');
-  const liftPct = Math.round(s.liftFrac * 100);
+  const lost = hudLost(s); // v1.9.14
+  const pods = s.pods.map(p => podDot(p, lost)).join('');
+  const liftPct = lost ? 0 : Math.round(s.liftFrac * 100);
   const code = s.name.replace('SHIELD-', 'S').replace('ENEMY-', 'E');
   const typeTag = s.shipType === 'helibattleship' ? 'BB' : 'CV'; // v1.9.0
-  $('pillShip').innerHTML = `<b>🚢 ${code} · ${typeTag}</b> <span class="minibar"><i style="width:${liftPct}%"></i></span> ${liftPct}% · ${pods}`;
+  $('pillShip').innerHTML = `<b>🚢 ${code} · ${typeTag}</b> <span class="minibar"><i style="width:${liftPct}%${lost ? ';background:#555' : ''}"></i></span> ${liftPct}% · ${pods}${lost ? ' · ' + hudStateTag(s) : ''}`;
   // Altitude is information only (v1.9.10) and the selected ship has
   // no altitude hold to target (v1.9.11) — show actual altitude and
   // speed, no stale →target implying a hold that does not exist.
   $('pillNav').textContent =
-    `⬍ ${Math.round(s.y)} · ➤ ${Math.abs(s.forwardSpeed).toFixed(0)}`;
+    `⬍ ${Math.round(hudAlt(s))} · ➤ ${hudSpeed(s).toFixed(0)}`; // v1.9.14: follows the wreck/largest piece
   $('pillAir').textContent =
     `✈ ${G.playerFleet.reduce((a, c) => a + (c.wing ? c.wing.remaining : 0), 0)} · ` +
     `💣 ${G.bombStats.drops}/${G.bombStats.hits} · 🌊 ${STAGES[G.stage].name} ${G.sea.HS.toFixed(1)}`;
@@ -3153,9 +3181,17 @@ function loop(now) {
   const [fx, fz] = fleetFocus();
   let _nw = 0;
   for (const c of G.allCarriers) {
-    if (!(c.y < 60 && c.state !== 'rested')) continue; // v1.6.0 Item 2: a floor wreck leaves no surface wake
+    // v1.9.14 dotted-spray/wake fix: a wake only for a LIVE hull at
+    // the water, or a falling hull in the last metres before
+    // contact. The old gate fed sinking/rested/gone hulls with
+    // their frozen forwardSpeed, drawing a stale wake trail behind
+    // a ditched/sinking ship. Non-alive speed is 0 by construction.
+    const wakeAlive = c.state === 'alive' && c.y < 60;
+    const wakeFalling = c.state === 'falling' && c.y < 25;
+    if (!wakeAlive && !wakeFalling) continue;
     const w = _wakePool[_nw] || (_wakePool[_nw] = {}); _wakeShips[_nw] = w;
-    w.x = c.x; w.z = c.z; w.heading = c.heading; w.forwardSpeed = c.forwardSpeed; w.len = CARRIER_LEN; w.beam = 70;
+    w.x = c.x; w.z = c.z; w.heading = c.heading;
+    w.forwardSpeed = wakeAlive ? c.forwardSpeed : 0; w.len = CARRIER_LEN; w.beam = 70;
     _nw++;
   }
   _wakeShips.length = _nw;

@@ -311,8 +311,12 @@ export class Sea {
     // v1.7.2: rings out to 8000 m (was 3000 m) — the fog is much lighter
     // now, so the sea must still cover the horizon instead of ending
     // in a visible disc edge 3 km from the focus. +192 verts, negligible.
-    const RINGS = [12, 24, 48, 96, 144, 192, 288, 384, 512, 850, 1200, 1700, 2400, 3000, 4500, 6000, 8000];
-    const SPOKES = 64;
+    // v1.9.14 pinwheel: denser inner rings + 96 spokes (was 64) so
+    // the polar tessellation near the focus is finer; the fragment
+    // de-alias blend below handles the far field where spokes must
+    // widen. Vertex count ~1.1k -> ~2.0k, measured in the probe.
+    const RINGS = [6, 12, 18, 24, 36, 48, 72, 96, 144, 192, 288, 384, 512, 850, 1200, 1700, 2400, 3000, 4500, 6000, 8000];
+    const SPOKES = 96;
     const pos = [0, 0, 0];
     for (const R of RINGS) for (let i = 0; i < SPOKES; i++) {
       const a = (i / SPOKES) * Math.PI * 2;
@@ -369,6 +373,7 @@ export class Sea {
       uShipSize: { value: shipSizes },
       uWash: { value: washVecs },
       uWind: { value: new THREE.Vector2(0, 1) },
+      uCenter: { value: new THREE.Vector2(0, 0) }, // v1.9.14: ocean disc centre (pinwheel de-alias radius)
       uWindStr: { value: 0 },
     };
     Object.assign(this.uniforms, THREE.UniformsUtils.clone(THREE.UniformsLib.fog));
@@ -379,7 +384,7 @@ export class Sea {
         varying vec3 vNormal; varying vec3 vWorldPos; varying float vSteep; varying float vH;
         #include <fog_pars_vertex>
         void main(){
-          vNormal = normalize(normalMatrix * normal);
+          vNormal = normalize(mat3(modelMatrix) * normal); // v1.9.14: WORLD normal (was normalMatrix = view space, used as world in fragment)
           vSteep = aSteep; vH = aH;
           vec4 wp = modelMatrix * vec4(position, 1.0);
           vWorldPos = wp.xyz;
@@ -392,7 +397,7 @@ export class Sea {
         uniform vec3 uSunDir; uniform float uSunI; uniform float uTime; uniform vec3 uFoam;
         uniform vec4 uShips[${MAXS}]; uniform vec2 uShipSize[${MAXS}];
         uniform vec4 uWash[${WASH_MAX}];
-        uniform vec2 uWind; uniform float uWindStr;
+        uniform vec2 uWind; uniform float uWindStr; uniform vec2 uCenter;
         varying vec3 vNormal; varying vec3 vWorldPos; varying float vSteep; varying float vH;
         #include <fog_pars_fragment>
         float hash21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
@@ -430,6 +435,32 @@ export class Sea {
           vec3 V = normalize(cameraPosition - vWorldPos);
           float dist = length(cameraPosition - vWorldPos);
           vec2 wp = vWorldPos.xz;
+          // v1.9.14 pinwheel de-alias: per-vertex fields (vH, vSteep,
+          // vNormal) are sampled on the polar grid — spoke arc grows
+          // with local radius, so at range the interpolated fields
+          // alias into radial spokes converging on the disc centre
+          // (amplified by the v1.9.13 fades/specular). Blend the
+          // vertex fields to WORLD-space noise fields by local
+          // radius: near the focus the true wave fields rule, far
+          // out only world noise (no centre, no spokes) remains.
+          // Foam/glitter detail is world-noise based already and is
+          // retained through the blended gates.
+          float localR = length(wp - uCenter);
+          float deAlias = smoothstep(160.0, 650.0, localR);
+          float hField = vH;
+          float steepField = vSteep;
+          vec3 nField = normalize(vNormal);
+          if (deAlias > 0.01) {
+            float hn1 = vnoise(wp * 0.008 + vec2(uTime * 0.02, -uTime * 0.013));
+            float hn2 = vnoise(wp * 0.03 - vec2(uTime * 0.03, uTime * 0.021));
+            float hNoise = clamp(0.5 + (hn1 - 0.5) * 0.85 + (hn2 - 0.5) * 0.35, 0.0, 1.0);
+            float steepNoise = clamp(abs(hn2 - hn1) * 1.6 * (0.35 + uWindStr), 0.0, 1.0);
+            hField = mix(vH, hNoise, deAlias);
+            steepField = mix(vSteep, steepNoise, deAlias);
+            vec2 ng = vec2(vnoise(wp * 0.02 + vec2(uTime * 0.03, 0.0)) - 0.5,
+                           vnoise(wp * 0.02 + vec2(0.0, -uTime * 0.025)) - 0.5);
+            nField = normalize(mix(nField, normalize(vec3(ng.x * 0.55, 1.0, ng.y * 0.55)), deAlias));
+          }
           // v1.9.13: per-octave detail fades (was one exp(-dist/170)
           // for all four — ripple detail was gone past ~400 m, well
           // inside normal camera range, so mid-range sea read flat).
@@ -471,7 +502,7 @@ export class Sea {
               }
             }
           }
-          vec3 N = normalize(vNormal);
+          vec3 N = nField; // v1.9.14 de-aliased world normal
           vec2 g1 = vec2(0.0);
           { vec2 rp = wp * 0.6 + vec2(uTime * 0.4, -uTime * 0.25); float e = 0.6;
             g1 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
@@ -490,13 +521,13 @@ export class Sea {
           N.xz += (1.0 - clamp(washFlat, 0.0, 0.9)) * (0.24 * fade1 * g1 + 0.15 * fade2 * g2 + 0.15 * fade3 * g3 + 0.09 * fade4 * g4);
           N = normalize(N);
           float ndv = max(dot(N, V), 0.0);
-          vec3 water = mix(uDeep, uBase, smoothstep(-0.15, 0.45, vH));
-          water = mix(water, uCrest, smoothstep(0.55, 1.0, vH) * 0.65);
+          vec3 water = mix(uDeep, uBase, smoothstep(-0.15, 0.45, hField));
+          water = mix(water, uCrest, smoothstep(0.55, 1.0, hField) * 0.65);
           // v1.9.13: ambient sky lift — the sea read near-black at
           // steep view angles (fresnel ~0, deep colour only). Scales
           // with uSky, so Hurricane stays dark.
           water += uSky * 0.055 * (0.4 + 0.6 * max(N.y, 0.0));
-          float sss = pow(max(dot(V, -uSunDir), 0.0), 3.0) * smoothstep(0.25, 1.0, vH) * (0.6 + 0.4 * smoothstep(0.3, 0.8, vSteep));
+          float sss = pow(max(dot(V, -uSunDir), 0.0), 3.0) * smoothstep(0.25, 1.0, hField) * (0.6 + 0.4 * smoothstep(0.3, 0.8, steepField));
           water += vec3(0.05, 0.65, 0.60) * sss * 1.15;
           // v1.9.13: sky reflection carries a horizon gradient (bright
           // at grazing reflect angles, deeper overhead) instead of one
@@ -516,7 +547,7 @@ export class Sea {
           // distance fade stretched 200 -> 340 m so crest foam reads
           // at normal camera range. Calm (0.25) stays near-foamless.
           float lace = vnoise(wp * 2.7 - vec2(uTime * 0.18, uTime * 0.11));
-          float foamGate = smoothstep(0.20, 0.60, vSteep) * smoothstep(0.55, 0.85, vH);
+          float foamGate = smoothstep(0.20, 0.60, steepField) * smoothstep(0.55, 0.85, hField);
           float foam = smoothstep(0.45, 0.95, foamGate + (n - 0.5) * 0.55) * 0.45;
           foam *= 0.65 + 0.6 * lace;
           foam *= smoothstep(0.16, 0.55, uWindStr);
@@ -557,7 +588,7 @@ export class Sea {
           vec2 wPerp = vec2(-uWind.y, uWind.x);
           vec2 streakUV = vec2(dot(wp, wPerp), dot(wp, uWind) * 0.15);
           float streak = vnoise(streakUV * 0.55 + vec2(0.0, uTime * 0.25));
-          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(0.4, 0.7, vH) * exp(-dist / 380.0); // v1.9.13: was /260
+          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(0.4, 0.7, hField) * exp(-dist / 380.0); // v1.9.13: was /260
           col = mix(col, uFoam, clamp(foam + shipFoam + streakF + washFoam, 0.0, 1.0) * 0.35);
           // v1.4.2: the downwash foam gets its own stronger pass — a
           // full-strength blast reads whiter than ordinary wave foam.
@@ -837,6 +868,7 @@ export class Sea {
     const mx = Math.round(focusX / OCEAN_STEP) * OCEAN_STEP;
     const mz = Math.round(focusZ / OCEAN_STEP) * OCEAN_STEP;
     this.ocean.position.set(mx, 0, mz);
+    this.uniforms.uCenter.value.set(mx, mz); // v1.9.14 pinwheel de-alias centre
     // v1.7.2: the floor is fixed now (buildFloorMesh spans ±FLOOR_SPAN)
     // and no longer follows the focus.
     const pos = this.oceanPos.array, base = this.oceanBase;

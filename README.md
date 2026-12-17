@@ -1,10 +1,24 @@
-# Helicarriers at Sea — v1.9.13
+# Helicarriers at Sea — v1.9.14
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.14: fragment completeness — detonation breakup no longer deletes a
+whole hull segment: a bounded destroyed slot (16–36 m, shrinking around
+island/pods/turrets/VLS/ventral) is carved from the plan and every other
+metre of ship exists exactly once, with an assembly ownership ledger so
+nothing vanishes when the piece budget denies a tear-off; wreckage fields
+at cap stop spawning instead of shrinking real fragments. HUD reads lost
+ships honestly (empty grey bar, state tag, wreck-following altitude/speed).
+Water pinwheel fixed (fragment de-aliasing, world-space normals). Downwash
+spray split-cadence with velocity inheritance, no stale wake for sinking
+ships, dieted piece bubbles. Railgun muzzles anchored per barrel (±4.2 m,
+aft turrets included), thinner distinct beams, 6 s phased charge, arc test
+covers outer barrels. Damage/reloads/ranges and missiles unchanged
+(missile refinement deferred to v1.9.15).
 
 v1.9.13: HELIBATTLESHIP weapons detail — turret/VLS-pod model detail,
 turret inertia/recoil/charge/muzzle, slug wake/impact, VLS venting/plume
