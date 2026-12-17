@@ -267,16 +267,16 @@ export class RailgunSlug {
           // by the same check; a 3-slug salvo stays noise vs P_MAX.
           vfx.spawnSprite(hx, hy, hz, 0.4, 20, 20, 1.0, 0xffffff, 1, false, 'fire');
           vfx.spawnSprite(hx, hy, hz, 0.8, 30, 30, 0.9, 0xff8c2e, 0.95, false, 'fire');
-          vfx.burst(hx, hy, hz, 34, [1, 0.65, 0.25], 15, 8);
-          vfx.burst(hx, hy, hz, 14, [0.25, 0.25, 0.28], 8, 5);
+          vfx.burst(hx, hy, hz, 34, [1, 0.65, 0.25], 15, 8, false, { x: struck.vx || 0, y: struck.vy || 0, z: struck.vz || 0 });
+          vfx.burst(hx, hy, hz, 14, [0.25, 0.25, 0.28], 8, 5, false, { x: struck.vx || 0, y: struck.vy || 0, z: struck.vz || 0 });
           if (vfx.shockRing) vfx.shockRing(hx, hy, hz, 24);
           const sm = vfx.spawnSprite(hx, hy + 3, hz, 2.6, 14, 14, 0.35, 0x1a1a1a, 0.5, false, 'smoke');
           sm.vy = 3;
         } else {
           vfx.spawnSprite(hx, hy, hz, 0.5, 18, 18, 3, 0xffffff, 1);
           vfx.spawnSprite(hx, hy, hz, 1.0, 24, 24, 2, 0xff8c2e, 0.95);
-          vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6);
-          vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3);
+          vfx.burst(hx, hy, hz, 26, [1, 0.6, 0.2], 10, 6, false, { x: struck.vx || 0, y: struck.vy || 0, z: struck.vz || 0 });
+          vfx.burst(hx, hy, hz, 10, [0.2, 0.2, 0.2], 5, 3, false, { x: struck.vx || 0, y: struck.vy || 0, z: struck.vz || 0 });
           vfx.spawnSprite(hx, hy, hz, 2.2, 12, 12, 1.2, 0x1a1a1a, 0.5);
         }
       }
@@ -1025,7 +1025,7 @@ export class RailgunSystem {
     if (ctx.vfx && ctx.vfx.liveParticles() < 1200) {
       // v1.9.14 beam rule: flash/burst centred OUTBOARD of the exit
       // plane, blown outward — nothing spawns inside the barrel.
-      ctx.vfx.burst(muzzle.x + dir.x * 3, muzzle.y + dir.y * 3, muzzle.z + dir.z * 3, 10, [1, 0.8, 0.4], 6, 2);
+      ctx.vfx.burst(muzzle.x + dir.x * 3, muzzle.y + dir.y * 3, muzzle.z + dir.z * 3, 10, [1, 0.8, 0.4], 6, 2, false, { x: this.carrier.vx || 0, y: this.carrier.vy || 0, z: this.carrier.vz || 0 });
       if (def.kind === 'hb') {
         // v1.9.13: battleship muzzle signature per barrel — white-hot
         // core + orange flash (additive 'fire', so it GLOWS at play
@@ -1176,9 +1176,14 @@ export class RailgunSystem {
       return false;
     };
     let lastInside = -1;
-    const steps = Math.min(240, Math.ceil(len / 3));
+    // v1.9.14.1 (Nicholas: guns shouldn't fire through another
+    // barrel): sample at 2 m spacing through the own-ship region
+    // only — the old 240-step spread over a 3,000 m beam sampled
+    // every 12.5 m and could step clean over a barrel capsule.
+    const scanLen = Math.min(len, 450);
+    const steps = Math.ceil(scanLen / 2);
     for (let i = 0; i <= steps; i++) {
-      const r = (i / steps) * len;
+      const r = (i / steps) * scanLen;
       const x = a.x + dx * (r / len), y = a.y + dy * (r / len), z = a.z + dz * (r / len);
       if (Math.abs(x) > 110 || Math.abs(z) > 190 || y > 70 || y < -60) break;
       if (c._ownShipSolidAt(x, y, z, margin, null) || inCapsule(x, y, z)) lastInside = r;
@@ -1293,7 +1298,7 @@ export class RailgunSystem {
       // v1.9.13: full VLS launch signature at the correct cell —
       // vented gas rolling across the deck, flame core, rising
       // column (vfx.launchPlume) — replacing the old white burst.
-      ctx.vfx.launchPlume(from.x, from.y, from.z);
+      ctx.vfx.launchPlume(from.x, from.y, from.z, { x: c.vx || 0, y: c.vy || 0, z: c.vz || 0 });
     } else if (ctx.vfx) {
       ctx.vfx.burst(from.x, from.y, from.z, 16, [1, 1, 1], 5, 8);
       ctx.vfx.spawnSprite(from.x, from.y + 4, from.z, 0.8, 18, 18, 1, 0xffffff, 0.8);
@@ -1640,8 +1645,8 @@ export class RailgunSystem {
         const bd = this._barrelDirWorld(def, _v2);
         const col = this.carrier.side === 'enemy' ? [1, 0.35, 0.25] : [0.4, 1, 0.55];
         ctx.vfx.spawnParticle(wp.x, wp.y, wp.z,
-          bd.x * 10 + (Math.random() - 0.5) * 10, bd.y * 10 + (Math.random() - 0.5) * 10, bd.z * 10 + (Math.random() - 0.5) * 10,
-          0.32, col[0], col[1], col[2], 0);
+          (this.carrier.vx || 0) + bd.x * 10 + (Math.random() - 0.5) * 10, (this.carrier.vy || 0) + bd.y * 10 + (Math.random() - 0.5) * 10, (this.carrier.vz || 0) + bd.z * 10 + (Math.random() - 0.5) * 10,
+          0.32, col[0], col[1], col[2], 0); // v1.9.14.1: sparks ride the ship (were left astern as specks)
       }
     }
     // v1.9.0: a volley in flight completes even if the deck is wrecked

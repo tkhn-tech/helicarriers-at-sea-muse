@@ -509,11 +509,17 @@ export class VFX {
     p.vx = vx; p.vy = vy; p.vz = vz; p.r = r; p.g = g; p.b = b; p.grav = grav;
     if (!wasLive) { this._pPos[idx] = this._pLive.length; this._pLive.push(idx); }
   }
-  burst(x, y, z, n, col, spd, up, pri = false) {
+  // v1.9.14.1 (Nicholas: floating specks at the turrets): burst()
+  // takes the source's velocity — a burst on a ship moving at
+  // 20 m/s used to be left 12-26 m astern as a detached speck
+  // cloud. Ship/piece-borne callers pass vel; world-fixed bursts
+  // (splash, implosion) omit it.
+  burst(x, y, z, n, col, spd, up, pri = false, vel = null) {
+    const bx = vel ? vel.x : 0, by = vel ? vel.y : 0, bz = vel ? vel.z : 0;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2, e = (Math.random() - 0.3) * Math.PI;
       const s = spd * (0.4 + Math.random() * 0.8);
-      this.spawnParticle(x, y, z, Math.cos(a) * Math.cos(e) * s, Math.sin(e) * s + up, Math.sin(a) * Math.cos(e) * s,
+      this.spawnParticle(x, y, z, bx + Math.cos(a) * Math.cos(e) * s, by + Math.sin(e) * s + up, bz + Math.sin(a) * Math.cos(e) * s,
         0.6 + Math.random() * 0.7, col[0], col[1], col[2], -3, pri);
     }
   }
@@ -660,7 +666,7 @@ export class VFX {
   // signature): six large smoke sprites stacked above the blast,
   // rising for 8–12 s, so the kill leaves a towering column, not
   // just a flash. All priority (the reserve exists for this).
-  magazineSecondary(x, y, z, szF) {
+  magazineSecondary(x, y, z, szF, vel = null) {
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 8;
     this.spawnSprite(x, y, z, 0.5, 14, 14, 0, 0xffffff, 1, true, 'fire');
@@ -668,9 +674,9 @@ export class VFX {
     const fb = this.spawnSprite(x, y, z, 0.9, 18 * szF, 18 * szF, 0.8, 0xff5a10, 0.9, true, 'fire'); fb.vy = 4;
     const rim = this.spawnSprite(x, y, z, 0.7, 24 * szF, 24 * szF, 0.6, 0xff3d00, 0.5, true, 'fire'); rim.vy = 2;
     this.spawnSprite(x, y, z, 0.6, 8 * szF, 8 * szF, 1.0, 0xffd27a, 0.8, true, 'fire');
-    this.burst(x, y, z, Math.min(100, Math.round(80 * szF)), [1, 0.8, 0.4], 9, 6, true);
-    this.burst(x, y, z, Math.min(80, Math.round(50 * szF)), [1, 0.5, 0.1], 10, 7, true);
-    this.burst(x, y, z, Math.min(80, Math.round(30 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
+    this.burst(x, y, z, Math.min(100, Math.round(80 * szF)), [1, 0.8, 0.4], 9, 6, true, vel);
+    this.burst(x, y, z, Math.min(80, Math.round(50 * szF)), [1, 0.5, 0.1], 10, 7, true, vel);
+    this.burst(x, y, z, Math.min(80, Math.round(30 * szF)), [0.2, 0.2, 0.2], 5, 3, true, vel);
     this.shockRing(x, y, z, 40);
     this.smokePillar(x, y, z);
     // v1.6.0 mass discipline (27 Nov): a magazine detonation on a
@@ -718,10 +724,11 @@ export class VFX {
     // v1.9.1: hit flashes are 'fire' (additive fireTex) and their
     // growth is capped — the old grow 3/6 ballooned a 158 m flash
     // past 700 m. Terminal now ~260 m / ~90 m: a flash, not a fog.
-    this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 1.0, 0xff8c2e, 0.9, true, 'fire');
-    this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 1.5, 0xffe0a0, 0.7, true, 'fire');
-    this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4, true);
-    this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3, true);
+    const _hf1 = this.spawnSprite(x, y, z, 0.5, fbSize, fbSize, 1.0, 0xff8c2e, 0.9, true, 'fire');
+    const _hf2 = this.spawnSprite(x, y, z, 0.6, 4 * szF, 4 * szF, 1.5, 0xffe0a0, 0.7, true, 'fire');
+    if (vel) { _hf1.vx = vel.x; _hf1.vy = vel.y; _hf1.vz = vel.z; _hf2.vx = vel.x; _hf2.vy = vel.y; _hf2.vz = vel.z; } // v1.9.14.1: flashes ride the struck ship
+    this.burst(x, y, z, Math.round(22 * szF), [1, 0.7, 0.25], 8, 4, true, vel);
+    this.burst(x, y, z, Math.round(12 * szF), [0.25, 0.25, 0.25], 5, 3, true, vel);
     // v1.7.5: dark-smoke growth 1.5 -> 0.15. At 1.5/s compounding the
     // 79 m puff grew to ~2,500 m across over its 2.5 s life — a giant
     // black ball wrapping the ship (measured 2,503.8 m on a mature
@@ -756,7 +763,7 @@ export class VFX {
   // life (fire first, smoke after). All priority; the old pool guard
   // that skipped the whole blast under pressure is gone — the reserve
   // is what protects it now.
-  heavyBlast(x, y, z, szF) {
+  heavyBlast(x, y, z, szF, vel = null) {
     // v1.9.1: 'fire' layers (additive fireTex) with capped growth —
     // the old fb (grow 2.5, life 1.0) ballooned past 1,500 m. The
     // tall smoke column's growth is capped too (was 1.2 over 3 s,
@@ -769,9 +776,9 @@ export class VFX {
     // (vy 6, 3 s life) — the tier-2 signature at a glance. Starts
     // small and grows (was full-size at birth, which read muddy).
     const col = this.spawnSprite(x, y, z, 3.0, 5 * szF, 8 * szF, 0.5, 0x1a1a1a, 0.45, true, 'smoke'); col.vy = 6;
-    this.burst(x, y, z, Math.min(80, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6, true);
-    this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7, true);
-    this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3, true);
+    this.burst(x, y, z, Math.min(80, Math.round(55 * szF)), [1, 0.8, 0.4], 9, 6, true, vel);
+    this.burst(x, y, z, Math.min(50, Math.round(35 * szF)), [1, 0.5, 0.1], 10, 7, true, vel);
+    this.burst(x, y, z, Math.min(40, Math.round(25 * szF)), [0.2, 0.2, 0.2], 5, 3, true, vel);
     this.shockRing(x, y, z, 30);
     this.boomLight.position.set(x, y, z);
     this.boomLight.intensity = 7;
@@ -785,7 +792,7 @@ export class VFX {
   // motor clears the tube — not a fireball. Pool-guarded like the
   // other v1.5+ emitters; ~8 sprites + 18 particles per launch,
   // 4 launches per 90 s volley, so the busy-round pool cost is noise.
-  launchPlume(x, y, z) {
+  launchPlume(x, y, z, vel = null) {
     if (this.liveParticles() >= 1200 || this.liveSprites() >= 300) return;
     // Flame core in the cell mouth as the motor lights.
     this.spawnSprite(x, y + 2, z, 0.45, 13, 16, 1.2, 0xffa040, 0.95, false, 'fire');
@@ -805,7 +812,7 @@ export class VFX {
     const col2 = this.spawnSprite(x, y + 12, z, 2.8, 9, 14, 0.45, 0xd8dde2, 0.4, false, 'smoke');
     col2.vy = 9;
     // Hot debris/sparks kicked out of the cell.
-    this.burst(x, y + 2, z, 18, [1, 0.75, 0.4], 9, 10);
+    this.burst(x, y + 2, z, 18, [1, 0.75, 0.4], 9, 10, false, vel);
     this.boomLight.position.set(x, y + 4, z);
     this.boomLight.intensity = Math.max(this.boomLight.intensity, 5);
   }
@@ -861,9 +868,9 @@ export class VFX {
   // v1.5.0 D11 cook-off: one round cooking off — a small sharp burst
   // with its own fireball sprite, visual/audio only, no damage.
   // Pool-guarded like everything else in v1.5.0.
-  cookoffBurst(x, y, z, size = 1) {
+  cookoffBurst(x, y, z, size = 1, vel = null) {
     if (this.liveParticles() > 1200) return;
-    this.burst(x, y, z, Math.round(18 * size), [1, 0.55, 0.15], 9, 5);
+    this.burst(x, y, z, Math.round(18 * size), [1, 0.55, 0.15], 9, 5, false, vel);
     // v1.9.1: 'fire' (additive fireTex), capped growth (was 3/s).
     this.spawnSprite(x, y, z, 0.4, 12 * size, 12 * size, 1.0, 0xff8c2e, 0.9, false, 'fire');
     this.boomLight.position.set(x, y, z);

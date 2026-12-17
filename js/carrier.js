@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=1914'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1914';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1914';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=1914';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1914'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=19141'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=19141';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=19141';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=19141';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=19141'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -2165,6 +2165,17 @@ export class BreakupPiece {
   topAt(x, z) {
     this.group.updateWorldMatrix(true, false);
     const b = this.boxParams();
+    if (!this.assembly) {
+      // v1.9.14.1: support surface is the DECK, not the collision
+      // box top (+6, or +20 for island segments across the whole
+      // footprint — pieces rested 9.7-23.7 m above the visible
+      // deck on a phantom surface). Deck local Y ~0 heli / -3.7 BB.
+      const deckTop = (this.parentCarrier && this.parentCarrier.shipType === 'helibattleship') ? -3.7 : 0;
+      const bottom = b.cy - b.hy;
+      return topFaceHeightAt(this.group.matrixWorld,
+        { x: b.cx, y: (deckTop + bottom) / 2, z: b.cz },
+        { x: b.hx, y: (deckTop - bottom) / 2, z: b.hz }, x, z);
+    }
     return topFaceHeightAt(this.group.matrixWorld, { x: b.cx, y: b.cy, z: b.cz }, { x: b.hx, y: b.hy, z: b.hz }, x, z);
   }
   // v1.6.0 B1: the piece's world-space box, from its own geometry —
@@ -2216,13 +2227,23 @@ export class BreakupPiece {
   // a deck slab is a steel plate with trapped air (1.1); a solid
   // steel chunk is 0.7.
   _buoyancy() {
-    if (this.assembly === 'island') return { draft: 0.8, floodDur: 150, buoy: 1.25 };
-    if (this.assembly === 'pod') return { draft: 1.2, floodDur: 80, buoy: 1.15 };
+    // v1.9.14.1 (Nicholas: fragments perched on the surface): draft
+    // is now a real fraction of the part's own height / the ship's
+    // design draft, not a token 0.4-6 m. A hull section floats at
+    // the parent ship's draft (12 m heli / 14 m BB — hull partially
+    // submerged, as a real floating section sits); assemblies float
+    // with ~40% of their measured height submerged. The old values
+    // (hull 6, island 0.8, pod 1.2, turret 0.5) left sections
+    // riding with the broad hull clear of the water — perched.
+    const hh = this.halfHOverride || 3;
+    if (this.assembly === 'island') return { draft: Math.max(2, hh * 0.8), floodDur: 150, buoy: 1.25 };
+    if (this.assembly === 'pod') return { draft: Math.max(1.5, hh * 0.8), floodDur: 80, buoy: 1.15 };
     if (this.assembly === 'strip') return { draft: 0.4, floodDur: 180, buoy: 1.2 };
-    if (this.assembly === 'turret') return { draft: 0.5, floodDur: 30, buoy: 0.9 }; // v1.9.0: a turret is a mostly-solid steel box (housing + 3 barrels) — floods fast, barely buoyant
-    if (this.assembly === 'deck') return { draft: 4, floodDur: 60, buoy: 1.1 };
+    if (this.assembly === 'turret') return { draft: Math.max(1.5, hh * 0.9), floodDur: 30, buoy: 0.9 }; // v1.9.0: a turret is a mostly-solid steel box (housing + 3 barrels) — floods fast, barely buoyant
+    if (this.assembly === 'deck') return { draft: 8, floodDur: 60, buoy: 1.1 };
     if (this.assembly === 'remnant') return { draft: 0, floodDur: 6, buoy: 0.7 };
-    return { draft: 6, floodDur: this.sinkDur || 30, buoy: 1.35 };
+    const shipDraft = (this.parentCarrier && this.parentCarrier.draftM) || CARRIER_DRAFT_M;
+    return { draft: shipDraft, floodDur: this.sinkDur || 30, buoy: 1.35 };
   }
   update(dt, ctx) {
     // v1.6.0 duplicates fix (B): a held piece does not integrate — the
@@ -2269,7 +2290,7 @@ export class BreakupPiece {
         if (this.rockAmp > 0.1 && this._rockShedT <= 0) {
           this._rockShedT = 2;
           this.centreWorld(_bpV); // v1.9.13 E: shed at the piece, not ship origin
-          ctx.vfx.burst(_bpV.x, _bpV.y, _bpV.z, 8, [0.4, 0.4, 0.4], 3, 1);
+          ctx.vfx.burst(_bpV.x, _bpV.y, _bpV.z, 8, [0.4, 0.4, 0.4], 3, 1, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
         }
       }
       // v1.5.0 D5: a torn-off pod's rotor keeps spinning while attached
@@ -3438,7 +3459,7 @@ export class BreakupPiece {
       if (ck.fired || tSince < ck.at) continue;
       ck.fired = true;
       this.centreWorld(_bpV); // v1.9.13 E: burst at THIS piece's centre
-      ctx.vfx.cookoffBurst(_bpV.x, _bpV.y, _bpV.z, ck.size || 1);
+      ctx.vfx.cookoffBurst(_bpV.x, _bpV.y, _bpV.z, ck.size || 1, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
       if (ctx.audio) ctx.audio.boom(false);
     }
   }
@@ -4769,7 +4790,7 @@ export class Helicarrier {
       pod.wobble = Math.min(1, (pod.wobble || 0) + amount / 30);
       if (pod.hp <= 0 && pod.alive) {
         this._killPodVisual(pod); // v1.6.0 D3: scorched husk, not a vanish
-        ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.6, 0.2], 10, 6);
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.6, 0.2], 10, 6, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
         this.ignite('pod:' + this.pods.indexOf(pod), lx, lz, amount / 20, ctx);
         // v1.5.0 §6: losing a pod steps the list +3° toward the dead side.
         this._addListStep(0.052, 'pod lost', pod.local.x);
@@ -4789,7 +4810,7 @@ export class Helicarrier {
       if (zoneKey === 'deck' && z.hp <= 0) { ctx.msg(`${this.name}: flight deck wrecked — cannot launch`); this._addListStep(0.14, 'hatch fails', lx); }
       if (zoneKey === 'engines' && z.hp <= 0) { ctx.msg(`${this.name}: engines destroyed — speed lost`); this._addListStep(0.087, 'engines flood', lx); }
       if (zoneKey === 'magazine' && z.hp <= 0) this._addListStep(0.087, 'magazine floods', lx);
-      if (before > 0 && z.hp <= 0) ctx.vfx.burst(wp.x, wp.y, wp.z, 30, [1, 0.5, 0.1], 8, 5);
+      if (before > 0 && z.hp <= 0) ctx.vfx.burst(wp.x, wp.y, wp.z, 30, [1, 0.5, 0.1], 8, 5, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
     }
     // v1.9.4 item 4b: the hit shows on the ship at once — zone bands
     // are re-checked here (and once a second in update(), for fire
@@ -4829,7 +4850,7 @@ export class Helicarrier {
     // v1.3.1: a new fire flares up visibly at the hit point.
     if (ctx && ctx.vfx) {
       const wp = this.deckPoint(lx, lz);
-      ctx.vfx.burst(wp.x, wp.y + 3, wp.z, 12, [1, 0.6, 0.2], 7, 4);
+      ctx.vfx.burst(wp.x, wp.y + 3, wp.z, 12, [1, 0.6, 0.2], 7, 4, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
       const fl = ctx.vfx.spawnSprite(wp.x, wp.y + 4, wp.z, 0.35, 10, 10, 1.2, 0xff8c2e, 0.85);
       fl.vx = this.vx; fl.vy = this.vy + 2; fl.vz = this.vz; // v1.9.13 E: flare rides the ship
     }
@@ -4912,9 +4933,9 @@ export class Helicarrier {
     // unchanged — only which tier renders.
     const scale = zoneKey === 'reactor' ? 1.35 : zoneKey === 'magazine' ? 1.2 : 1;
     const sev = Math.max(0.6, Math.min(2, (this.lastHit ? this.lastHit.amount : 30) / 40));
-    if (zoneKey === 'magazine') ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev));
-    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev));
-    ctx.vfx.burst(this.x, this.y, this.z, Math.round(40 * scale), [0.9, 0.9, 0.9], 12, 8);
+    if (zoneKey === 'magazine') ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev), { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
+    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * scale * (0.8 + 0.2 * sev), { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
+    ctx.vfx.burst(this.x, this.y, this.z, Math.round(40 * scale), [0.9, 0.9, 0.9], 12, 8, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
     if (ctx.audio) ctx.audio.boom(true);
     if (ctx.noteDetonation) ctx.noteDetonation(this.x, this.y, this.z, 'detonation');
     // v1.4.0 F8: the same event key as the damage() blast above, so
@@ -5128,9 +5149,9 @@ export class Helicarrier {
           // (high fall, steep slam) three sections — the cap.
           const shatterCuts = frag >= 4.8 ? 2 : 1;
           const secondary = frag >= 4.8;
-          if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, bowCrumple: secondary });
-          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, midshipCut: secondary });
-          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, mode: 'diagonal' });
+          if (slamBranch === 'nose-down') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, violent: frag >= 4.8, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, bowCrumple: secondary });
+          else if (slamBranch === 'flat') this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, violent: frag >= 4.8, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, midshipCut: secondary });
+          else this.breakUp(ctx, 'water impact', { energy: 2.2 + frag * 0.5, violent: frag >= 4.8, impactVx: ivx, impactVz: ivz, cuts: shatterCuts, mode: 'diagonal' });
         }
         else this.breakUp(ctx, 'water impact', { cuts: 1, energy: 1.4, impactVx: ivx, impactVz: ivz });
         return;
@@ -5377,7 +5398,13 @@ export class Helicarrier {
     // Forced mode bypasses the hpFrac gate (probes); an ineligible
     // forced capsize falls through to a transverse breakup instead.
     if (mode === 'capsize') {
-      if (this.state === 'alive' && (opts.mode === 'capsize' || this.hpFrac <= 0.35)) {
+      // v1.9.14.1 (Nicholas: floating fragments): capsize is a
+      // flooding roll AT THE SURFACE. 'alive' is the flying state,
+      // so the old gate let a structural kill at 550 m capsize in
+      // mid-air and descend at 0.5 m/s for ~65 s — a huge tilted
+      // hull hanging in the sky. Above the surface she breaks up /
+      // falls instead; capsize only from water contact.
+      if (this.state === 'alive' && this.y < 80 && (opts.mode === 'capsize' || this.hpFrac <= 0.35)) {
         this.startCapsize(ctx);
         return;
       }
@@ -5395,7 +5422,16 @@ export class Helicarrier {
     // 3 sections and crippled needs 2 (1 shed + core); below that
     // they fall back to transverse, which can always run on 1 section
     // (the whole surviving range as one piece).
-    const segBudget = Math.max(1, MAX_BIG_PIECES - alreadyBig0 - (mode === 'crippled' ? 1 : 0));
+    let segBudget = Math.max(1, MAX_BIG_PIECES - alreadyBig0 - (mode === 'crippled' ? 1 : 0));
+    // v1.9.14.1 (Nicholas: maximum 3 pieces, only worst case): a
+    // ship that already shed a piece reaches 3 only through a
+    // violent event (detonation E>=5.8, collision/piece impact,
+    // water shatter frag>=4.8). Ordinary second breakup / partial
+    // water arrival adds ONE piece (total 2), no tear-off either.
+    const _violent = energy >= DETONATION_MIDAIR_GATE || opts.violent ||
+      /^(collision|piece impact)/.test(reason || '');
+    const _cumGate = alreadyBig0 >= 1 && !_violent;
+    if (_cumGate) segBudget = 1;
     // v1.9.13: longitudinal is a 3-piece outcome (port half +
     // starboard in two) — reserved for violent energy, like every
     // other 3-piece path. A structural/fire death below the mid-air
@@ -5737,9 +5773,9 @@ export class Helicarrier {
     // other breakup (reactor detonation, structural, fire, water)
     // is tier 2 (heavyBlast) — plus burst + boom light + shake.
     const _tier3 = reason === 'detonation' && killKind === 'magazine';
-    if (_tier3) ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)));
-    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)));
-    ctx.vfx.burst(this.x, this.y, this.z, Math.round(30 * severity), [0.25, 0.25, 0.25], 11, 7);
+    if (_tier3) ctx.vfx.magazineSecondary(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)), { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
+    else ctx.vfx.heavyBlast(this.x, this.y, this.z, CARRIER_LEN / 42 * Math.max(0.9, Math.min(1.6, 0.8 + severity * 0.3)), { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
+    ctx.vfx.burst(this.x, this.y, this.z, Math.round(30 * severity), [0.25, 0.25, 0.25], 11, 7, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
     if (ctx.audio) ctx.audio.boom(true);
     // v1.4.0 F8: the neighbour blast uses the same event key as the
     // damage()/detonate() blast, so a detonation applies ONE impulse.
@@ -5890,6 +5926,7 @@ export class Helicarrier {
     // breaks again at the water, so the tear-offs must not spend it.
     const coreReserve = (mode === 'crippled') ? 1 : 0;
     let tearBudget = Math.max(0, MAX_BIG_PIECES - alreadyBig0 - hullBig - coreReserve);
+    if (_cumGate) tearBudget = 0; // v1.9.14.1 cumulative-3 gate (above)
     const _tearDist = (tf) => {
       if (tf.kind === 'turret') { const st = HB_TURRET_STATIONS[tf.podIdx]; return st ? Math.abs(st.z - hit.lz) : 999; }
       if (tf.kind === 'island') return Math.abs(-72 - hit.lz);
@@ -5900,6 +5937,18 @@ export class Helicarrier {
     if (_capTrimmed > 0) {
       tearoffs.sort((a, b) => _tearDist(a) - _tearDist(b));
       tearoffs.length = tearBudget;
+    }
+    // v1.9.14.1 (Nicholas: maximum 3 pieces, worst case only): the
+    // destroyed-slot debris slab COUNTS as a piece. Before, it was
+    // 'deck' debris outside the big-piece budget, so 3 big pieces
+    // + slab rendered as 4 pieces. If the budget is already spent,
+    // the slot is simply the destroyed fraction (burst, no slab);
+    // the neighbours still extend to the slot edges, so nothing
+    // else vanishes. Wreckage fields no longer spawn chunk
+    // geometry at all (wreckage.js), so they cannot add pieces.
+    if (slot && !slot.visualOnly &&
+        alreadyBig0 + hullBig + coreReserve + tearoffs.length >= MAX_BIG_PIECES) {
+      slot.slabSuppressed = true;
     }
     // v1.9.14 assembly ownership ledger: exactly one owner per
     // assembly. A planned tear-off owns it; otherwise the hull
@@ -5960,7 +6009,7 @@ export class Helicarrier {
       // joined at the hinge BEFORE separation (segments rotate relative
       // to each other — the segmented-mesh option, chosen over a
       // vertex-shader bend, which fights the clip-plane system).
-      flexProto: killKind === 'structural',
+      flexProto: killKind === 'structural' && cuts.length >= 1 && !this._coreRange && !(slot && !slot.visualOnly) && mode !== 'longitudinal' && mode !== 'crippled', // v1.9.14.1: flex halves clone the whole ship clipped at ONE cut — with no cut the plane was NaN and two full ships rendered; with a core range/slot they resurrect shed/slot geometry
       hingeTarget: hingeDeg * Math.PI / 180 * (hit.lx >= 0 ? 1 : -1),
       hingeMax: 0, ventT: 0,
     };
@@ -6151,15 +6200,16 @@ export class Helicarrier {
     const st = HB_TURRET_STATIONS[ti];
     if (!st) return;
     const husk = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.95, metalness: 0.2 });
+    const _torn = this.pieces.some(pc => pc.assembly === 'turret' && pc.podIdx === ti); // v1.9.14.1: never resurrect a torn-off turret on the hull
     this.group.traverse(o => {
       if (o.isMesh && o.name && o.name.startsWith(st.name)) {
         o.material = husk;
-        o.visible = true;
+        if (!_torn) o.visible = true;
       }
     });
     if (ctx && ctx.vfx) {
       const wp = this.localPoint(0, st.barrelY + 2.8, st.z);
-      ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.6, 0.2], 10, 6, true);
+      ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.6, 0.2], 10, 6, true, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
       const tdSpr = ctx.vfx.spawnSprite(wp.x, wp.y + 2, wp.z, 0.4, 14, 14, 1.0, 0xff8c2e, 0.9, true, 'fire');
       tdSpr.vx = this.vx; tdSpr.vy = this.vy + 2; tdSpr.vz = this.vz; // v1.9.13 E
       const sm = ctx.vfx.spawnSprite(wp.x, wp.y + 6, wp.z, 3.0, 12, 12, 0.3, 0x141414, 0.55, false, 'smoke');
@@ -6850,6 +6900,7 @@ export class Helicarrier {
     let halfBeam = 12, halfH = 12, spinMesh = null, spinRate = 0;
     let sliceClipMats = null; // v1.6.5: the deck slice's clip materials (assigned to the piece below)
     let fieldShift = null; // v1.7.3: the deck slice's recentering (clone.position) — carrier-local -> piece-local offset, for _fieldOffsets
+    let spawnYShift = 0; // v1.9.14.1: deck-slice origin shift so its deck spawns coplanar with the ship deck (no 14 m pop)
     let srcRegion = null; // v1.6.7 partition audit: the carrier-local source region this piece claims (set per kind below)
     // v1.6.0 V11/D4: clone a mesh into the piece group from its
     // carrier-local transform (robust to nesting — the mesh's matrix
@@ -6866,7 +6917,7 @@ export class Helicarrier {
       clone.position.set(_p.x - centre.x, _p.y - centre.y, _p.z - centre.z);
       clone.quaternion.copy(_q);
       clone.scale.copy(_s);
-      clone.visible = true;
+      clone.visible = src.visible !== false; // v1.9.14.1: hidden detail (band-3 window/antenna) stays hidden on the piece
       g.add(clone);
       return clone;
     };
@@ -6881,32 +6932,52 @@ export class Helicarrier {
         o.name === 'islandMast' || o.name === 'islandRadar' || o.name === 'islandNavPort' || o.name === 'islandNavStbd' ||
         o.name === 'islandAntenna' || o.name === 'islandPanelLine');
       this.group.traverse(o => {
-        if (isIslandMesh(o)) {
+        if (isIslandMesh(o) || o.name === 'islandRadar') { // v1.9.14.1: radar is a Group with unnamed children — was left floating at the mast top
           cloneIntoPiece(o, ic);
           o.visible = false;
         }
       });
       // v1.6.0 duplicates fix (B): the island also lives in any piece
       // whose segment contains it — hide it there too.
-      this._hideAssemblyInPieces(ic.x, isIslandMesh);
+      this._hideAssemblyInPieces(ic.x, (o) => isIslandMesh(o) || o.name === 'islandRadar' || (o.parent && o.parent.name === 'islandRadar'));
       segLen = 51; massFrac = 0.008; areaFrac = 0.34; dragK = 1; halfBeam = 12; halfH = 18;
       if (ib) srcRegion = { type: 'box', min: [ib.min.x, ib.min.y, ib.min.z], max: [ib.max.x, ib.max.y, ib.max.z] }; // v1.6.7 partition audit
     } else if (kind === 'pod') {
       const pod = this.pods[podIdx];
-      // v1.6.5: the duct is an OPEN ring, not a solid drum — the old
-      // closed CylinderGeometry hid the real fan entirely and read as
-      // a black barrel from the side and a featureless black disc from
-      // above. Through the ring you see the real fan, blur and duct
-      // cap below, exactly as on the intact ship.
-      const duct = new THREE.Mesh(new THREE.CylinderGeometry(19, 19, 8, 20, 1, true), DM.ductDark);
-      duct.name = 'asmPodDuct';
-      g.add(duct);
+      // v1.9.14.1 (Nicholas: detached parts must not look different
+      // in visual or size): the invented asmPodDuct proxy ring is
+      // GONE. The piece now carries the pod's REAL duct housing —
+      // the hull_* duct ring mesh centred on the pod (38x6x38 m)
+      // plus its hull_pod_detail_rim_* lip — cloned and hidden on
+      // the hull exactly like the fan. Before, the housing stayed
+      // on the ship and a plain open cylinder left with the fan:
+      // the detached pod looked different AND its housing was
+      // duplicated in effect (real ring on hull + proxy ring away).
       if (pod) {
         const pc = new THREE.Vector3(pod.local.x, pod.local.y, pod.local.z);
         for (const m of pod.meshes) {
           const clone = cloneIntoPiece(m, pc);
           if (m.name.startsWith('rotorSpin_')) { spinMesh = clone; spinRate = 8; }
         }
+        // Real duct housing + rim: hull meshes centred on the pod
+        // with duct-sized footprint (the wide apron/sponson mesh
+        // centred ~9 m inboard is hull structure and stays).
+        this.group.updateMatrixWorld(true);
+        const _invH = new THREE.Matrix4().copy(this.group.matrixWorld).invert();
+        const housing = [];
+        this.group.traverse(o => {
+          if (!o.isMesh || !o.geometry || !o.name) return;
+          if (!(o.name.startsWith('hull_') || o.name === 'hull_pod_detail_rim_' + podIdx)) return;
+          if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+          const wb = o.geometry.boundingBox.clone()
+            .applyMatrix4(new THREE.Matrix4().copy(_invH).multiply(o.matrixWorld));
+          const c = wb.getCenter(new THREE.Vector3());
+          const s = wb.getSize(new THREE.Vector3());
+          if (Math.abs(c.x - pc.x) < 3 && Math.abs(c.z - pc.z) < 3 &&
+              s.x > 30 && s.x < 46 && s.z > 30 && s.z < 46 && s.y < 10) housing.push(o);
+        });
+        for (const m of housing) { cloneIntoPiece(m, pc); m.visible = false; }
+        pod._housingNames = housing.map(m => m.name);
         pod.alive = false; pod.meshes.forEach(m => { m.traverse(o => { o.visible = false; }); }); if (pod.rotorSpin) pod.rotorSpin.visible = false;
         // v1.6.7 partition audit: the pod's source box in carrier-local
         // coords (union of its meshes' GEOMETRY bboxes, relative
@@ -6939,6 +7010,7 @@ export class Helicarrier {
         const podNames = new Set();
         for (const m of pod.meshes) m.traverse(o => { if (o.isMesh && o.name) podNames.add(o.name); });
         if (pod.rotorSpin && pod.rotorSpin.name) podNames.add(pod.rotorSpin.name);
+        for (const n of (pod._housingNames || [])) podNames.add(n); // v1.9.14.1: real duct housing leaves with the pod
         this._hideAssemblyInPieces(pod.local.x, (o) => o.isMesh && o.name && podNames.has(o.name));
       }
       segLen = 38; massFrac = 0.012; areaFrac = 0.44; dragK = 1.5; halfBeam = 19; halfH = 8;
@@ -6947,8 +7019,11 @@ export class Helicarrier {
       // the real turret meshes (housing, glacis, roof, barrels, rails,
       // muzzles, detail) cloned from the carrier group and centred on
       // the turret's solid box, so the piece tumbles about its own
-      // centre. The plinth and barbette stay with the hull — they are
-      // the turret's foundation, not the turret. A turret is ~1,700 t
+      // centre. v1.9.14.1 (Nicholas: detached parts identical in
+      // visual and size): the plinth and barbette now leave WITH the
+      // turret — excluding them made the detached turret 3.65 m
+      // shorter than the turret on the ship and left its foundation
+      // standing on the deck as a duplicate remnant. A turret is ~1,700 t
       // (massFrac 0.0125 of 136,000 t). The turret straddles the
       // centreline, so it is hidden in BOTH longitudinal halves — the
       // helper's side check would skip one half at x=0, so it is
@@ -6957,13 +7032,13 @@ export class Helicarrier {
       const st = HB_TURRET_STATIONS[ti];
       const box = HB_TURRET_SOLID[ti];
       const tc = new THREE.Vector3(0, (box.yLo + box.yHi) / 2, st.z);
-      const isTurretMesh = (o) => o.isMesh && o.name && o.name.startsWith(st.name)
-        && !o.name.endsWith('_plinth') && !o.name.endsWith('_barbette');
+      const isTurretMesh = (o) => o.isMesh && o.name && o.name.startsWith(st.name);
       this.group.traverse(o => {
         if (isTurretMesh(o)) { cloneIntoPiece(o, tc); o.visible = false; }
+        if (o.name === 'hbChargeOrb') o.visible = false; // v1.9.14.1: charge orbs die with the turret, never float at the vacated muzzle
       });
-      this._hideAssemblyInPieces(-1, isTurretMesh);
-      this._hideAssemblyInPieces(1, isTurretMesh);
+      this._hideAssemblyInPieces(-1, (o) => isTurretMesh(o) || o.name === 'hbChargeOrb');
+      this._hideAssemblyInPieces(1, (o) => isTurretMesh(o) || o.name === 'hbChargeOrb');
       segLen = 36; massFrac = 0.0125; areaFrac = 0.3; dragK = 1.2; halfBeam = 10; halfH = (box.yHi - box.yLo) / 2;
       srcRegion = { type: 'box', min: [-10, box.yLo, box.zLo], max: [10, box.yHi, box.zHi] }; // v1.6.7 partition audit
     } else if (kind === 'strip') {
@@ -7041,6 +7116,7 @@ export class Helicarrier {
       });
       for (const o of outside) o.parent.remove(o);
       clone.visible = true;
+      clone.rotation.set(0, 0, 0); clone.scale.set(1, 1, 1); // v1.9.14.1: was double-rotated (carrier rotation baked in clone + piece group) — slab flipped/clipped wrong, caps ~120 m away
       // Centre the slice on the piece origin: the slice's z-centre is
       // d=C (so the clone's z offset is exactly C) and its vertical
       // centre is the mean of the two cut sections' centres (same
@@ -7054,6 +7130,7 @@ export class Helicarrier {
       // (without it the field sampled the midships keel and the slice
       // rested 9-17 m above the seabed).
       fieldShift = { x: 0, y: -yC, z: C };
+      spawnYShift = yC - 2; // caller passes deck+2; origin sits yC below deck centre
       const locals = [];
       if (lo > -CARRIER_LEN / 2 + 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, -1), half)); // keep g-local z <= +half
       if (hi < CARRIER_LEN / 2 - 1) locals.push(new THREE.Plane(new THREE.Vector3(0, 0, 1), half));  // keep g-local z >= -half
@@ -7109,9 +7186,37 @@ export class Helicarrier {
       clone.traverse(o => { if (o.isMesh && o.name && hideNames.has(o.name)) o.visible = false; });
       g.add(clone);
       sliceClipMats = clipMats;
-      segLen = deckLen; massFrac = deckLen / CARRIER_LEN; areaFrac = Math.min(0.7, deckLen / 44 * 0.7); // v1.9.14: slot slab mass scales with its real length dragK = 1.5; halfBeam = 34; halfH = 10;
+      segLen = deckLen; massFrac = deckLen / CARRIER_LEN; areaFrac = Math.min(0.7, deckLen / 44 * 0.7); dragK = 1.5; halfBeam = 34; halfH = 10; // v1.9.14.1: dragK/halfBeam/halfH were inside the comment
+    }
+    // v1.9.14.1 (Nicholas: floating detached parts): island/pod/
+    // turret physics boxes are now MEASURED from the cloned
+    // geometry, and the geometry is recentred on its true bounds
+    // centre (world position compensated by the rotated offset, so
+    // nothing jumps). The old analytic boxes mismatched the real
+    // parts — BB island box 51x24x36 vs real 107x22x28 (rested
+    // ~4.1 m above its support), pod box halfH 8 vs real ~3.2
+    // (~3.5 m float), turret box bottom 3.66 m below the visual
+    // bottom — so assemblies rested hovering above deck/seabed.
+    // Deck slices are excluded: their clone contains clipped-away
+    // full-ship meshes, so AABB would measure the whole ship.
+    let _centreShift = null;
+    if (kind === 'island' || kind === 'pod' || kind === 'turret') {
+      g.updateMatrixWorld(true);
+      const _bb = new THREE.Box3().setFromObject(g);
+      if (!_bb.isEmpty()) {
+        const _c = _bb.getCenter(new THREE.Vector3());
+        const _s = _bb.getSize(new THREE.Vector3());
+        for (const child of g.children) child.position.sub(_c);
+        segLen = Math.max(4, _s.z); halfBeam = Math.max(2, _s.x / 2); halfH = Math.max(1, _s.y / 2);
+        _centreShift = _c;
+      }
     }
     g.position.copy(worldPos);
+    if (spawnYShift) g.position.y += spawnYShift;
+    if (_centreShift) {
+      const _q = new THREE.Quaternion().setFromEuler(worldRot || new THREE.Euler(this.pitch, -this.heading, this.roll));
+      g.position.add(_centreShift.clone().applyQuaternion(_q));
+    }
     if (worldRot) {
       g.rotation.copy(worldRot);
       // v1.6.0 V8: a world quaternion decomposed to XYZ can land on
@@ -7507,7 +7612,7 @@ export class Helicarrier {
       const seg = plan.segments[ck.segIdx];
       if (seg) {
         const wp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-seg.centre) + 2, -seg.centre));
-        ctx.vfx.cookoffBurst(wp.x, wp.y, wp.z, ck.size);
+        ctx.vfx.cookoffBurst(wp.x, wp.y, wp.z, ck.size, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
         if (ctx.audio) ctx.audio.boom(false);
         if (this.lastBreakup) this.lastBreakup.cookoffsFired = (this.lastBreakup.cookoffsFired || 0) + 1;
       }
@@ -7625,11 +7730,11 @@ export class Helicarrier {
       const sl = plan.slot;
       const wp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-sl.centre) + 2, -sl.centre));
       if (ctx.vfx.liveParticles() < 1200) {
-        ctx.vfx.burst(wp.x, wp.y, wp.z, 100, [0.9, 0.9, 0.9], 12, 8);
-        ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.55, 0.15], 10, 6);
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 100, [0.9, 0.9, 0.9], 12, 8, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 40, [1, 0.55, 0.15], 10, 6, false, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
       }
       if (ctx.audio) ctx.audio.boom(true);
-      if (!sl.visualOnly) {
+      if (!sl.visualOnly && !sl.slabSuppressed) { // v1.9.14.1: slab counts toward the 3-piece cap
         const inset = 34 * Math.abs(Math.tan(plan.diagAngle || 0));
         const slabLo = sl.lo + inset, slabHi = sl.hi - inset;
         if (slabHi - slabLo >= 10) {
@@ -7693,7 +7798,7 @@ export class Helicarrier {
       {
         const cutD = (plan.cuts && plan.cuts.length) ? plan.cuts[0] : 0;
         const wp = this.group.localToWorld(new THREE.Vector3(0, this.deckYAt(-cutD) + 2, -cutD));
-        ctx.vfx.burst(wp.x, wp.y, wp.z, 24, [1, 0.55, 0.15], 9, 5, true);
+        ctx.vfx.burst(wp.x, wp.y, wp.z, 24, [1, 0.55, 0.15], 9, 5, true, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
         const fragSpr = ctx.vfx.spawnSprite(wp.x, wp.y, wp.z, 0.35, 16, 16, 1.2, 0xffc06a, 0.95, true);
         fragSpr.vx = this.vx; fragSpr.vy = this.vy + 2; fragSpr.vz = this.vz; // v1.9.13 E
         if (ctx.audio) ctx.audio.boom(false);
@@ -8732,15 +8837,20 @@ export class Helicarrier {
           // v1.9.13 E: flame matter inherits the ship's velocity —
           // at 13 m/s the old world-fixed particles lagged up to
           // 26 m astern of the fire that threw them.
-          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2 + Math.random() * f.height * 0.9, wp.z + (Math.random() - 0.5) * 6,
-            this.vx + (Math.random() - 0.5) * 2, this.vy + (2 + Math.random() * 2.5) * visScale, this.vz + (Math.random() - 0.5) * 2, 1.1 * visScale, col[0], col[1], col[2], -0.5, true);
+          // v1.9.14.1 (Nicholas: floating specks): flame particles
+          // are born low in the column (base-weighted) and die
+          // inside it — life capped 0.65 s, real gravity — instead
+          // of spawning up to 0.9x height and rising tens of metres
+          // above the deck as detached golden dots.
+          ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 6, wp.y + 2 + Math.random() ** 2 * f.height * 0.55, wp.z + (Math.random() - 0.5) * 6,
+            this.vx + (Math.random() - 0.5) * 2, this.vy + (2 + Math.random() * 2.5) * Math.min(visScale, 1.2), this.vz + (Math.random() - 0.5) * 2, Math.min(0.65, 0.45 * visScale), col[0], col[1], col[2], -2, true);
         }
         // v1.7.7: a hot core particle near the column centre — the
         // bright heart that makes the column read as FIRE, not a
         // diffuse orange ball.
         if (f.intensity > 0.5) {
           ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 2, wp.y + 2 + Math.random() * f.height * 0.5, wp.z + (Math.random() - 0.5) * 2,
-            this.vx + (Math.random() - 0.5) * 1, this.vy + (3 + Math.random() * 2) * visScale, this.vz + (Math.random() - 0.5) * 1, 0.6 * visScale, 1, 0.9, 0.6, -0.5, true);
+            this.vx + (Math.random() - 0.5) * 1, this.vy + (3 + Math.random() * 2) * Math.min(visScale, 1.2), this.vz + (Math.random() - 0.5) * 1, Math.min(0.45, 0.35 * visScale), 1, 0.9, 0.6, -2, true);
         }
         // v1.7.7: the flame column itself — TWO sprites per tick, not
         // one: a wide outer flame column and a narrower, brighter CORE
@@ -8783,7 +8893,7 @@ export class Helicarrier {
         if (f.intensity > 0.7) {
           for (let i = 0; i < Math.round((burnFrac > 0.5 ? 3 : 2) * visScale); i++) {
             ctx.vfx.spawnParticle(wp.x + (Math.random() - 0.5) * 4, wp.y + 2, wp.z + (Math.random() - 0.5) * 4,
-              this.vx + (Math.random() - 0.5) * 4, this.vy + 4 + Math.random() * 3, this.vz + (Math.random() - 0.5) * 4, 1.2, 1, 0.5, 0.1, -6);
+              this.vx + (Math.random() - 0.5) * 4, this.vy + 4 + Math.random() * 3, this.vz + (Math.random() - 0.5) * 4, 0.8, 1, 0.5, 0.1, -6);
           }
         }
         // v1.6.4: dark smoke ONLY in controlled level flight — alive, not
@@ -8898,7 +9008,7 @@ export class Helicarrier {
           if (f.cookT <= 0) {
             f.cookT = 3 + Math.random() * 3;
             const wp2 = this.deckPoint(f.lx, f.lz);
-            ctx.vfx.burst(wp2.x, wp2.y + 4, wp2.z, 18, [1, 0.55, 0.15], 9, 5, true);
+            ctx.vfx.burst(wp2.x, wp2.y + 4, wp2.z, 18, [1, 0.55, 0.15], 9, 5, true, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
             // v1.9.1: 'fire' (additive fireTex), capped growth (was 3/s).
             const ckSpr = ctx.vfx.spawnSprite(wp2.x, wp2.y + 4, wp2.z, 0.4, 12 * (CARRIER_LEN / 42), 12 * (CARRIER_LEN / 42), 1.0, 0xff8c2e, 0.9, true, 'fire');
             ckSpr.vx = this.vx; ckSpr.vy = this.vy + 2; ckSpr.vz = this.vz; // v1.9.13 E
@@ -9936,7 +10046,7 @@ export class Helicarrier {
       for (const ck of this._sinkCookoffs || []) {
         if (ck.fired || this._sinkElapsed < ck.at) continue;
         ck.fired = true;
-        ctx.vfx.cookoffBurst(this.x, this.y + 4, this.z, 1);
+        ctx.vfx.cookoffBurst(this.x, this.y + 4, this.z, 1, { x: this.vx || 0, y: this.vy || 0, z: this.vz || 0 });
         if (ctx.audio) ctx.audio.boom(false);
       }
       // v1.8.0: the floating cook-off fires here. Magazine first (the

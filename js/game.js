@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1914';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1914';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1914';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1914';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1914';
-import { GameAudio } from './audio.js?v=1914';
-import { AirDefenseSystem } from './airdefense.js?v=1914';
-import { RailgunSystem } from './railgun.js?v=1914'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1914';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=19141';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=19141';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=19141';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=19141';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=19141';
+import { GameAudio } from './audio.js?v=19141';
+import { AirDefenseSystem } from './airdefense.js?v=19141';
+import { RailgunSystem } from './railgun.js?v=19141'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=19141';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -287,46 +287,54 @@ function initScene() {
   // and a white foam crest, lit like the sea (not a flat unlit card).
   // It is purely visual — the Gerstner bump still does the physics.
   // Created once (hidden); the per-frame update positions it.
-  const fwGeo = new THREE.PlaneGeometry(10000, FREAK_AMP * 3, 64, 6);
+  // v1.9.14.1 (Nicholas: extremely realistic, anchored in real
+  // rogue-wave physics; stretch the entire map): crest wall spans
+  // the full map diagonal (24 km > 16.8 km map x sqrt2), dense
+  // along-crest (320) and profile (28) segments. Profile is the
+  // measured rogue shape (Draupner-class): steep asymmetric face,
+  // crest sharpening and curling forward, base drawn back into the
+  // trough ahead. Foam is generated at the crest by steepness —
+  // streaked, broken, thicker where the crest undulates highest —
+  // and the upper face lightens (translucency) toward the crest.
+  const fwGeo = new THREE.PlaneGeometry(24000, FREAK_AMP * 1.6, 320, 28);
   {
     const cg = fwGeo.attributes.position;
     const ccol = new Float32Array(cg.count * 3);
-    const halfH = FREAK_AMP * 3 / 2;
+    const halfH = FREAK_AMP * 0.8;
+    const hash = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); };
     for (let i = 0; i < cg.count; i++) {
-      const x = cg.getX(i), y = cg.getY(i); // x: -5000..5000, y: -37.5..37.5
-      const t = (y + halfH) / (FREAK_AMP * 3); // 0 at the base, 1 at the crest
-      // Breaking-wave profile (Hurricane Fleet proportions, in metres):
-      // the crest curls forward 0.62x the crest height, the base slopes
-      // back 0.375x; the crest line undulates gently along its length
-      // (a real wave crest is not a perfectly straight line) — a slow
-      // sine, wavelength ~980 m, growing toward the crest.
-      const und = Math.sin(x * 2 * Math.PI / 980) * 0.19 * FREAK_AMP * t;
-      const prof = Math.pow(t, 2.5) * 0.62 * FREAK_AMP - Math.pow(1 - t, 2) * 0.375 * FREAK_AMP;
-      cg.setY(i, y + und);
+      const x = cg.getX(i), y = cg.getY(i);
+      const t = (y + halfH) / (FREAK_AMP * 1.6); // 0 base, 1 crest
+      // Crest undulation: grouped wave envelope — long groups
+      // (~2.4 km) modulated by shorter crest segments (~370 m), so
+      // the crest height varies along its length like a real group.
+      const group = 0.75 + 0.25 * Math.sin(x * 2 * Math.PI / 2400 + 1.7);
+      const und = (Math.sin(x * 2 * Math.PI / 980) * 0.10 + Math.sin(x * 2 * Math.PI / 370 + 2.1) * 0.05)
+        * FREAK_AMP * t * group;
+      // Asymmetric profile: face steepens toward the crest
+      // (pow 3), crest overhangs forward, base recedes into trough.
+      const prof = Math.pow(t, 3) * 0.85 * FREAK_AMP - Math.pow(1 - t, 2) * 0.55 * FREAK_AMP;
+      cg.setY(i, y * group + und);
       cg.setZ(i, prof);
-      // Mostly deep blue, with only the top 15% (t>=0.85) white foam,
-      // blended with a smoothstep so it reads as breaking foam, not a
-      // hard white band. (Hurricane Fleet v11.11: the gradient went
-      // white too early, so the visible part read as predominantly
-      // white; v11.48 foam tone 0.78/0.84/0.87.)
-      let r, g, b;
-      if (t < 0.85) {
-        const u = t / 0.85;
-        r = 0.05 + u * 0.10; g = 0.25 + u * 0.20; b = 0.45 + u * 0.20;
-      } else {
-        const u = (t - 0.85) / 0.15;
-        const s = u * u * (3 - 2 * u); // smoothstep
-        r = 0.15 + s * 0.63; g = 0.45 + s * 0.39; b = 0.65 + s * 0.22;
-      }
+      // Colour: deep trough shadow at base, green-blue face,
+      // translucent pale upper face, foam where steepness breaks:
+      // foam coverage grows with t and with local crest height
+      // (group), broken by streak noise stretched along-crest.
+      const streak = hash(Math.floor(x / 18), Math.floor(t * 14));
+      const streak2 = hash(Math.floor(x / 55) + 40, Math.floor(t * 6));
+      let foam = Math.max(0, (t - 0.68) / 0.32) * (0.45 + 0.55 * group);
+      foam *= 0.35 + 0.65 * Math.max(streak, streak2 * 0.8);
+      if (t > 0.93) foam = Math.max(foam, 0.75);
+      foam = Math.min(1, foam);
+      const face = Math.pow(t, 1.4);
+      let r = 0.03 + face * 0.16, g = 0.16 + face * 0.34, b = 0.30 + face * 0.34;
+      r += foam * (0.82 - r); g += foam * (0.88 - g); b += foam * (0.90 - b);
       ccol[i * 3] = r; ccol[i * 3 + 1] = g; ccol[i * 3 + 2] = b;
     }
     fwGeo.setAttribute('color', new THREE.BufferAttribute(ccol, 3));
-    fwGeo.computeVertexNormals(); // the displaced profile needs fresh normals for the lit material
+    fwGeo.computeVertexNormals();
   }
-  // A LIT water-like material (not flat unlit colour), so the crest
-  // shades like the sea — sun highlight on the face, the curl in
-  // shade. Roughness 0.25 (smooth, like water), metalness 0.
-  const fwMat = new THREE.MeshStandardMaterial({ vertexColors: true, transparent: false, roughness: 0.25, metalness: 0, side: THREE.DoubleSide, fog: true });
+  const fwMat = new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, opacity: 0.97, roughness: 0.16, metalness: 0, side: THREE.DoubleSide, fog: true });
   G.freakMesh = new THREE.Mesh(fwGeo, fwMat);
   G.freakMesh.visible = false;
   scene.add(G.freakMesh);
@@ -1617,9 +1625,13 @@ function drawMinimap() {
   // pulsing dot, so the player can see where the wall of water is and
   // turn into it (bow-on) or away.
   if (G.sea && G.sea.freak) {
+    // v1.9.14.1: crest LINE across the map, not a dot.
     const fw = G.sea.freak;
-    g.fillStyle = '#ff5a4e';
-    g.beginPath(); g.arc(px(fw.x), pz(fw.z), 4 + Math.sin(G.time * 6) * 1.5, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#ff5a4e'; g.lineWidth = 2 + Math.sin(G.time * 6) * 0.7;
+    g.beginPath();
+    g.moveTo(px(fw.x - fw.dirZ * 12000), pz(fw.z + fw.dirX * 12000));
+    g.lineTo(px(fw.x + fw.dirZ * 12000), pz(fw.z - fw.dirX * 12000));
+    g.stroke(); g.lineWidth = 1;
   }
   if (G.waypoint) {
     g.strokeStyle = '#ffd166'; g.lineWidth = 2;
@@ -2196,26 +2208,23 @@ function updateWeatherProgression(dt) {
 function spawnFreakWave() {
   const flag = G.playerFleet.find(c => c.alive) || G.allCarriers.find(c => c.alive);
   if (!flag) return;
-  // v11.12: any direction — the bearing is uniform in [0, 2pi), so the
-  // wave can come from ahead, astern, or either beam. It is still aimed
-  // at the flagship's PREDICTED position, so it always arrives.
+  // v1.9.14.1 (Nicholas): the crest stretches the entire length
+  // of the map and sweeps the entire area once before dying off.
+  // Map extent MAP_HALF=8400 (16.8 km square); crest mesh 24 km
+  // (full diagonal). It spawns at the up-wave map edge on a random
+  // bearing, sweeps across the whole square at FREAK_SPEED, and
+  // dissipates over the last ~900 m (crest decay, not pop-out).
+  // Travel 17.6-24.6 km at 30 m/s = life ~590-820 s, one sweep at
+  // a time; cadence gap after die-off unchanged (45-75 s).
   const ang = Math.random() * Math.PI * 2;
-  const dist = 1200 + Math.random() * 400; // 1200-1600 m out (arrives in 40-53 s at 30 m/s, inside the 60 s life)
-  const sx = flag.x + Math.cos(ang) * dist, sz = flag.z + Math.sin(ang) * dist;
-  const tArrive = dist / FREAK_SPEED;
-  const tx = flag.x + (flag.vx || 0) * tArrive, tz = flag.z + (flag.vz || 0) * tArrive;
-  const toX = tx - sx, toZ = tz - sz, tl = Math.hypot(toX, toZ) || 1;
+  const dirX = Math.cos(ang), dirZ = Math.sin(ang);
+  const sMax = MAP_HALF * (Math.abs(dirX) + Math.abs(dirZ));
+  const travel = 2 * sMax + 2750; // growth 1200 outside + decay 1550 past far edge
+  const sx = -dirX * (sMax + 1200), sz = -dirZ * (sMax + 1200);
   G.freakId++;
-  G.sea.freak = { id: G.freakId, x: sx, z: sz, dirX: toX / tl, dirZ: toZ / tl, amp: FREAK_AMP, radius: FREAK_RADIUS, speed: FREAK_SPEED, age: 0, life: FREAK_LIFE };
-  // v1.9.2: the freak-wave warning banner is gone — no on-screen
-  // warning of any kind (msg() is a no-op since v1.4.2). The audio
-  // alarm and the H4 haptic below stay.
+  G.sea.freak = { id: G.freakId, x: sx, z: sz, dirX, dirZ, amp: 0, radius: FREAK_RADIUS, speed: FREAK_SPEED, age: 0, life: travel / FREAK_SPEED, travel, env: 0 };
   msg('⚠️ FREAK WAVE — a wall of water is coming! Low jets: climb!');
   if (G.audio) G.audio.alarm(G.time);
-  // v1.4.0 (item 7, touch spec §5.2 H4): one buzz with the warning.
-  // Fires at most once per wave spawn by construction. (H5 — a tick
-  // when the flagship is under fire — is deliberately NOT shipped;
-  // see spec §5.2.)
   haptic([20, 40, 20], 'freak-wave');
 }
 function updateFreakWave(dt, ctx) {
@@ -2236,6 +2245,34 @@ function updateFreakWave(dt, ctx) {
   fw.x += fw.dirX * fw.speed * dt;
   fw.z += fw.dirZ * fw.speed * dt;
   if (fw.age > fw.life) { G.sea.freak = null; G.freakT = 45 + Math.random() * 30; return; }
+  // v1.9.14.1 envelope: crest grows over the first 600 m of the
+  // sweep and dissipates over the last 900 m (breaking exhaustion)
+  // — amplitude, mesh height and hit strength follow it.
+  {
+    const travelled = fw.age * fw.speed;
+    const remain = (fw.travel || fw.life * fw.speed) - travelled;
+    const grow = Math.min(1, travelled / 750);
+    const decay = Math.min(1, Math.max(0, remain / 900));
+    fw.env = (grow * grow * (3 - 2 * grow)) * decay; // full height before entering map, dissipates past far edge
+    fw.amp = FREAK_AMP * fw.env;
+  }
+  // Crest spray: continuous white water blown off the breaking
+  // crest near the camera (anchored to the crest line, short life,
+  // gravity — a sheet, not dotted trails). Pool-guarded.
+  if (fw.env > 0.4 && G.vfx && G.vfx.liveParticles() < 1500 && G.camera) {
+    const n = Math.min(24, Math.round(dt * 140));
+    const cx = G.camera.position.x, cz = G.camera.position.z;
+    const alongCam = (cx - fw.x) * fw.dirX + (cz - fw.z) * fw.dirZ;
+    for (let i = 0; i < n; i++) {
+      const cross = (Math.random() - 0.5) * 1600;
+      const px = fw.x - fw.dirZ * cross + fw.dirX * (Math.random() * 30);
+      const pz = fw.z + fw.dirX * cross + fw.dirZ * (Math.random() * 30);
+      if (Math.abs(alongCam) > 2600) break;
+      G.vfx.spawnParticle(px, fw.amp * (0.9 + Math.random() * 0.35), pz,
+        fw.dirX * (6 + Math.random() * 8), 3 + Math.random() * 6, fw.dirZ * (6 + Math.random() * 8),
+        0.9 + Math.random() * 0.6, 0.92, 0.96, 1, -9.81);
+    }
+  }
   // Line hit (Hurricane Fleet v11.12): the wave is infinitely long — a
   // wall across the whole sea — so a surface ship is hit when the crest
   // LINE reaches her, wherever she is along it. The hit is the
@@ -2243,7 +2280,7 @@ function updateFreakWave(dt, ctx) {
   // cross-track limit, so the fleet cannot sail around the wave's end.
   // Each wave hits a ship at most once (lastFreakId).
   for (const c of G.allCarriers) {
-    if (c.state !== 'sinking' || c.lastFreakId === fw.id) continue;
+    if (c.state !== 'sinking' || c.lastFreakId === fw.id || fw.env < 0.98) continue; // v1.9.14.1: dissipated crest no longer hits
     const along = (c.x - fw.x) * fw.dirX + (c.z - fw.z) * fw.dirZ;
     if (Math.abs(along) >= fw.radius) continue;
     c.lastFreakId = fw.id;
@@ -2276,7 +2313,7 @@ function updateFreakWave(dt, ctx) {
   for (const c of G.allCarriers) {
     if (!c.pieces) continue;
     for (const p of c.pieces) {
-      if (p.state !== 'floating' || p.lastFreakId === fw.id) continue;
+      if (p.state !== 'floating' || p.lastFreakId === fw.id || fw.env < 0.98) continue;
       const px = p.group.position.x, pz = p.group.position.z;
       const along = (px - fw.x) * fw.dirX + (pz - fw.z) * fw.dirZ;
       if (Math.abs(along) >= fw.radius) continue;
@@ -3267,7 +3304,8 @@ function loop(now) {
     const fw = G.sea.freak;
     if (fw) {
       G.freakMesh.visible = true;
-      G.freakMesh.position.set(fw.x, fw.amp * 1.24, fw.z);
+      G.freakMesh.position.set(fw.x, fw.amp * 0.55, fw.z); // v1.9.14.1: crest top ~1.35x amp (was 2.74x wall)
+      G.freakMesh.scale.set(1, Math.max(0.05, fw.env || 1), 1);
       G.freakMesh.rotation.y = Math.atan2(fw.dirX, fw.dirZ);
     } else G.freakMesh.visible = false;
   }
@@ -3278,7 +3316,7 @@ function loop(now) {
   // particles, 420/420 sprites in a busy 8v8 at 8x) and smoke hung
   // over a world moving 8x faster. At x1 simDt === rawDt (unchanged);
   // paused keeps rawDt, mirroring the sea line above.
-  G.vfx.update(G.paused ? rawDt : simDt);
+  G.vfx.update(G.paused ? 0 : simDt); // v1.9.14.1: pause freezes particles too — ageing them in real time flew specks off the frozen hull
   updateCamera(rawDt);
   updateFloorVisibility();
   drawMinimap();

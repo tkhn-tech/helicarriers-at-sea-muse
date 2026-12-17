@@ -50,7 +50,7 @@
 // a live carrier or jet sails straight through a wreck field
 // untouched, exactly as it sailed through the old debris sprites.
 import * as THREE from 'three';
-import { sliceGroupRegion } from './carrier.js?v=1914';
+import { sliceGroupRegion } from './carrier.js?v=19141';
 
 export const WRECK_MAX_CHUNKS = 144;
 export const WRECK_MAX_SLICKS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks ~25 slicks (fleet8c), 24 reclaimed live wreckage mid-battle
@@ -352,9 +352,18 @@ export class WreckageField {
   // after reclaiming (cannot happen while fields exist — reclaim frees
   // whole fields — but a single huge request is clamped, never fatal).
   spawn(x, z, opts = {}) {
-    // v1.6.5: chunks: 0 is a real value (a crashed jet leaves a slick
-    // only) — do not let the || default turn it into 10.
-    const n = Math.min(opts.chunks !== undefined ? opts.chunks : WRECK_CHUNKS_INTACT, WRECK_MAX_CHUNKS);
+    // v1.9.14.1 (Nicholas: no duplication of parts; detached parts
+    // must not look different in visual or size): NO wreckage chunk
+    // geometry is spawned any more. The old chunks were library
+    // slices of the ship (deck/hull/island/turret/VLS) scaled by
+    // k=0.35..1.8 and scattered at the surface IN ADDITION to the
+    // real wreck pieces resting below — duplicated parts at the
+    // wrong size, hovering/bobbing at the waterline, and a back
+    // door around the 3-piece cap (4 chunks per piece, 10 per
+    // intact ship). The real pieces are the wreckage; a field is
+    // now only the oil slick (+ burning ring), which is not a ship
+    // part. opts.chunks is accepted and ignored.
+    const n = 0;
     // Make room: purge finished fades, then fade the oldest field if
     // still short. A fade frees its slots in ~3 s — the spawn does not
     // wait for it, it just gets fewer chunks if the pools are full

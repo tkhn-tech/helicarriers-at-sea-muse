@@ -79,7 +79,7 @@
 // cluster), so the pass re-tests every candidate pair from its pushed
 // positions until a full pass finds zero overlaps (cap 6).
 import * as THREE from 'three';
-import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1914';
+import { CARRIER_LEN, PHYSICS } from './carrier.js?v=19141';
 
 export const CARRIER_BEAM = 70;   // hull beam, m (matches the sea-wake beam in game.js)
 export const CARRIER_MASS = PHYSICS.MASS; // v1.4.0 mass (audit F16):
@@ -705,11 +705,14 @@ function computeSupports(G, bodies) {
     for (const B of bodies) {
       if (B === S || B.ref === S.ref) continue;
       if (B.state !== 'rested' && B.state !== 'sinking') continue;
-      // A piece never rests on its OWN parent carrier (it is born
-      // inside the parent's hull); same-piece sub-boxes never support
-      // each other (they overlap by construction at the seams).
-      if (S.kind === 'piece' && B.kind === 'carrier' && S.ref.parentCarrier === B.ref) continue;
-      if (B.kind === 'piece' && S.kind === 'carrier' && B.ref.parentCarrier === S.ref) continue;
+      // v1.9.14.1 (Nicholas: floating detached parts): a piece CAN
+      // rest on its own parent carrier/core deck. The old blanket
+      // exclusion (born inside the hull) never expired, so a torn-off
+      // turret/island hovered over, then sank THROUGH its own core's
+      // deck to the seabed instead of stacking on it. Support is
+      // only stamped for sinking/rested bodies below-centre-checked
+      // against the deck top, so a newborn falling piece is not
+      // latched inside the hull. Pair-resolver exclusion stays.
       // Cheap pre-filter: footprints cannot overlap past ~400 m, and
       // the support must be below the supported body's centre.
       if (Math.abs(B.x - S.x) > 400 || Math.abs(B.z - S.z) > 400) continue;
