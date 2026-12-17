@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=19141'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=19141';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=19141';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=19141';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=19141'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=1915'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1915';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1915';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=1915';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1915'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -1832,11 +1832,34 @@ function buildCarrierDetail(group, podLocals, deckLocalY, deckHalfX, deckHalfZ) 
 // Returns { group, deckLocalY, deckHalfX, deckHalfZ, podLocals, scale }.
 // deckLocalY is the reference deck height (mid-deck, lz 0); the deck
 // itself is sloped — use deckLocalYAt(lz) for any point on it.
+
+// v1.9.15 (Nicholas, 17 Dec: black boxes floating beside the
+// turrets, "What is this ???!!!"): both models' deck_fittings —
+// capstans (2.44 m) and bollard pairs beside every turret and
+// along both deck edges — ship in the near-black gunmetal barrel
+// material, so seated deck fittings read as detached black blobs
+// on the deck. Refinish them in the hull grey the deck
+// vents/hatches already wear, and sink the mesh 0.12 m so every
+// base is embedded in its deck surface, never perched.
+function refinishDeckFittings(group) {
+  let hullMat = null, fittings = null;
+  group.traverse(o => {
+    if (!o.isMesh) return;
+    if (o.name === 'deck_vents' || o.name === 'deck_hatches') hullMat = o.material;
+    if (o.name === 'deck_fittings') fittings = o;
+  });
+  if (fittings && hullMat) {
+    fittings.material = hullMat;
+    fittings.position.y -= 0.12;
+  }
+}
+
 export function normalizeHelicarrier(sceneObj) {
   const group = new THREE.Group();
   group.add(sceneObj);
   group.updateMatrixWorld(true);
   hideBadSlabs(group);
+  refinishDeckFittings(group);
   // Deck extents measured from the deck_top strip in group coords.
   let deckBox = null;
   group.traverse(o => {
@@ -1906,6 +1929,7 @@ export function normalizeHelibattleship(sceneObj) {
   group.add(sceneObj);
   group.updateMatrixWorld(true);
   hideBadSlabs(group);
+  refinishDeckFittings(group);
   let deckBox = null;
   group.traverse(o => {
     if (o.isMesh && o.name.startsWith('deck_top')) {
@@ -4742,7 +4766,7 @@ export class Helicarrier {
       const blastR = amount >= 100 ? 28 : amount >= 40 ? 18 : 10;
       if (zoneKey.startsWith('turret:')) {
         const st = HB_TURRET_STATIONS[+zoneKey.split(':')[1]];
-        if (st) this._dmgBlast(zoneKey, 0, st.z, blastR, { ly: st.barrelY + 2.95, tilt: 0, roofHalf: { x: 9.5, z: 9 } });
+        if (st) this._dmgBlast(zoneKey, 0, st.z, blastR, { ly: st.barrelY + 2.95, tilt: 0, roofHalf: { x: 9.5, z: 9 }, turretIdx: +zoneKey.split(':')[1] });
         else this._dmgBlast(zoneKey, lx, lz, blastR);
       } else if (zoneKey.startsWith('pod:')) {
         this._dmgBlast(zoneKey, lx, lz, blastR);
@@ -6217,7 +6241,7 @@ export class Helicarrier {
       // v1.9.6 hygiene: the death scorch is a mesh starburst on the
       // roof, not the addScorch sprite (R1 — sprites float on
       // fragments after breakup).
-      this._dmgBlast('turret:' + ti, 0, st.z, 14, { ly: st.barrelY + 2.95, tilt: 0, roofHalf: { x: 9.5, z: 9 } });
+      this._dmgBlast('turret:' + ti, 0, st.z, 14, { ly: st.barrelY + 2.95, tilt: 0, roofHalf: { x: 9.5, z: 9 }, turretIdx: ti });
     }
   }
   // v1.6.0 D3: a pod destroyed by damage/fire leaves a scorched husk —
@@ -6309,15 +6333,24 @@ export class Helicarrier {
     } else {
       radius *= dmgFitScale(lx, lz, radius, radius * stretchY, rot);
     }
+    // v1.9.15: a turret roof mark belongs to the turret, not the
+    // hull — parent it to the train group (position in train-local
+    // coords, origin at the turret station) so it trains/lists
+    // with the housing. Parented to the carrier group it stayed at
+    // the home-yaw station at roof height, a floating slab beside
+    // the trained turret.
+    const tDef = opts.turretIdx !== undefined && this.turretDefs ? this.turretDefs[opts.turretIdx] : null;
+    const tParent = tDef && tDef.train ? tDef.train : null;
+    const tSt = opts.turretIdx !== undefined ? HB_TURRET_STATIONS[opts.turretIdx] : null;
     const mk = (r, o, dy, tex2) => {
       const mesh = new THREE.Mesh(new THREE.PlaneGeometry(r * 2, r * 2),
         new THREE.MeshBasicMaterial({ color, map: tex2 || tex, transparent: true, opacity: o, depthWrite: false }));
       mesh.rotation.set(-Math.PI / 2 + tilt, 0, rot);
-      mesh.position.set(lx, ly + dy, lz);
+      mesh.position.set(lx, ly + dy, tParent && tSt ? lz - tSt.z : lz);
       mesh.scale.set(1, stretchY, 1);
       mesh.name = 'dmgDecal';
       mesh.userData.dmgKey = key; // v1.9.13 E: assembly tear-off clears its own marks
-      this.group.add(mesh);
+      (tParent || this.group).add(mesh);
       return mesh;
     };
     this._dmgDecals[key] = [mk(radius, op * 0.6, 0), mk(radius * 0.55, op, 0.05)];
@@ -6347,10 +6380,15 @@ export class Helicarrier {
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2),
       new THREE.MeshBasicMaterial({ color: 0x070707, map: dmgAtlas().starburst, transparent: true, opacity: 0.7, depthWrite: false }));
     mesh.rotation.set(-Math.PI / 2 + tilt, 0, (h % 360) * Math.PI / 180);
-    mesh.position.set(lx, ly, lz);
+    // v1.9.15: turret roof blast marks train with the turret (see
+    // _dmgDecal) — never a floating slab at the vacated home yaw.
+    const tDef = opts.turretIdx !== undefined && this.turretDefs ? this.turretDefs[opts.turretIdx] : null;
+    const tParent = tDef && tDef.train ? tDef.train : null;
+    const tSt = opts.turretIdx !== undefined ? HB_TURRET_STATIONS[opts.turretIdx] : null;
+    mesh.position.set(lx, ly, tParent && tSt ? lz - tSt.z : lz);
     mesh.name = 'dmgBlast';
     mesh.userData.dmgKey = zoneKey + ':blast'; // v1.9.13 E
-    this.group.add(mesh);
+    (tParent || this.group).add(mesh);
     list.push(mesh);
     while (list.length > 3) { const old = list.shift(); if (old.parent) old.parent.remove(old); old.geometry.dispose(); old.material.dispose(); }
   }
@@ -6505,23 +6543,46 @@ export class Helicarrier {
         if (!st) continue;
         const radius = [0, 9, 12, 15][band];
         if (band === 0) this._dmgClearDecal(key);
-        else this._dmgDecal(key, 0, st.barrelY + 2.95, st.z, radius, band, { tilt: 0, roofHalf: { x: 9.5, z: 9 } });
+        else this._dmgDecal(key, 0, st.barrelY + 2.95, st.z, radius, band, { tilt: 0, roofHalf: { x: 9.5, z: 9 }, turretIdx: ti });
         if (band >= 2 && !this._dmgApplied[key]) {
           this._dmgApplied[key] = true;
           const def = this.turretDefs && this.turretDefs[ti];
           if (def) {
             if (def.train) def.train.rotation.z = 0.05; // housing lists
-            // Bend the two outer barrels, opposite ways: the same
-            // sign rule as v1.9.4 (x >= 0 ? -1 : 1) applied to each
-            // of the two widest barrels splays them symmetrically.
-            // The railgun never writes a barrel mesh's own rotation,
-            // so the bend survives training.
-            const barrels = [];
+            // Bend the two outer guns outward + droop. v1.9.15:
+            // the old bend set rotation.z = ±0.35 on the barrel
+            // mesh alone — 20° about the barrel's own origin
+            // mid-length, so the barrel swung out of its mantlet
+            // and detached from its rail and muzzle, which stayed
+            // straight (a floating part at the turret). Now the
+            // whole gun (barrel + rail + muzzle) rotates together
+            // about its mantlet pivot in elev-local space, splay
+            // 0.10 rad + droop 0.06 rad: the muzzle moves ~2 m,
+            // the breech stays seated in the mantlet. The muzzle
+            // mesh origin sits on the gun axis (x = ±4.2 outer,
+            // z = ∓25.69 fwd/aft); barrel/rail origins do not
+            // (aft pair origins sit near the centreline with the
+            // geometry offset), so the axis and direction come
+            // from the muzzle.
+            const guns = new Map();
             def.elevGroup.traverse(o => {
-              if (o.isMesh && /_barrel_\d$/.test(o.name || '')) barrels.push(o);
+              const m = o.isMesh && /_(barrel|rail|muzzle)_(\d)$/.exec(o.name || '');
+              if (!m) return;
+              if (!guns.has(m[2])) guns.set(m[2], []);
+              guns.get(m[2]).push(o);
             });
-            barrels.sort((a, b) => Math.abs(b.position.x) - Math.abs(a.position.x));
-            for (const b of barrels.slice(0, 2)) b.rotation.z = (b.position.x >= 0 ? -1 : 1) * 0.35;
+            for (const parts of guns.values()) {
+              const muzzle = parts.find(o => /_muzzle_\d$/.test(o.name));
+              if (!muzzle || Math.abs(muzzle.position.x) < 1) continue; // outer guns only
+              const dirZ = Math.sign(muzzle.position.z); // -1 fwd pair, +1 aft pair
+              const pivot = new THREE.Vector3(muzzle.position.x, 0, dirZ * 6.5); // mantlet face, elev-local
+              const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+                dirZ * 0.06, Math.sign(muzzle.position.x) * dirZ * 0.10, 0, 'YXZ'));
+              for (const o of parts) {
+                o.position.sub(pivot).applyQuaternion(q).add(pivot);
+                o.quaternion.premultiply(q);
+              }
+            }
             // Scorch the barrels AND the housing paint (v1.9.4
             // scorched barrels only).
             const scorchNames = new Set();

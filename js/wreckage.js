@@ -50,7 +50,7 @@
 // a live carrier or jet sails straight through a wreck field
 // untouched, exactly as it sailed through the old debris sprites.
 import * as THREE from 'three';
-import { sliceGroupRegion } from './carrier.js?v=19141';
+import { sliceGroupRegion } from './carrier.js?v=1915';
 
 export const WRECK_MAX_CHUNKS = 144;
 export const WRECK_MAX_SLICKS = 32; // v1.6.8: raised from 24 — 8v8 kill-all peaks ~25 slicks (fleet8c), 24 reclaimed live wreckage mid-battle

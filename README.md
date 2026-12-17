@@ -1,10 +1,18 @@
-# Helicarriers at Sea — v1.9.14.1
+# Helicarriers at Sea — v1.9.15
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.15: missile refinement — the HELIBATTLESHIP VLS heavy rocket gets
+the procedural Kh-29-style model Nicholas approved (original geometry,
+10 m, seeker dome, cruciform wings, rear fins inside the pod cap),
+merged by material, SideBand tinted per side; plume/trail anchored at
+the nozzle exit with ignition growth and slow stabilising roll. Volley,
+damage (60→15 over 70 m), guidance unchanged; helicarrier rocket
+untouched until its turn.
 
 v1.9.14: fragment completeness — detonation breakup no longer deletes a
 whole hull segment: a bounded destroyed slot (16–36 m, shrinking around

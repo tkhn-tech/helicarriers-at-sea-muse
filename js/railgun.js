@@ -15,6 +15,10 @@
 // cycle-safe. The system is constructed per carrier in game.js startGame
 // and updated from stepSim with (dt, ctx, G).
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { mergeGeometries } from './vendor/addons/utils/BufferGeometryUtils.js?v=1915';
+import { MISSILE_B64 } from '../assets/missile.b64.js?v=1915'; // v1.9.15 procedural Kh-29-style missile (base64 module, like the ship assets)
 
 // ---- Frozen constants (D1/D2/D3: Nicholas's calls) ----
 export const RAILGUN_RANGE = 3500;      // m
@@ -288,19 +292,90 @@ export class RailgunSlug {
 }
 
 // v1.9.13 (Workstream B): the battleship's VLS missile gets a real
-// code-built body. Until now HeavyRocket had NO mesh at all — a
-// dotted particle trail was the whole missile (inventory, 16 Dec
-// 2026). The model is a heavy ship-killer: ~9 m body, ogive nose,
-// mid-body strakes, 4 tail fins, flared nozzle, side-colour band +
-// dark warhead section so it reads as ordnance, not a tube. The
-// plume is a physical rocket exhaust: a bright core cone inside a
-// translucent orange cone, flickering, anchored at the nozzle —
-// rocket motor styling, NOT jet afterburner (jets are future work).
-// The smoke trail is vfx.js's continuous TrailRibbon (no dotted
-// sprites, no pool particles). SHARED-CODE NOTE: HeavyRocket also
-// serves the helicarrier's single stern rocket; the new body/plume/
-// ribbon are gated to battleship-launched rockets (this.hb) so the
+// body. Until then HeavyRocket had NO mesh at all — a dotted
+// particle trail was the whole missile. v1.9.15 (Nicholas approved
+// the look 17 Dec 2026): the code-built body is replaced by the
+// procedural Kh-29-style GLB (assets/missile.b64.js — original
+// geometry/textures, reference-driven proportions; the ripped pack
+// model was rejected). 10.00 m, nose +z, origin centre, nozzle exit
+// z = -5.00, fin span 3.60 m (inside the 4.0 m VLS pod cap). The
+// template loads once at module init and is merged by material
+// (38 meshes -> ~9 draw calls, volleys put 4+ in flight); each
+// rocket clones the merged meshes and tints its SideBand per side
+// (player green / enemy red, the railgun language). If a rocket
+// somehow launches before the template lands (first volley is 20 s
+// in, parse is sub-second), the v1.9.13 code-built body is the
+// fallback so a launch never shows nothing.
+// The plume is a physical rocket exhaust: a bright core cone inside
+// a translucent orange cone, flickering, apex anchored at the
+// nozzle exit (z = -5.0) — rocket motor styling, NOT jet
+// afterburner (jets are future work). The smoke trail is vfx.js's
+// continuous TrailRibbon (no dotted sprites, no pool particles),
+// anchored at the nozzle. SHARED-CODE NOTE: HeavyRocket also serves
+// the helicarrier's single stern rocket; body/plume/ribbon stay
+// gated to battleship-launched rockets (this.hb) so the
 // helicarrier's rocket keeps its exact v1.9.12 read until its turn.
+let _missileTemplate = null; // [{geo, mat, sideBand}] merged by material
+let _missileLoadTried = false;
+function _loadMissileTemplate() {
+  if (_missileLoadTried) return;
+  _missileLoadTried = true;
+  try {
+    const bin = atob(MISSILE_B64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    loader.parseAsync(bytes.buffer, '').then(gltf => {
+      const scene = gltf.scene;
+      scene.updateMatrixWorld(true);
+      const byMat = new Map();
+      scene.traverse(o => {
+        if (!o.isMesh) return;
+        // Normalise attributes so mergeGeometries accepts every part:
+        // position/normal/uv only (uv zero-filled where absent).
+        let geo = o.geometry.clone();
+        for (const name of Object.keys(geo.attributes)) {
+          if (name !== 'position' && name !== 'normal' && name !== 'uv') { geo.deleteAttribute(name); continue; }
+          // Meshopt decode yields InterleavedBufferAttributes, which
+          // mergeGeometries refuses — de-interleave into plain arrays.
+          const attr = geo.attributes[name];
+          if (attr.isInterleavedBufferAttribute || !(attr.array instanceof Float32Array)) {
+            const arr = new Float32Array(attr.count * attr.itemSize);
+            for (let i = 0; i < attr.count; i++) {
+              for (let k = 0; k < attr.itemSize; k++) arr[i * attr.itemSize + k] = attr[['getX', 'getY', 'getZ', 'getW'][k]](i);
+            }
+            geo.setAttribute(name, new THREE.BufferAttribute(arr, attr.itemSize));
+          }
+        }
+        if (!geo.attributes.uv) {
+          geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count * 2), 2));
+        }
+        if (!geo.index) geo = geo.toNonIndexed();
+        geo.applyMatrix4(o.matrixWorld);
+        const key = o.material.uuid;
+        if (!byMat.has(key)) byMat.set(key, { mat: o.material, geos: [], sideBand: false });
+        const slot = byMat.get(key);
+        slot.geos.push(geo);
+        if (o.name === 'SideBand' || o.material.name === 'SideBand') slot.sideBand = true;
+      });
+      _missileTemplate = [];
+      for (const slot of byMat.values()) {
+        const merged = slot.geos.length === 1 ? slot.geos[0] : mergeGeometries(slot.geos, false);
+        if (!merged) {
+          // Merge refused (attribute mismatch): keep the parts as
+          // individual meshes — correctness over draw calls, and a
+          // launch must never lose body parts silently.
+          for (const geo of slot.geos) _missileTemplate.push({ geo, mat: slot.mat, sideBand: slot.sideBand });
+          continue;
+        }
+        _missileTemplate.push({ geo: merged, mat: slot.mat, sideBand: slot.sideBand });
+      }
+      if (!_missileTemplate.length) _missileTemplate = null;
+    }).catch(e => { console.warn('missile template load failed', e); _missileTemplate = null; });
+  } catch (e) { console.warn('missile template load failed', e); _missileTemplate = null; }
+}
+_loadMissileTemplate();
 let _rocketAssets = null;
 function rocketAssets() {
   if (_rocketAssets) return _rocketAssets;
@@ -322,56 +397,75 @@ function buildRocketVisual(side) {
   const A = rocketAssets();
   const g = new THREE.Group();
   g.name = 'hbMissile';
-  // Body along +z (nose +z; group lookAt(velocity) points +z along flight).
-  const body = new THREE.Mesh(A.body, A.hullMat);
-  body.rotation.x = Math.PI / 2; body.name = 'hbMissileBody';
-  g.add(body);
-  const nose = new THREE.Mesh(A.nose, A.darkMat);
-  nose.rotation.x = Math.PI / 2; nose.position.z = 3.2 + 1.3; nose.name = 'hbMissileNose';
-  g.add(nose);
-  // Side-colour band (player green / enemy red, the railgun language).
-  const bandMat = new THREE.MeshStandardMaterial({
-    color: side === 'enemy' ? 0xc22418 : 0x1d7a3a, metalness: 0.4, roughness: 0.5,
-    emissive: side === 'enemy' ? 0x550f08 : 0x0a3818, emissiveIntensity: 0.6,
-  });
-  const band = new THREE.Mesh(A.band, bandMat);
-  band.rotation.x = Math.PI / 2; band.position.z = 2.2; band.name = 'hbMissileBand';
-  g.add(band);
-  const band2 = new THREE.Mesh(A.band, A.darkMat);
-  band2.rotation.x = Math.PI / 2; band2.position.z = -2.4; band2.scale.set(1, 0.55, 1);
-  g.add(band2);
-  const nozzle = new THREE.Mesh(A.nozzle, A.darkMat);
-  nozzle.rotation.x = Math.PI / 2; nozzle.position.z = -3.2 - 0.5; nozzle.name = 'hbMissileNozzle';
-  g.add(nozzle);
-  // 4 tail fins + 4 mid strakes, cruciform.
-  for (let i = 0; i < 4; i++) {
-    const a = i * Math.PI / 2 + Math.PI / 4;
-    const fin = new THREE.Mesh(A.fin, A.finMat);
-    fin.position.set(Math.cos(a) * 1.35, Math.sin(a) * 1.35, -2.6);
-    fin.rotation.z = a - Math.PI / 2;
-    fin.name = 'hbMissileFin';
-    g.add(fin);
-    const st = new THREE.Mesh(A.strake, A.finMat);
-    st.position.set(Math.cos(a) * 1.05, Math.sin(a) * 1.05, 0.4);
-    st.rotation.z = a - Math.PI / 2;
-    g.add(st);
+  const mats = [];
+  if (_missileTemplate) {
+    // v1.9.15: procedural Kh-29-style GLB, merged by material. Shared
+    // geometries/materials across rockets; only the SideBand material
+    // is cloned + tinted per rocket (disposed with the visual).
+    for (const part of _missileTemplate) {
+      let mat = part.mat;
+      if (part.sideBand) {
+        mat = part.mat.clone();
+        mat.color.setHex(side === 'enemy' ? 0xc22418 : 0x1d7a3a);
+        if (mat.emissive) { mat.emissive.setHex(side === 'enemy' ? 0x550f08 : 0x0a3818); mat.emissiveIntensity = 0.6; }
+        mats.push(mat);
+      }
+      const mesh = new THREE.Mesh(part.geo, mat);
+      mesh.name = part.sideBand ? 'hbMissileSideBand' : 'hbMissileBody';
+      g.add(mesh);
+    }
+  } else {
+    // Fallback (template still parsing / load failed): the v1.9.13
+    // code-built body, unchanged geometry.
+    const body = new THREE.Mesh(A.body, A.hullMat);
+    body.rotation.x = Math.PI / 2; body.name = 'hbMissileBody';
+    g.add(body);
+    const nose = new THREE.Mesh(A.nose, A.darkMat);
+    nose.rotation.x = Math.PI / 2; nose.position.z = 3.2 + 1.3; nose.name = 'hbMissileNose';
+    g.add(nose);
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: side === 'enemy' ? 0xc22418 : 0x1d7a3a, metalness: 0.4, roughness: 0.5,
+      emissive: side === 'enemy' ? 0x550f08 : 0x0a3818, emissiveIntensity: 0.6,
+    });
+    mats.push(bandMat);
+    const band = new THREE.Mesh(A.band, bandMat);
+    band.rotation.x = Math.PI / 2; band.position.z = 2.2; band.name = 'hbMissileSideBand';
+    g.add(band);
+    const band2 = new THREE.Mesh(A.band, A.darkMat);
+    band2.rotation.x = Math.PI / 2; band2.position.z = -2.4; band2.scale.set(1, 0.55, 1);
+    g.add(band2);
+    const nozzle = new THREE.Mesh(A.nozzle, A.darkMat);
+    nozzle.rotation.x = Math.PI / 2; nozzle.position.z = -3.2 - 0.5; nozzle.name = 'hbMissileNozzle';
+    g.add(nozzle);
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2 + Math.PI / 4;
+      const fin = new THREE.Mesh(A.fin, A.finMat);
+      fin.position.set(Math.cos(a) * 1.35, Math.sin(a) * 1.35, -2.6);
+      fin.rotation.z = a - Math.PI / 2;
+      fin.name = 'hbMissileFin';
+      g.add(fin);
+      const st = new THREE.Mesh(A.strake, A.finMat);
+      st.position.set(Math.cos(a) * 1.05, Math.sin(a) * 1.05, 0.4);
+      st.rotation.z = a - Math.PI / 2;
+      g.add(st);
+    }
   }
   // Exhaust plume: outer translucent cone + bright core, apex at the
-  // nozzle mouth (z ~ -4.2), widening astern. Additive so it glows
+  // nozzle exit (z = -5.0, the GLB nozzle plane), widening astern. Additive so it glows
   // against sky and sea; depthWrite off so it never occludes the body.
   const plumeMat = new THREE.MeshBasicMaterial({
     color: 0xff7a26, transparent: true, opacity: 0.42,
     blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: true,
   });
   const plume = new THREE.Mesh(A.plumeOuter, plumeMat);
-  plume.rotation.x = Math.PI / 2; plume.position.z = -4.2 - 6; plume.name = 'hbMissilePlume';
+  plume.rotation.x = Math.PI / 2; plume.position.z = -5.0 - 6; plume.name = 'hbMissilePlume';
   g.add(plume);
   const coreMat = new THREE.MeshBasicMaterial({
     color: 0xffe9b0, transparent: true, opacity: 0.75,
     blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: true,
   });
   const core = new THREE.Mesh(A.plumeInner, coreMat);
-  core.rotation.x = Math.PI / 2; core.position.z = -4.2 - 3.5; core.name = 'hbMissilePlumeCore';
+  core.rotation.x = Math.PI / 2; core.position.z = -5.0 - 3.5; core.name = 'hbMissilePlumeCore';
   g.add(core);
   // Nozzle glow point — the motor mouth itself, white-hot.
   const glowMat = new THREE.MeshBasicMaterial({
@@ -379,9 +473,9 @@ function buildRocketVisual(side) {
     blending: THREE.AdditiveBlending, depthWrite: false, fog: true,
   });
   const glow = new THREE.Mesh(new THREE.SphereGeometry(0.8, 10, 8), glowMat);
-  glow.position.z = -4.3;
+  glow.position.z = -5.05;
   g.add(glow);
-  return { group: g, plume, core, glow, mats: [bandMat, plumeMat, coreMat, glowMat] };
+  return { group: g, plume, core, glow, mats: [...mats, plumeMat, coreMat, glowMat] };
 }
 
 // ---- HeavyRocket: lofted area-effect strike, modelled on AntiShipMissile
@@ -552,18 +646,28 @@ export class HeavyRocket {
       if (this.group) {
         this.group.position.set(this.x, this.y, this.z);
         this.group.lookAt(this.x + this.vx, this.y + this.vy, this.z + this.vz);
+        // v1.9.15: slow stabilising roll about the flight axis (real
+        // cruciform missiles roll slowly under fin cant); visual only,
+        // the simulated path is untouched.
+        this.group.rotateZ(this.t * 0.7);
         const dive = this.vy < -40 ? 1.35 : 1;
-        const flick = (0.9 + Math.random() * 0.22) * dive;
+        // v1.9.15: motor ignition growth — the plume builds over the
+        // first ~0.4 s as the missile clears the cell instead of
+        // appearing full-length in one frame, then flickers at full
+        // burn (and stretches in the terminal dive, as before).
+        const ignite = Math.min(1, 0.25 + this.t / 0.4 * 0.75);
+        const flick = (0.9 + Math.random() * 0.22) * dive * ignite;
         this._vis.plume.scale.set(1, flick, 1);
         this._vis.core.scale.set(1, flick * (0.92 + Math.random() * 0.16), 1);
         const gs = 0.85 + Math.random() * 0.4;
         this._vis.glow.scale.set(gs, gs, gs);
       }
       if (this.trail) {
-        // Anchor the ribbon at the nozzle, not the centre: tail point
-        // = position - velocity dir * 4.5 m.
+        // Anchor the ribbon at the nozzle exit, not the centre:
+        // tail point = position - velocity dir * 5.0 m (GLB nozzle
+        // plane), so smoke starts exactly where the plume does.
         const vl = Math.hypot(this.vx, this.vy, this.vz) || 1;
-        this.trail.push(this.x - this.vx / vl * 4.5, this.y - this.vy / vl * 4.5, this.z - this.vz / vl * 4.5);
+        this.trail.push(this.x - this.vx / vl * 5.0, this.y - this.vy / vl * 5.0, this.z - this.vz / vl * 5.0);
       }
     } else {
       this.trailT -= dt;

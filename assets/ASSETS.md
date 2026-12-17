@@ -93,6 +93,7 @@ self-contained binary glTF (no external `.bin` or texture files).
 | `helicarrier.glb` (v1.4.0) | 267,644 B | `3b112d5288fbad7d…` | 2.0 |
 | `helicarrier.glb` (v1.3.0, retired) | 631,132 B | `84a31e2837f4ca20…` | 2.0 |
 | `fa18.glb` | 234,512 B | `cf7b1f0cb8b1d08b…` | 2.0 |
+| `missile.glb` (v1.9.15, meshopt) | 309,364 B | `64176fd32ea81665…` | 2.0 |
 
 Full SHA-256:
 - helibattleship (v1.9.13): `f0b2a72d209363bad6fa6e6c0acfbe20de746582db100aa554058558d237e521`
@@ -101,6 +102,7 @@ Full SHA-256:
 - helicarrier (v1.4.0): `3b112d5288fbad7d8b330fe34c56d97a2e943962b80cbacf66117e1c2b4d1913`
 - helicarrier (v1.3.0): `84a31e2837f4ca20d572a8c6d2986c8f7f2f798978c69675a2c0a5bfd76d30f3`
 - fa18: `cf7b1f0cb8b1d08bb327231fb7905f97e119a338d002b9e13efb8db9abf8c22a`
+- missile (v1.9.15): `64176fd32ea81665db71e3a5e4a7181ba8e129f87ab8909dda316ee77ca8eaeb`
 
 ## Sources
 
@@ -134,6 +136,15 @@ Full SHA-256:
   (`FA18_GLB`, same data-URI form). Original source per the file header:
   the v2 `index.html` `JET_GLB` (Hurricane Fleet embeds the same model;
   the Pandora copy was used, as instructed).
+
+- `missile.glb` (v1.9.15) ← `~/workspace/missile-model/` procedural
+  Kh-29-style heavy missile (Nicholas approved the look 17 Dec 2026;
+  original geometry/textures, reference-driven proportions — the
+  ripped Battlefield 4 pack model was assessed and rejected).
+  10.00 m, nose +Z, origin centre, nozzle exit z=-5.00, 6,476 tris,
+  38 meshes / 9 materials (merged by material at runtime in
+  railgun.js), SideBand mesh tinted per side. Meshopt GLB 309,364 B,
+  `missile.b64.js` 413,187 B.
 
 ## Decode method
 
