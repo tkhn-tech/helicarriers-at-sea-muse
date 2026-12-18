@@ -1,10 +1,24 @@
-# Helicarriers at Sea — v1.9.15.1
+# Helicarriers at Sea — v1.9.16
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.16: hurricane waves made visible (Nicholas: "Where are the waves
+in hurricane weather"). The Hurricane sea was RMS 2.3 m with crest foam
+faded to ~4% at cruise-camera range, and the freak wave spawned 45 s
+in at the map edge 9.6-13.1 km away — beyond the 9 km fog, reaching
+the fleet 6-8 minutes into the round. Hurricane wind 20 -> 27 and amp
+1.4 -> 2.1 (Hs 7.7 m, RMS ~4.7 m, crests ~9 m); foam/streak/crest
+shader fades stretch to play distance in Hurricane only (same v1.9.13
+surface, Calm/Rough/Storm unchanged). Freak wave: first spawn 14 s
+into a Hurricane round, 4.2 km up-wave of the flagship with bearing
+and ETA in the warning, still a 24 km crest sweeping to the far map
+edge; respawn gap (45-75 s) and 25 m crest unchanged. Crest spray
+centred on the camera; freak slope in the ocean query fixed to the
+analytic along-track derivative.
 
 v1.9.15.1: turret boxes removed outright (deck_fittings capstans/bollards
 and raised deck_hatches deleted from both ship templates — nothing beside

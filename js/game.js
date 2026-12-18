@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=19151';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=19151';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=19151';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=19151';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=19151';
-import { GameAudio } from './audio.js?v=19151';
-import { AirDefenseSystem } from './airdefense.js?v=19151';
-import { RailgunSystem } from './railgun.js?v=19151'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=19151';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=1916';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=1916';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1916';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1916';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1916';
+import { GameAudio } from './audio.js?v=1916';
+import { AirDefenseSystem } from './airdefense.js?v=1916';
+import { RailgunSystem } from './railgun.js?v=1916'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=1916';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -170,7 +170,7 @@ const G = {
   // v1.3.0
   paused: false, audio: null, airDefense: null,
   weatherProg: 'fixed', sailedDist: 0, lastFlagPos: null,
-  freakT: 45, freakMesh: null, freakId: 0, lightningT: 12, flashT: 0, pendingThunder: 0,
+  freakT: 14, freakMesh: null, freakId: 0, lightningT: 12, flashT: 0, pendingThunder: 0,
   ccip: [], ccipMeshes: [],
   tacMode: null, tacKind: null, tacTarget: null, tacHoldPos: null, tacHoldUntil: 0,
   tacJetsIdx: -1, tacOrdIdx: -1,
@@ -280,64 +280,185 @@ function initScene() {
   // (sea.js freakHeightAt) drives the ships but is a smooth dome that
   // blends into the Hurricane swells from the high chase camera, and
   // the ocean mesh is too coarse where the wave spawns to resolve it.
-  // This mesh is the visible wall: 10 km wide (effectively infinite —
-  // the fleet cannot sail around its end), 3x the crest tall, with a
-  // breaking-wave profile (an S-curve: the base slopes BACK into the
-  // sea, the face is steep, the crest curls FORWARD, like a real wave)
-  // and a white foam crest, lit like the sea (not a flat unlit card).
-  // It is purely visual — the Gerstner bump still does the physics.
-  // Created once (hidden); the per-frame update positions it.
-  // v1.9.14.1 (Nicholas: extremely realistic, anchored in real
-  // rogue-wave physics; stretch the entire map): crest wall spans
-  // the full map diagonal (24 km > 16.8 km map x sqrt2), dense
-  // along-crest (320) and profile (28) segments. Profile is the
-  // measured rogue shape (Draupner-class): steep asymmetric face,
-  // crest sharpening and curling forward, base drawn back into the
-  // trough ahead. Foam is generated at the crest by steepness —
-  // streaked, broken, thicker where the crest undulates highest —
-  // and the upper face lightens (translucency) toward the crest.
-  const fwGeo = new THREE.PlaneGeometry(24000, FREAK_AMP * 1.6, 320, 28);
+  // v1.9.16 wave refinement (Nicholas, 2026-12-19: "The wave can be
+  // more detailed and realistic — work on it before pushing"): the
+  // old mesh was a vertical sheet with static vertex colour — from
+  // the cruise camera it read as a pale blade, not a wave. It is now
+  // a true wave BODY: a surface ribbon following the measured rogue
+  // profile (Draupner class: crest 18.5 m over a ~7 m trough,
+  // trough-to-crest 25.6 m, steep asymmetric face, sharp crest) —
+  // gentle back slope, steepening face, crest lip curling forward
+  // over an undercut, flattened trough ~200 m ahead, and an aerated
+  // foam trail astern where the crest has broken. A custom shader
+  // animates what geometry cannot: breaking foam cap on the crest
+  // segments that are locally highest (crest instability — breaking
+  // patches travel along the crest), aerated streaks spilling down
+  // the face, subsurface translucency in the upper face, foam lace
+  // decaying in the trail, trough shadow. Crest height varies along
+  // its length in groups (~2.4 km envelope, ~980/370 m segments) so
+  // it is a grouped wave train, not an extruded wall. Purely visual;
+  // freakHeightAt (same asymmetric profile) does the physics.
+  // Geometry: 512 along-crest x 72 profile = ~74k triangles, one
+  // draw call, built once. Local +Z = travel direction, crest at
+  // z ~ 0, trough ahead at z = +200, foam trail to z = -680.
   {
-    const cg = fwGeo.attributes.position;
-    const ccol = new Float32Array(cg.count * 3);
-    const halfH = FREAK_AMP * 0.8;
-    const hash = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); };
-    for (let i = 0; i < cg.count; i++) {
-      const x = cg.getX(i), y = cg.getY(i);
-      const t = (y + halfH) / (FREAK_AMP * 1.6); // 0 base, 1 crest
-      // Crest undulation: grouped wave envelope — long groups
-      // (~2.4 km) modulated by shorter crest segments (~370 m), so
-      // the crest height varies along its length like a real group.
-      const group = 0.75 + 0.25 * Math.sin(x * 2 * Math.PI / 2400 + 1.7);
-      const und = (Math.sin(x * 2 * Math.PI / 980) * 0.10 + Math.sin(x * 2 * Math.PI / 370 + 2.1) * 0.05)
-        * FREAK_AMP * t * group;
-      // Asymmetric profile: face steepens toward the crest
-      // (pow 3), crest overhangs forward, base recedes into trough.
-      const prof = Math.pow(t, 3) * 0.85 * FREAK_AMP - Math.pow(1 - t, 2) * 0.55 * FREAK_AMP;
-      cg.setY(i, y * group + und);
-      cg.setZ(i, prof);
-      // Colour: deep trough shadow at base, green-blue face,
-      // translucent pale upper face, foam where steepness breaks:
-      // foam coverage grows with t and with local crest height
-      // (group), broken by streak noise stretched along-crest.
-      const streak = hash(Math.floor(x / 18), Math.floor(t * 14));
-      const streak2 = hash(Math.floor(x / 55) + 40, Math.floor(t * 6));
-      let foam = Math.max(0, (t - 0.68) / 0.32) * (0.45 + 0.55 * group);
-      foam *= 0.35 + 0.65 * Math.max(streak, streak2 * 0.8);
-      if (t > 0.93) foam = Math.max(foam, 0.75);
-      foam = Math.min(1, foam);
-      const face = Math.pow(t, 1.4);
-      let r = 0.03 + face * 0.16, g = 0.16 + face * 0.34, b = 0.30 + face * 0.34;
-      r += foam * (0.82 - r); g += foam * (0.88 - g); b += foam * (0.90 - b);
-      ccol[i * 3] = r; ccol[i * 3 + 1] = g; ccol[i * 3 + 2] = b;
+    const NX = 512, NP = 72, XW = 24000;
+    // Profile control points (z along-track, h as fraction of amp).
+    const PROF = [
+      [-680, -0.010], [-520, 0.000], [-400, 0.020], [-300, 0.075],
+      [-225, 0.180], [-165, 0.340], [-118, 0.540], [-80, 0.720],
+      [-48, 0.870], [-22, 0.965], [-4, 1.000], [10, 1.005],
+      [24, 0.955], [34, 0.860], [46, 0.700], [64, 0.480],
+      [92, 0.260], [128, 0.060], [168, -0.160], [205, -0.300],
+      [255, -0.320], [330, -0.235], [430, -0.115], [560, -0.035],
+      [720, 0.000],
+    ];
+    const profAt = (u) => { // u 0..1 -> [z, hFrac], Catmull-Rom-ish smoothstep interp
+      const f = u * (PROF.length - 1), i = Math.min(PROF.length - 2, Math.floor(f)), t = f - i;
+      const s = t * t * (3 - 2 * t);
+      return [PROF[i][0] + (PROF[i + 1][0] - PROF[i][0]) * s,
+              PROF[i][1] + (PROF[i + 1][1] - PROF[i][1]) * s];
+    };
+    const pos = new Float32Array((NX + 1) * (NP + 1) * 3);
+    const aDat = new Float32Array((NX + 1) * (NP + 1) * 2); // (hFrac, group)
+    const idx = [];
+    for (let ix = 0; ix <= NX; ix++) {
+      const x = -XW / 2 + (ix / NX) * XW;
+      // Grouped crest: long group envelope x shorter segments. The
+      // same field gates breaking foam in the shader (aDat.y) and
+      // spray emission in updateFreakWave (freakGroupAt below).
+      const group = 0.90 + 0.10 * Math.sin(x * 2 * Math.PI / 2400 + 1.7)
+        + 0.045 * Math.sin(x * 2 * Math.PI / 980 + 0.6)
+        + 0.025 * Math.sin(x * 2 * Math.PI / 370 + 2.1);
+      for (let ip = 0; ip <= NP; ip++) {
+        const [z, hf] = profAt(ip / NP);
+        const k = ix * (NP + 1) + ip;
+        // Crest undulation only lifts the upper wave; the trough and
+        // trail stay put so the ribbon meets the sea at its edges.
+        const lift = Math.max(0, hf) * group + Math.min(0, hf);
+        pos[k * 3] = x;
+        pos[k * 3 + 1] = lift * FREAK_AMP + 0.6 + 2.6 * Math.max(0, hf); // ride over hurricane swell poking through the face
+        pos[k * 3 + 2] = z + Math.max(0, hf) * (group - 0.9) * 26; // high segments lean forward
+        aDat[k * 2] = hf; aDat[k * 2 + 1] = group;
+      }
     }
-    fwGeo.setAttribute('color', new THREE.BufferAttribute(ccol, 3));
+    for (let ix = 0; ix < NX; ix++) for (let ip = 0; ip < NP; ip++) {
+      const a = ix * (NP + 1) + ip, b = a + NP + 1;
+      idx.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+    const fwGeo = new THREE.BufferGeometry();
+    fwGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    fwGeo.setAttribute('aDat', new THREE.BufferAttribute(aDat, 2));
+    fwGeo.setIndex(idx);
     fwGeo.computeVertexNormals();
+    G.freakUniforms = {
+      uTime: { value: 0 }, uEnv: { value: 0 },
+      uSunDir: { value: new THREE.Vector3(30, 35, -80).normalize() },
+    };
+    Object.assign(G.freakUniforms, THREE.UniformsUtils.clone(THREE.UniformsLib.fog));
+    const fwMat = new THREE.ShaderMaterial({
+      uniforms: G.freakUniforms, transparent: true, depthWrite: true,
+      side: THREE.DoubleSide, fog: true,
+      vertexShader: `
+        attribute vec2 aDat;
+        varying vec3 vLocal; varying vec3 vNormal; varying vec3 vWorld;
+        varying vec2 vDat;
+        #include <fog_pars_vertex>
+        void main(){
+          vLocal = position; vDat = aDat;
+          vNormal = normalize(normalMatrix * normal);
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorld = wp.xyz;
+          vec4 mvPosition = viewMatrix * wp;
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }`,
+      fragmentShader: `
+        uniform float uTime; uniform float uEnv; uniform vec3 uSunDir;
+        varying vec3 vLocal; varying vec3 vNormal; varying vec3 vWorld;
+        varying vec2 vDat;
+        #include <fog_pars_fragment>
+        float hash21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+        float vnoise(vec2 p){
+          vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float fbm(vec2 p){
+          return vnoise(p) * 0.55 + vnoise(p * 2.13 + 7.3) * 0.30 + vnoise(p * 4.71 + 3.1) * 0.15;
+        }
+        void main(){
+          float x = vLocal.x, z = vLocal.z;
+          float hf = vDat.x;          // profile height / amp
+          float group = vDat.y;       // crest group envelope ~0.7-1.1
+          vec3 V = normalize(cameraPosition - vWorld);
+          float dist = length(cameraPosition - vWorld);
+          // Detail fades with distance so the far crest stays a clean
+          // line (no aliasing shimmer at 2-4 km), full detail close.
+          float detail = exp(-dist / 1500.0);
+          // Animated surface perturbation: chop riding up the face.
+          vec2 flow = vec2(x * 0.045, z * 0.045 - uTime * 0.55);
+          float chop = fbm(flow * 2.2);
+          vec3 N = normalize(vNormal + vec3(
+            (fbm(flow * 3.1 + 4.0) - 0.5) * 0.55 * detail, 0.0,
+            (chop - 0.5) * 0.55 * detail));
+          // Water body: deep trough shadow, green-blue face,
+          // translucent pale upper face (subsurface scattering read:
+          // strongest where the face is thin and sun-facing).
+          float face = clamp(hf, 0.0, 1.0);
+          vec3 col = mix(vec3(0.010, 0.055, 0.090), vec3(0.035, 0.210, 0.280), pow(face, 1.25));
+          float sss = pow(max(dot(V, -uSunDir), 0.0), 2.0) * smoothstep(0.45, 1.0, hf);
+          col += vec3(0.03, 0.34, 0.32) * sss * 0.85;
+          col += vec3(0.05, 0.22, 0.24) * smoothstep(0.60, 1.0, hf) * 0.70;
+          // Sky reflection + sun glitter on the perturbed normal.
+          float fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+          col = mix(col, vec3(0.13, 0.19, 0.24), fres * 0.38);
+          vec3 H = normalize(V + uSunDir);
+          col += vec3(1.0, 0.95, 0.82) * pow(max(dot(N, H), 0.0), 320.0) * 0.38;
+          // --- Breaking foam ---
+          // Crest instability: only locally-high segments break, and
+          // the breaking patches drift slowly along the crest.
+          float breakSeg = smoothstep(0.92, 1.04,
+            group + 0.10 * sin(x * 0.004 - uTime * 0.35)
+                  + 0.08 * (fbm(vec2(x * 0.006, uTime * 0.05)) - 0.5));
+          // Aerated streaks: stretched noise flowing down the face
+          // (water spilling forward off the lip), lace-broken.
+          float streak = fbm(vec2(x * 0.11, z * 0.012 - uTime * 0.85));
+          float lace = fbm(vec2(x * 0.35, z * 0.35 - uTime * 1.4));
+          float capFoam = smoothstep(0.62, 0.96, hf + (streak - 0.5) * 0.20)
+                        * (0.55 + 0.45 * breakSeg);
+          float faceFoam = smoothstep(0.30, 0.80, hf) * (1.0 - smoothstep(0.86, 1.0, hf))
+                         * smoothstep(0.44, 0.80, streak) * (0.35 + 0.65 * breakSeg) * 1.1;
+          // Foam trail astern: aerated water left behind the crest,
+          // lace decaying with distance behind the break line.
+          float trail = exp(z / 300.0) * (1.0 - smoothstep(-40.0, 60.0, z));
+          float trailFoam = trail * smoothstep(0.38, 0.78,
+            fbm(vec2(x * 0.020, z * 0.020 + uTime * 0.06)) * 0.65 + lace * 0.45) * 0.9;
+          // Trough flecks: sparse foam in the hole ahead of the face.
+          float troughFoam = smoothstep(110.0, 190.0, z) * (1.0 - smoothstep(270.0, 430.0, z))
+                           * smoothstep(0.62, 0.92, lace) * 0.35;
+          float foam = clamp(capFoam + faceFoam + trailFoam + troughFoam, 0.0, 1.0);
+          foam *= 0.55 + 0.65 * lace;
+          vec3 foamCol = vec3(0.62, 0.70, 0.74) * (0.75 + 0.45 * chop);
+          col = mix(col, foamCol, clamp(foam, 0.0, 1.0));
+          // Alpha: opaque wave body; feather into the sea at the
+          // trail/trough edges so no ribbon edge ever shows. Where
+          // there is neither body nor foam, the ocean shows through.
+          float body = max(smoothstep(0.20, 0.48, hf), z > -20.0 ? smoothstep(-0.06, 0.16, hf) : 0.0);
+          float edge = smoothstep(-680.0, -430.0, z) * (1.0 - smoothstep(470.0, 700.0, z));
+          float alpha = clamp(max(body, foam * 0.92), 0.0, 1.0) * edge * uEnv;
+          if (alpha < 0.01) discard;
+          gl_FragColor = vec4(col, alpha);
+          #include <fog_fragment>
+        }`,
+    });
+    G.freakMesh = new THREE.Mesh(fwGeo, fwMat);
+    G.freakMesh.visible = false;
+    G.freakMesh.frustumCulled = false;
+    G.freakMesh.renderOrder = 2;
+    scene.add(G.freakMesh);
   }
-  const fwMat = new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, opacity: 0.97, roughness: 0.16, metalness: 0, side: THREE.DoubleSide, fog: true });
-  G.freakMesh = new THREE.Mesh(fwGeo, fwMat);
-  G.freakMesh.visible = false;
-  scene.add(G.freakMesh);
   addEventListener('resize', () => {
     G.camera.aspect = innerWidth / innerHeight;
     G.camera.updateProjectionMatrix();
@@ -2211,19 +2332,35 @@ function spawnFreakWave() {
   // v1.9.14.1 (Nicholas): the crest stretches the entire length
   // of the map and sweeps the entire area once before dying off.
   // Map extent MAP_HALF=8400 (16.8 km square); crest mesh 24 km
-  // (full diagonal). It spawns at the up-wave map edge on a random
-  // bearing, sweeps across the whole square at FREAK_SPEED, and
-  // dissipates over the last ~900 m (crest decay, not pop-out).
-  // Travel 17.6-24.6 km at 30 m/s = life ~590-820 s, one sweep at
-  // a time; cadence gap after die-off unchanged (45-75 s).
+  // (full diagonal).
+  // v1.9.16 (Nicholas: "Where are the waves in hurricane
+  // weather"): as shipped, the first wave spawned 45 s in at the
+  // up-wave map edge + 1200 m — 9.6-13.1 km from the map centre,
+  // beyond the 9 km Hurricane fog far plane, reaching the fleet
+  // 6-8 minutes into the round. For most of a round there was
+  // literally no wave to see. The crest is still 24 km and still
+  // sweeps to the far map edge and dissipates past it, but it now
+  // spawns FREAK_SPAWN_DIST up-wave of the flagship (inside fog
+  // range, ~2.3 min out at 30 m/s) and the first spawn is 14 s
+  // into a Hurricane round. Respawn gap after die-off unchanged
+  // (45-75 s); crest height unchanged (25 m).
+  const FREAK_SPAWN_DIST = 4200;
   const ang = Math.random() * Math.PI * 2;
   const dirX = Math.cos(ang), dirZ = Math.sin(ang);
   const sMax = MAP_HALF * (Math.abs(dirX) + Math.abs(dirZ));
-  const travel = 2 * sMax + 2750; // growth 1200 outside + decay 1550 past far edge
-  const sx = -dirX * (sMax + 1200), sz = -dirZ * (sMax + 1200);
+  const proj = flag.x * dirX + flag.z * dirZ; // flagship along-track coord
+  const spawnAlong = proj - FREAK_SPAWN_DIST;
+  const travel = (sMax - spawnAlong) + 1550; // sweep to far edge + decay past it
+  const sx = dirX * spawnAlong, sz = dirZ * spawnAlong;
   G.freakId++;
   G.sea.freak = { id: G.freakId, x: sx, z: sz, dirX, dirZ, amp: 0, radius: FREAK_RADIUS, speed: FREAK_SPEED, age: 0, life: travel / FREAK_SPEED, travel, env: 0 };
-  msg('⚠️ FREAK WAVE — a wall of water is coming! Low jets: climb!');
+  // Bearing of the crest from the flagship, so the player knows
+  // where to look (heading 0 = -Z = north).
+  const bx = sx - flag.x, bz = sz - flag.z;
+  const brg = ((Math.atan2(bx, -bz) * 180 / Math.PI) + 360) % 360;
+  const compass = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(brg / 45) % 8];
+  const eta = Math.round(FREAK_SPAWN_DIST / FREAK_SPEED);
+  msg(`⚠️ FREAK WAVE inbound from the ${compass} — ${(Math.hypot(bx, bz) / 1000).toFixed(1)} km out, ~${eta} s away! Low jets: climb!`);
   if (G.audio) G.audio.alarm(G.time);
   haptic([20, 40, 20], 'freak-wave');
 }
@@ -2240,7 +2377,7 @@ function updateFreakWave(dt, ctx) {
     }
     return;
   }
-  if (G.stage !== 3) { G.sea.freak = null; G.freakT = 45; return; }
+  if (G.stage !== 3) { G.sea.freak = null; G.freakT = 14; return; } // v1.9.16: first wave 14 s after Hurricane begins
   fw.age += dt;
   fw.x += fw.dirX * fw.speed * dt;
   fw.z += fw.dirZ * fw.speed * dt;
@@ -2256,21 +2393,55 @@ function updateFreakWave(dt, ctx) {
     fw.env = (grow * grow * (3 - 2 * grow)) * decay; // full height before entering map, dissipates past far edge
     fw.amp = FREAK_AMP * fw.env;
   }
-  // Crest spray: continuous white water blown off the breaking
-  // crest near the camera (anchored to the crest line, short life,
-  // gravity — a sheet, not dotted trails). Pool-guarded.
-  if (fw.env > 0.4 && G.vfx && G.vfx.liveParticles() < 1500 && G.camera) {
-    const n = Math.min(24, Math.round(dt * 140));
+  // Crest spray (v1.9.16 refinement): white water torn off the
+  // BREAKING segments only — the same group envelope that lifts the
+  // crest geometry and gates the shader foam cap — as soft sheets
+  // (sprites, normal blending, fogged) plus ballistic droplets.
+  // Spindrift blows forward/downwind off the lip. Pool-guarded;
+  // centred on the camera's projection onto the crest line.
+  if (fw.env > 0.4 && G.vfx && G.camera) {
     const cx = G.camera.position.x, cz = G.camera.position.z;
     const alongCam = (cx - fw.x) * fw.dirX + (cz - fw.z) * fw.dirZ;
-    for (let i = 0; i < n; i++) {
-      const cross = (Math.random() - 0.5) * 1600;
-      const px = fw.x - fw.dirZ * cross + fw.dirX * (Math.random() * 30);
-      const pz = fw.z + fw.dirX * cross + fw.dirZ * (Math.random() * 30);
-      if (Math.abs(alongCam) > 2600) break;
-      G.vfx.spawnParticle(px, fw.amp * (0.9 + Math.random() * 0.35), pz,
-        fw.dirX * (6 + Math.random() * 8), 3 + Math.random() * 6, fw.dirZ * (6 + Math.random() * 8),
-        0.9 + Math.random() * 0.6, 0.92, 0.96, 1, -9.81);
+    const crossCam = -(cx - fw.x) * fw.dirZ + (cz - fw.z) * fw.dirX;
+    if (Math.abs(alongCam) < 2600) {
+      const groupAt = (x) => 0.90 + 0.10 * Math.sin(x * 2 * Math.PI / 2400 + 1.7)
+        + 0.045 * Math.sin(x * 2 * Math.PI / 980 + 0.6)
+        + 0.025 * Math.sin(x * 2 * Math.PI / 370 + 2.1);
+      // Droplets: ~90/s near the camera, only where the crest breaks.
+      if (G.vfx.liveParticles() < 1500) {
+        const n = Math.min(6, Math.round(dt * 90));
+        for (let i = 0; i < n; i++) {
+          const cross = crossCam + (Math.random() - 0.5) * 1500;
+          const grp = groupAt(cross);
+          if (grp < 0.96 && Math.random() > 0.25) continue; // breaking segments
+          const fwd = 6 + Math.random() * 34;
+          const px = fw.x - fw.dirZ * cross + fw.dirX * fwd;
+          const pz = fw.z + fw.dirX * cross + fw.dirZ * fwd;
+          const spd = 10 + Math.random() * 13;
+          G.vfx.spawnParticle(px, fw.amp * grp * (0.92 + Math.random() * 0.14), pz,
+            fw.dirX * spd + (Math.random() - 0.5) * 4, 4 + Math.random() * 9,
+            fw.dirZ * spd + (Math.random() - 0.5) * 4,
+            1.1 + Math.random() * 0.9, 0.34, 0.40, 0.44, -9.81);
+        }
+      }
+      // Spray sheets: ~7/s, wide soft billows rolling off the lip.
+      G._freakSprayAcc = (G._freakSprayAcc || 0) + dt * 7;
+      while (G._freakSprayAcc >= 1) {
+        G._freakSprayAcc -= 1;
+        if (G.vfx.liveSprites() >= 300) break;
+        const cross = crossCam + (Math.random() - 0.5) * 1300;
+        const grp = groupAt(cross);
+        if (grp < 0.95) continue;
+        const fwd = 14 + Math.random() * 30;
+        const px = fw.x - fw.dirZ * cross + fw.dirX * fwd;
+        const pz = fw.z + fw.dirX * cross + fw.dirZ * fwd;
+        const sp = G.vfx.spawnSprite(px, fw.amp * grp + 3, pz,
+          2.0 + Math.random() * 1.2, 80 + Math.random() * 70, 20 + Math.random() * 16,
+          0.55, 0xdfe9ec, 0.30, false, 'smoke');
+        sp.vx = fw.dirX * (11 + Math.random() * 7);
+        sp.vz = fw.dirZ * (11 + Math.random() * 7);
+        sp.vy = 2.5 + Math.random() * 3;
+      }
     }
   }
   // Line hit (Hurricane Fleet v11.12): the wave is infinitely long — a
@@ -2293,7 +2464,8 @@ function updateFreakWave(dt, ctx) {
       // wave side (Hurricane Fleet v11.34).
       const side = Math.sign(fz * fw.dirX - fx * fw.dirZ) || 1;
       c.startCapsize(ctx, { fromWater: true, side });
-      ctx.vfx.splash(c.x, seaH, c.z, 30);
+      ctx.vfx.splash(c.x, seaH, c.z, 42); // v1.9.16: beam-on capsize sheet
+      ctx.vfx.slamSheet(c.x, seaH, c.z, c.heading, 260, side);
     } else {
       // Bow/stern-on: swamped — she takes on water and survives, but
       // only so many times (each swamping adds 0.3 flood; at flood
@@ -2304,7 +2476,7 @@ function updateFreakWave(dt, ctx) {
       c.floodFrac = Math.min(1, (c.floodFrac || 0) + 0.3);
       if (c._sinkFloodV !== undefined && c._sinkFloodV !== null) c._sinkFloodV = 0.2 + 2.3 * c.floodFrac;
       if (c.zones && c.zones.deck) c.zones.deck.hp = Math.max(0, c.zones.deck.hp - 8);
-      ctx.vfx.splash(c.x, seaH, c.z, 25);
+      ctx.vfx.splash(c.x, seaH, c.z, 38); // v1.9.16: bow/stern swamp sheet over the deck edge
     }
   }
   // Line hit for floating wreck pieces: beam-on rolls the piece away
@@ -2890,6 +3062,14 @@ async function startGame() {
     G.playerFleet = []; G.enemyFleet = []; G.allCarriers = [];
     G.attract = false; G.selected = null; G.camFollow = null;
     G.sea.setStage(G.stage);
+    // v1.9.16: a Hurricane round starts as a hurricane — snap the
+    // wave amplitude (it otherwise lerps up from the attract-scene
+    // Calm over several seconds) and reset the freak-wave clock
+    // (it was never reset per round, so a second Hurricane round
+    // inherited whatever the first left behind).
+    G.sea.ampCur = G.sea.ampTarget;
+    G.sea.freak = null;
+    G.freakT = 14;
   } else {
     initScene();
   }
@@ -3304,9 +3484,12 @@ function loop(now) {
     const fw = G.sea.freak;
     if (fw) {
       G.freakMesh.visible = true;
-      G.freakMesh.position.set(fw.x, fw.amp * 0.55, fw.z); // v1.9.14.1: crest top ~1.35x amp (was 2.74x wall)
-      G.freakMesh.scale.set(1, Math.max(0.05, fw.env || 1), 1);
+      // v1.9.16: geometry carries the absolute profile (crest ~25 m,
+      // trough -8 m); env scales height as the wave grows/dissipates.
+      G.freakMesh.position.set(fw.x, 0, fw.z);
+      G.freakMesh.scale.set(1, Math.max(0.03, fw.env || 1), 1);
       G.freakMesh.rotation.y = Math.atan2(fw.dirX, fw.dirZ);
+      if (G.freakUniforms) { G.freakUniforms.uTime.value = G.time; G.freakUniforms.uEnv.value = Math.min(1, (fw.env || 0) * 1.6); }
     } else G.freakMesh.visible = false;
   }
   // v1.9.13 perf (F): VFX age in game time, as the v1.6.2 note above

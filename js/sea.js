@@ -66,7 +66,17 @@ export const STAGES = [
   // v1.3.0 Hurricane (Hurricane Fleet's 4th stage): wind 20, bigger Hs,
   // heavier foam/rain feel. Only reached by the menu picker or by the
   // distance-driven progression — never the default.
-  { name: 'Hurricane', speed: 35, amp: 1.4, wind: 20, sky: 0x46586a, sea: 0x0e2c40, sunI: 0.7, fogNear: 1000, fogFar: 9000 },
+  // v1.9.16 (Nicholas, 2026-12-18: "Where are the waves in hurricane
+  // weather"): measured from the player seat, the old Hurricane sea
+  // was RMS height 2.30 m / typical crest ~4.6 m — barely double the
+  // Storm sea and invisible as waves from the 550 m cruise camera,
+  // with crest foam faded to ~4% at camera range. Wind 20 -> 27
+  // (Hs 5.7 -> 7.7 m, peak wavelength 200 -> 245 m) and amp
+  // 1.4 -> 2.1: RMS height ~4.7 m, typical crests ~9 m, RMS slope
+  // ~13 deg. A real hurricane sea (Hs 10-15 m) scaled to a 333 m
+  // ship. Calm/Rough/Storm unchanged; surface mesh/shader family
+  // unchanged (the v1.9.13 surface Nicholas chose — no pinwheel fix).
+  { name: 'Hurricane', speed: 35, amp: 2.1, wind: 27, sky: 0x46586a, sea: 0x0e2c40, sunI: 0.7, fogNear: 1000, fogFar: 9000 },
 ];
 // ---- v1.7.2 uneven seabed: seeded value-noise fbm ----
 // One function for the whole game: the visible floor mesh displaces
@@ -198,9 +208,17 @@ export class Sea {
     // waves carry (Draupner profile: trough ~0.35x crest height,
     // ~180 m ahead of the face). Along-track distance only.
     const d = (x - fw.x) * fw.dirX + (z - fw.z) * fw.dirZ;
-    if (d < -420 || d > 620) return 0;
-    const crest = fw.amp * Math.exp(-(d * d) / (2 * 90 * 90));
-    const trough = -fw.amp * 0.35 * Math.exp(-((d - 180) * (d - 180)) / (2 * 110 * 110));
+    if (d < -700 || d > 760) return 0;
+    // v1.9.16 wave refinement (Nicholas: "more detailed and
+    // realistic"): asymmetric Stokes-like profile — a steep front
+    // face (sigma 62 m) and a gentler back slope (sigma 155 m),
+    // sharp crest, flattened trough ahead (Draupner: crest 18.5 m,
+    // trough only ~7.1 m, trough-to-crest 25.6 m in Hs ~12 m; here
+    // trough 0.30x amp at +200 m). Net crest height is unchanged
+    // (~22.7 m at full amp: 25 less trough overlap).
+    const sig = d >= 0 ? 62 : 155;
+    const crest = fw.amp * Math.exp(-(d * d) / (2 * sig * sig));
+    const trough = -fw.amp * 0.30 * Math.exp(-((d - 200) * (d - 200)) / (2 * 130 * 130));
     return crest + trough;
   }
   buildSpectrum(U) {
@@ -293,12 +311,23 @@ export class Sea {
     }
     // v1.3.0 freak wave in the shared ocean query too (Hurricane v11.8):
     // height and slope, so wave push / swamping see the same crest.
+    // v1.9.16: slope is the analytic along-track derivative of the
+    // line crest + trough (freakHeightAt). The old form used the
+    // radial offset from the crest centre, which for a line crest
+    // gave a huge bogus slope to anything near the line but far
+    // cross-track from the centre point.
     if (this.freak) {
       const fg = this.freakHeightAt(x, z);
-      if (fg > 0) {
-        const fw = this.freak, fr2 = fw.radius * fw.radius;
+      if (fg !== 0) {
+        const fw = this.freak;
+        const d = (x - fw.x) * fw.dirX + (z - fw.z) * fw.dirZ;
+        const sig = d >= 0 ? 62 : 155; // v1.9.16 asymmetric profile (see freakHeightAt)
+        const dCrest = -fw.amp * Math.exp(-(d * d) / (2 * sig * sig)) * d / (sig * sig);
+        const dt2 = d - 200;
+        const dTrough = fw.amp * 0.30 * Math.exp(-(dt2 * dt2) / (2 * 130 * 130)) * dt2 / (130 * 130);
+        const slope = dCrest + dTrough; // dh/d(along-track)
         y += fg;
-        dydx += -fg * (x - fw.x) / fr2; dydz += -fg * (z - fw.z) / fr2;
+        dydx += slope * fw.dirX; dydz += slope * fw.dirZ;
       }
     }
     const tx = 1 + doxdx, ty = dydx, tz = dozdx;
@@ -442,10 +471,19 @@ export class Sea {
           // Coarse octaves now carry to ~600 m, fine octaves still
           // die first (aliasing), and the two fine octaves are not
           // even evaluated when their fade is negligible.
-          float fade1 = exp(-dist / 620.0);
-          float fade2 = exp(-dist / 360.0);
-          float fade3 = exp(-dist / 210.0);
-          float fade4 = exp(-dist / 125.0);
+          // v1.9.16: in Hurricane (uWindStr 1.35; Storm 0.75, Rough
+          // 0.5, Calm 0.25 — stormF is 0 for every stage but
+          // Hurricane) the detail/foam fades stretch to play
+          // distance. From the 550 m cruise camera the sea is
+          // ~800-1400 m away, where the old foam fade exp(-dist/340)
+          // left 3-10% — hurricane foam/streaks literally invisible
+          // from the seat Nicholas plays in. Same v1.9.13 surface,
+          // same noise octaves; only fade ranges and foam gates move.
+          float stormF = smoothstep(0.75, 1.35, uWindStr);
+          float fade1 = exp(-dist / mix(620.0, 1600.0, stormF));
+          float fade2 = exp(-dist / mix(360.0, 950.0, stormF));
+          float fade3 = exp(-dist / mix(210.0, 520.0, stormF));
+          float fade4 = exp(-dist / mix(125.0, 300.0, stormF));
           // v1.4.2 rotor downwash (physics: see game.js wash builder —
           // strength = lift actually produced per pod, faded with height
           // as the jet spreads; the jet presses the water flat under
@@ -478,11 +516,19 @@ export class Sea {
             }
           }
           vec3 N = normalize(vNormal);
+          // v1.9.16: in Hurricane the two coarse ripple octaves move
+          // to swell scale (~25 m / ~9 m features instead of ~2 m /
+          // ~0.6 m). The ocean mesh is sparse at play distance, so
+          // vertex height/steepness interpolate into smooth blobs
+          // and metre-scale ripple aliases to speckle — neither
+          // reads as waves from 550 m. Fragment normals at swell
+          // scale give the moving facet read. Other stages keep
+          // the exact v1.9.13 scales (stormF = 0).
           vec2 g1 = vec2(0.0);
-          { vec2 rp = wp * 0.6 + vec2(uTime * 0.4, -uTime * 0.25); float e = 0.6;
+          { vec2 rp = wp * mix(0.6, 0.040, stormF) + vec2(uTime * mix(0.4, 0.05, stormF), -uTime * mix(0.25, 0.03, stormF)); float e = 0.6;
             g1 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
           vec2 g2 = vec2(0.0);
-          { vec2 rp = wp * 1.7 + vec2(-uTime * 0.3, uTime * 0.5); float e = 0.35;
+          { vec2 rp = wp * mix(1.7, 0.11, stormF) + vec2(-uTime * mix(0.3, 0.07, stormF), uTime * mix(0.5, 0.09, stormF)); float e = 0.35;
             g2 = vec2(vnoise(rp) - vnoise(rp + vec2(e, 0.0)), vnoise(rp) - vnoise(rp + vec2(0.0, e))); }
           vec2 g3 = vec2(0.0);
           if(fade3 > 0.02){ vec2 rp = wp * 4.5 + vec2(uTime * 0.6, uTime * 0.35); float e = 0.2;
@@ -493,11 +539,11 @@ export class Sea {
           // v1.4.2: inside a downwash disc the blast presses the water
           // flat — the ripple normals are suppressed there, so the disc
           // reads as flattened water, not ordinary chop.
-          N.xz += (1.0 - clamp(washFlat, 0.0, 0.9)) * (0.24 * fade1 * g1 + 0.15 * fade2 * g2 + 0.15 * fade3 * g3 + 0.09 * fade4 * g4);
+          N.xz += (1.0 - clamp(washFlat, 0.0, 0.9)) * mix(1.0, 1.7, stormF) * (0.24 * fade1 * g1 + 0.15 * fade2 * g2 + 0.15 * fade3 * g3 + 0.09 * fade4 * g4);
           N = normalize(N);
           float ndv = max(dot(N, V), 0.0);
           vec3 water = mix(uDeep, uBase, smoothstep(-0.15, 0.45, vH));
-          water = mix(water, uCrest, smoothstep(0.55, 1.0, vH) * 0.65);
+          water = mix(water, uCrest, smoothstep(mix(0.55, 0.42, stormF), 1.0, vH) * mix(0.65, 0.85, stormF));
           // v1.9.13: ambient sky lift — the sea read near-black at
           // steep view angles (fresnel ~0, deep colour only). Scales
           // with uSky, so Hurricane stays dark.
@@ -522,11 +568,12 @@ export class Sea {
           // distance fade stretched 200 -> 340 m so crest foam reads
           // at normal camera range. Calm (0.25) stays near-foamless.
           float lace = vnoise(wp * 2.7 - vec2(uTime * 0.18, uTime * 0.11));
-          float foamGate = smoothstep(0.20, 0.60, vSteep) * smoothstep(0.55, 0.85, vH);
-          float foam = smoothstep(0.45, 0.95, foamGate + (n - 0.5) * 0.55) * 0.45;
+          float foamGate = smoothstep(mix(0.20, 0.07, stormF), mix(0.60, 0.36, stormF), vSteep)
+                         * smoothstep(mix(0.55, 0.36, stormF), mix(0.85, 0.70, stormF), vH);
+          float foam = smoothstep(0.45, 0.95, foamGate + (n - 0.5) * 0.55) * mix(0.45, 0.80, stormF);
           foam *= 0.65 + 0.6 * lace;
           foam *= smoothstep(0.16, 0.55, uWindStr);
-          foam *= exp(-dist / 340.0);
+          foam *= exp(-dist / mix(340.0, 1800.0, stormF));
           float churnN = vnoise(wp * 1.5 + vec2(uTime * 1.5, -uTime * 1.0));
           float shipFoam = 0.0;
           for(int i = 0; i < ${MAXS}; i++){
@@ -563,8 +610,26 @@ export class Sea {
           vec2 wPerp = vec2(-uWind.y, uWind.x);
           vec2 streakUV = vec2(dot(wp, wPerp), dot(wp, uWind) * 0.15);
           float streak = vnoise(streakUV * 0.55 + vec2(0.0, uTime * 0.25));
-          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(0.4, 0.7, vH) * exp(-dist / 380.0); // v1.9.13: was /260
-          col = mix(col, uFoam, clamp(foam + shipFoam + streakF + washFoam, 0.0, 1.0) * 0.35);
+          float streakF = smoothstep(0.6, 0.9, streak) * smoothstep(0.4, 0.8, uWindStr) * 0.35 * smoothstep(mix(0.4, 0.30, stormF), 0.7, vH) * exp(-dist / mix(380.0, 1800.0, stormF)); // v1.9.13: was /260
+          // v1.9.16 hurricane crest bands: fragment-level breaking
+          // crests travelling with the swell (peak wavelength
+          // ~245 m at wind 27, phase speed ~19 m/s; second train
+          // ~115 m). Vertex foam alone interpolates away over the
+          // sparse mesh at play distance; these bands, broken by
+          // lace noise and gated by the real wave height vH, are
+          // what make the sea read as waves from the cruise camera.
+          float bandFoam = 0.0;
+          if(stormF > 0.01){
+            float ph1 = dot(wp, uWind) * 0.0256 - uTime * 0.49
+                      + (vnoise(wp * 0.006 + vec2(0.0, uTime * 0.02)) - 0.5) * 5.0;
+            float ph2 = dot(wp, vec2(uWind.x * 0.82 - uWind.y * 0.57, uWind.x * 0.57 + uWind.y * 0.82)) * 0.0546 - uTime * 0.72
+                      + (vnoise(wp * 0.011 - vec2(uTime * 0.03, 0.0)) - 0.5) * 4.0;
+            float b1 = smoothstep(0.72, 0.98, sin(ph1));
+            float b2 = smoothstep(0.78, 0.99, sin(ph2));
+            bandFoam = (b1 * 0.70 + b2 * 0.45) * (0.20 + 0.80 * lace)
+                     * smoothstep(0.38, 0.68, vH) * stormF * exp(-dist / 2600.0);
+          }
+          col = mix(col, uFoam, clamp(foam + shipFoam + streakF + washFoam + bandFoam, 0.0, 1.0) * mix(0.35, 0.62, stormF));
           // v1.4.2: the downwash foam gets its own stronger pass — a
           // full-strength blast reads whiter than ordinary wave foam.
           col = mix(col, uFoam, clamp(washFoam, 0.0, 1.0) * 0.45);
