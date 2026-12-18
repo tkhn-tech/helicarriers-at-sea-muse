@@ -1,10 +1,17 @@
-# Helicarriers at Sea — v1.9.15
+# Helicarriers at Sea — v1.9.15.1
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.15.1: turret boxes removed outright (deck_fittings capstans/bollards
+and raised deck_hatches deleted from both ship templates — nothing beside
+a turret but deck) and all 12 HELIBATTLESHIP barrels made identical: the
+aft outer barrel/rail/muzzle geometry in the model was stretched across
+the turret (muzzle reading as a detached disc); every gun now uses the
+canonical forward-centre geometry/material/scale, mirrored only in facing.
 
 v1.9.15: missile refinement — the HELIBATTLESHIP VLS heavy rocket gets
 the procedural Kh-29-style model Nicholas approved (original geometry,

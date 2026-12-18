@@ -79,7 +79,7 @@
 // cluster), so the pass re-tests every candidate pair from its pushed
 // positions until a full pass finds zero overlaps (cap 6).
 import * as THREE from 'three';
-import { CARRIER_LEN, PHYSICS } from './carrier.js?v=1915';
+import { CARRIER_LEN, PHYSICS } from './carrier.js?v=19151';
 
 export const CARRIER_BEAM = 70;   // hull beam, m (matches the sea-wake beam in game.js)
 export const CARRIER_MASS = PHYSICS.MASS; // v1.4.0 mass (audit F16):

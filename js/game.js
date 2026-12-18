@@ -2,15 +2,15 @@
 // telegraph/modes/formation/waypoint, metric), free-orbit camera (Pandora
 // OrbitCamera helpers, ported), HUD, minimap, enemy AI director, debug hooks.
 import * as THREE from 'three';
-import { Sea, STAGES, MAP_HALF } from './sea.js?v=1915';
-import { VFX, P_MAX, S_MAX } from './vfx.js?v=1915';
-import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=1915';
-import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=1915';
-import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=1915';
-import { GameAudio } from './audio.js?v=1915';
-import { AirDefenseSystem } from './airdefense.js?v=1915';
-import { RailgunSystem } from './railgun.js?v=1915'; // v1.7.0: bow railguns + heavy rockets
-import { WreckageField } from './wreckage.js?v=1915';
+import { Sea, STAGES, MAP_HALF } from './sea.js?v=19151';
+import { VFX, P_MAX, S_MAX } from './vfx.js?v=19151';
+import { Helicarrier, loadModels, CARRIER_LEN, PHYSICS, GRAV } from './carrier.js?v=19151';
+import { checkCarrierCollisions, soliditySnapshot } from './collisions.js?v=19151';
+import { AirWing, AirBomb, AntiShipMissile, bombBallisticsProbe, JET_CRUISE_SPEED, predictBombImpact, checkJetCollisionsGlobal } from './jets.js?v=19151';
+import { GameAudio } from './audio.js?v=19151';
+import { AirDefenseSystem } from './airdefense.js?v=19151';
+import { RailgunSystem } from './railgun.js?v=19151'; // v1.7.0: bow railguns + heavy rockets
+import { WreckageField } from './wreckage.js?v=19151';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));

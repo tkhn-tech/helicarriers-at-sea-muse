@@ -20,11 +20,11 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 // Models are embedded as base64 JS modules (Pandora-style) because the
 // GitHub snapshot-push route only accepts UTF-8 text files — no binary .glb
 // files are shipped. See assets/ASSETS.md.
-import { floorY, floorSlope } from './sea.js?v=1915'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
-import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=1915';
-import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=1915';
-import { FA18_B64 } from '../assets/fa18.b64.js?v=1915';
-import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=1915'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
+import { floorY, floorSlope } from './sea.js?v=19151'; // v1.7.2 uneven seabed: wrecks rest on the LOCAL floor floorY(x, z), not a flat constant
+import { HELICARRIER_B64 } from '../assets/helicarrier.b64.js?v=19151';
+import { HELIBATTLESHIP_B64 } from '../assets/helibattleship.b64.js?v=19151';
+import { FA18_B64 } from '../assets/fa18.b64.js?v=19151';
+import { VENTRAL_MOUNT_Z, VENTRAL_TRAIN_Y, VENTRAL_PIVOT, VENTRAL_MUZZLE, RAILGUN_RELOAD, RAILGUN_DMG, HB_RAILGUN_DMG, HB_TURRET_RELOAD } from './railgun.js?v=19151'; // v1.7.7: ventral turret geometry (cycle-safe: railgun.js imports THREE only)
 
 // v1.7.1: the seabed moved from -90 m to -250 m. Every sink duration
 // in the game was tuned against the -90 m floor, and every sink curve
@@ -1833,25 +1833,78 @@ function buildCarrierDetail(group, podLocals, deckLocalY, deckHalfX, deckHalfZ) 
 // deckLocalY is the reference deck height (mid-deck, lz 0); the deck
 // itself is sloped — use deckLocalYAt(lz) for any point on it.
 
-// v1.9.15 (Nicholas, 17 Dec: black boxes floating beside the
-// turrets, "What is this ???!!!"): both models' deck_fittings —
-// capstans (2.44 m) and bollard pairs beside every turret and
-// along both deck edges — ship in the near-black gunmetal barrel
-// material, so seated deck fittings read as detached black blobs
-// on the deck. Refinish them in the hull grey the deck
-// vents/hatches already wear, and sink the mesh 0.12 m so every
-// base is embedded in its deck surface, never perched.
-function refinishDeckFittings(group) {
-  let hullMat = null, fittings = null;
+// v1.9.15.1 (Nicholas, 18 Dec: the grey boxes beside the aft
+// turrets still read as detached parts — "You better CHECK and
+// make sure they are REMOVED"): the v1.9.15 refinish was not
+// enough. Both models' deck_fittings (capstans beside the turrets,
+// bollard pairs along the deck edges) and the raised deck_hatches
+// boxes are REMOVED outright from the template — no replacements,
+// nothing beside a turret but deck. Removal at template level
+// means every clone, fragment slice and wreck inherits the
+// absence; scene inventory must find zero of either mesh.
+function removeDeckBoxFittings(group) {
+  const doomed = [];
   group.traverse(o => {
-    if (!o.isMesh) return;
-    if (o.name === 'deck_vents' || o.name === 'deck_hatches') hullMat = o.material;
-    if (o.name === 'deck_fittings') fittings = o;
+    if (o.isMesh && (o.name === 'deck_fittings' || o.name === 'deck_hatches')) doomed.push(o);
   });
-  if (fittings && hullMat) {
-    fittings.material = hullMat;
-    fittings.position.y -= 0.12;
+  for (const o of doomed) if (o.parent) o.parent.remove(o);
+  return doomed.length;
+}
+
+// v1.9.15.1 (Nicholas, 18 Dec: "ALL the turret barrels should look
+// the same"): measured, they did not. The forward pair and every
+// centre barrel are the canonical gun (barrel bounds 2.35 x 3 x
+// 22 m, muzzle 1.8 x 1.8 x 1.625 m, rail 1.589 x 1.399 x 20 m in
+// elev-local space), but the AFT OUTER barrels/rails/muzzles in
+// the shipped GLB are stretched across the turret (bounds up to
+// 10.2 m wide, node x collapsed to ~0.28 m): the barrel body
+// smears into a web and the muzzle reads as a detached black disc
+// beside the housing — the floating part at the back turrets.
+// Canonicalise every one of the 36 barrel/rail/muzzle meshes from
+// the correct forward-centre standard: same geometry, same
+// material, same scale, mirrored only in facing (aft pair rotX
+// -pi/2 / rail rotY pi, x order reversed so _1 stays the same
+// physical gun). Damage bend/husk operate on the mesh nodes and
+// materials, so they keep working uniformly on all 12 guns.
+function canonicalizeBattleshipBarrels(group) {
+  const src = {};
+  group.traverse(o => {
+    const m = o.isMesh && /^turret_main1_(barrel|rail|muzzle)_2$/.exec(o.name || '');
+    if (m) src[m[1]] = o;
+  });
+  if (!src.barrel || !src.rail || !src.muzzle) return 0;
+  let fixed = 0;
+  for (let ti = 1; ti <= 4; ti++) {
+    const fwd = ti <= 2, dir = fwd ? -1 : 1;
+    const xs = fwd ? [-4.2, 0, 4.2] : [4.2, 0, -4.2];
+    // Per-turret datum from the station table (superfiring T2/T4
+    // sit higher), with the forward pair's exact elev-local
+    // offsets — barrel/muzzle centre 0.041 m below the pivot,
+    // rail centre 0.539 m above it — so all 12 guns sit at
+    // identical elev-local heights, not just identical shapes.
+    const st = HB_TURRET_STATIONS[ti - 1];
+    const datum = {
+      barrel: st.barrelY - 0.041,
+      rail: st.barrelY + 0.539,
+      muzzle: st.barrelY - 0.041,
+    };
+    for (const part of ['barrel', 'rail', 'muzzle']) {
+      const s = src[part];
+      const zOff = part === 'barrel' ? 15.5 : part === 'rail' ? 14.5 : 25.688;
+      for (let bi = 1; bi <= 3; bi++) {
+        const o = group.getObjectByName(`turret_main${ti}_${part}_${bi}`);
+        if (!o || datum[part] === undefined) continue;
+        o.geometry = s.geometry;
+        o.material = s.material;
+        o.scale.copy(s.scale);
+        o.position.set(xs[bi - 1], datum[part], dir * zOff);
+        if (part === 'rail') o.rotation.set(0, fwd ? 0 : Math.PI, 0);
+        else o.rotation.set(fwd ? Math.PI / 2 : -Math.PI / 2, 0, 0);
+        fixed++;
+      }
+    }
   }
+  return fixed;
 }
 
 export function normalizeHelicarrier(sceneObj) {
@@ -1859,7 +1912,7 @@ export function normalizeHelicarrier(sceneObj) {
   group.add(sceneObj);
   group.updateMatrixWorld(true);
   hideBadSlabs(group);
-  refinishDeckFittings(group);
+  removeDeckBoxFittings(group);
   // Deck extents measured from the deck_top strip in group coords.
   let deckBox = null;
   group.traverse(o => {
@@ -1929,7 +1982,8 @@ export function normalizeHelibattleship(sceneObj) {
   group.add(sceneObj);
   group.updateMatrixWorld(true);
   hideBadSlabs(group);
-  refinishDeckFittings(group);
+  removeDeckBoxFittings(group);
+  canonicalizeBattleshipBarrels(group);
   let deckBox = null;
   group.traverse(o => {
     if (o.isMesh && o.name.startsWith('deck_top')) {
