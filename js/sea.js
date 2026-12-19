@@ -208,17 +208,18 @@ export class Sea {
     // waves carry (Draupner profile: trough ~0.35x crest height,
     // ~180 m ahead of the face). Along-track distance only.
     const d = (x - fw.x) * fw.dirX + (z - fw.z) * fw.dirZ;
-    if (d < -700 || d > 760) return 0;
+    if (d < -1200 || d > 1300) return 0; // v1.9.17 wider profile
     // v1.9.16 wave refinement (Nicholas: "more detailed and
     // realistic"): asymmetric Stokes-like profile — a steep front
-    // face (sigma 62 m) and a gentler back slope (sigma 155 m),
-    // sharp crest, flattened trough ahead (Draupner: crest 18.5 m,
-    // trough only ~7.1 m, trough-to-crest 25.6 m in Hs ~12 m; here
-    // trough 0.30x amp at +200 m). Net crest height is unchanged
-    // (~22.7 m at full amp: 25 less trough overlap).
-    const sig = d >= 0 ? 62 : 155;
+    // face and a gentler back slope, sharp crest, flattened trough
+    // ahead (Draupner proportions: trough 0.30x amp).
+    // v1.9.17 (Nicholas: "BIGGER and TALLER"): amp 55 m, widths
+    // x1.7 — front sigma 105 m, back sigma 265 m, trough at
+    // +340 m (sigma 220 m). Net crest ~50 m at full amp (55 less
+    // trough overlap), trough ~-16 m, trough-to-crest ~66 m.
+    const sig = d >= 0 ? 105 : 265;
     const crest = fw.amp * Math.exp(-(d * d) / (2 * sig * sig));
-    const trough = -fw.amp * 0.30 * Math.exp(-((d - 200) * (d - 200)) / (2 * 130 * 130));
+    const trough = -fw.amp * 0.30 * Math.exp(-((d - 340) * (d - 340)) / (2 * 220 * 220));
     return crest + trough;
   }
   buildSpectrum(U) {
@@ -321,10 +322,10 @@ export class Sea {
       if (fg !== 0) {
         const fw = this.freak;
         const d = (x - fw.x) * fw.dirX + (z - fw.z) * fw.dirZ;
-        const sig = d >= 0 ? 62 : 155; // v1.9.16 asymmetric profile (see freakHeightAt)
+        const sig = d >= 0 ? 105 : 265; // v1.9.17 asymmetric profile (see freakHeightAt)
         const dCrest = -fw.amp * Math.exp(-(d * d) / (2 * sig * sig)) * d / (sig * sig);
-        const dt2 = d - 200;
-        const dTrough = fw.amp * 0.30 * Math.exp(-(dt2 * dt2) / (2 * 130 * 130)) * dt2 / (130 * 130);
+        const dt2 = d - 340;
+        const dTrough = fw.amp * 0.30 * Math.exp(-(dt2 * dt2) / (2 * 220 * 220)) * dt2 / (220 * 220);
         const slope = dCrest + dTrough; // dh/d(along-track)
         y += fg;
         dydx += slope * fw.dirX; dydz += slope * fw.dirZ;

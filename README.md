@@ -1,10 +1,23 @@
-# Helicarriers at Sea — v1.9.16
+# Helicarriers at Sea — v1.9.17
 
 Command a fleet of flying SHIELD helicarriers against an enemy fleet of the
 same. Launch F-18 strikes, keep your lift pods alive, and bring your jets
 home. **Jets strike only in v1 — no dogfighting.** v1.4.0 adds defensive
 CAP gun passes against inbound strikes (see below) — interception,
 not dogfighting.
+
+v1.9.17: freak wave bigger and taller (Nicholas: "Good job on the
+wave. Keeping this quality and direction, now I want the wave to be
+BIGGER and TALLER"). Amp 25 -> 55 m (~50 m net crest over a ~16 m
+trough, ~66 m trough-to-crest); profile widths x1.7 (face sigma
+105 m, back 265 m, trough +340 m), group segments widened, phase
+speed 30 -> 39 m/s, hit radius 170 m. Spray, capsize/swamp splash
+and piece shove scaled with the crest; bow-on swamping now adds
+0.45 flood and 20 deck damage (beam-on still capsizes). Spawn
+(14 s / 4.2 km), respawn gap (45-75 s), hurricane sea and the
+v1.9.13 surface unchanged. No freak-wave warning banner
+(Nicholas: "No need for the warning") — the radar crest line,
+alarm and haptic remain.
 
 v1.9.16: hurricane waves made visible (Nicholas: "Where are the waves
 in hurricane weather"). The Hurricane sea was RMS 2.3 m with crest foam

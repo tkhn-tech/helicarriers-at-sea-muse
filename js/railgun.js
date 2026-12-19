@@ -17,8 +17,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
-import { mergeGeometries } from './vendor/addons/utils/BufferGeometryUtils.js?v=1916';
-import { MISSILE_B64 } from '../assets/missile.b64.js?v=1916'; // v1.9.15 procedural Kh-29-style missile (base64 module, like the ship assets)
+import { mergeGeometries } from './vendor/addons/utils/BufferGeometryUtils.js?v=1917';
+import { MISSILE_B64 } from '../assets/missile.b64.js?v=1917'; // v1.9.15 procedural Kh-29-style missile (base64 module, like the ship assets)
 
 // ---- Frozen constants (D1/D2/D3: Nicholas's calls) ----
 export const RAILGUN_RANGE = 3500;      // m
